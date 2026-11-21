@@ -103,12 +103,39 @@ describe("FakeWhatsAppClient", () => {
     expect(delivered[1]?.reaction).toEqual({ emoji: "👍", targetId: "3EB0A1B2C3D4" });
   });
 
+  it("delivers a reaction with an empty emoji as a cleared reaction", () => {
+    const client = new FakeWhatsAppClient();
+    const delivered: InboundMessage[] = [];
+    client.on("message", (message) => delivered.push(message));
+
+    client.injectInbound(
+      inbound({
+        id: "react-clear",
+        kind: "reaction",
+        text: undefined,
+        reaction: { emoji: "", targetId: "3EB0A1B2C3D4" },
+      }),
+    );
+
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]?.reaction).toEqual({ emoji: "", targetId: "3EB0A1B2C3D4" });
+  });
+
   it("rejects an inbound message that breaks the transport contract", () => {
     const client = new FakeWhatsAppClient();
     expect(() => client.injectInbound(inbound({ id: "  " }))).toThrow(TransportError);
     expect(() => client.injectInbound(inbound({ kind: "reaction", text: undefined }))).toThrow(
       TransportError,
     );
+    expect(() =>
+      client.injectInbound(
+        inbound({
+          kind: "reaction",
+          text: undefined,
+          reaction: { emoji: "", targetId: "  " },
+        }),
+      ),
+    ).toThrow(TransportError);
     expect(() => client.injectInbound(inbound({ timestamp: "not-a-date" }))).toThrow(
       TransportError,
     );

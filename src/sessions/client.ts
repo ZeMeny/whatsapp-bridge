@@ -9,9 +9,9 @@
  * Session state visible to the rest of the bridge.
  *
  * - `disconnected` means this process is not holding a session.
- * - `connecting` means a socket is opening, or a link is still waiting.
+ * - `connecting` means a socket is opening for a session that already has auth.
  * - `connected` means send, presence, read, and media download are allowed.
- * - `needs_relink` means the account was logged out and must be linked again.
+ * - `needs_relink` means the account is logged out, or waiting for a QR or pairing code.
  */
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "needs_relink";
 
@@ -24,7 +24,7 @@ export interface ConnectionUpdate {
   reason?: ConnectionReason;
 }
 
-/** QR payload for a link that has not completed. Rendering a PNG is not this layer's job. */
+/** QR payload while the account is `needs_relink`. Rendering a PNG is not this layer's job. */
 export interface QrEvent {
   qr: string;
 }
@@ -78,6 +78,7 @@ export interface QuotedMessage {
 }
 
 export interface InboundReaction {
+  /** Emoji that was applied. An empty string means the reaction was removed. */
   emoji: string;
   targetId: string;
 }
@@ -137,11 +138,15 @@ export interface DownloadMediaInput {
 }
 
 export interface WhatsAppClientEvents {
-  /** One inbound item. */
+  /**
+   * One live inbound item from `messages.upsert` of type `notify`.
+   * History sync is not emitted. The adapter drops `append` and `prepend`,
+   * so ingest does not need a separate field for them.
+   */
   message: InboundMessage;
   /** The session state changed. */
   connection: ConnectionUpdate;
-  /** A new QR payload is ready. */
+  /** A new QR payload while the account is `needs_relink`. */
   qr: QrEvent;
 }
 
@@ -251,7 +256,8 @@ export function assertDownloadMedia(input: DownloadMediaInput): void {
 
 /**
  * Reject an inbound item the rest of the bridge cannot store.
- * A reaction needs an emoji and a target. An edit needs a target. Bytes are not accepted here.
+ * A reaction needs a target. An empty emoji means the reaction was removed.
+ * An edit needs a target. Bytes are not accepted here.
  */
 export function assertInboundMessage(message: InboundMessage): void {
   if (blank(message.id) || blank(message.chatId)) {
@@ -271,13 +277,13 @@ export function assertInboundMessage(message: InboundMessage): void {
   if (message.media !== undefined) {
     assertMediaKind(message.media.kind);
   }
-  if (
-    message.kind === "reaction" &&
-    (message.reaction === undefined ||
-      blank(message.reaction.emoji) ||
-      blank(message.reaction.targetId))
-  ) {
-    throw new TransportError("invalid_message", "Inbound reaction is missing an emoji or target");
+  if (message.kind === "reaction") {
+    if (message.reaction === undefined || typeof message.reaction.emoji !== "string") {
+      throw new TransportError("invalid_message", "Inbound reaction is missing an emoji field");
+    }
+    if (blank(message.reaction.targetId)) {
+      throw new TransportError("invalid_message", "Inbound reaction is missing a target");
+    }
   }
   if (message.kind === "edit" && (message.edit === undefined || blank(message.edit.targetId))) {
     throw new TransportError("invalid_message", "Inbound edit is missing a target");
@@ -305,8 +311,10 @@ export interface WhatsAppClient {
 
   /**
    * Open the session.
-   * Emits `connection` as the state changes. A caller that still needs a link
-   * receives `qr` while `connecting` and reaches `connected` only after the link succeeds.
+   * Emits `connection` as the state changes. A session that already has auth
+   * moves through `connecting` while the socket opens, then `connected`.
+   * A new account, or one that was logged out, is `needs_relink` and receives
+   * `qr` until the link succeeds.
    */
   connect(): Promise<void>;
 

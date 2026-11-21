@@ -19,7 +19,7 @@ npm run typecheck
 
 - `src/` - application source. The entry point is still a stub. `src/sessions/` holds the `WhatsAppClient` interface and the in-memory fake. Other module folders match the spec and stay empty until their stage: ingest, router, debounce, webhook, outbox, shabbat, media, api, cli.
 - `test/` - vitest tests.
-- `scripts/` - run and deploy helpers. Empty in stage 0.
+- `scripts/` - run and deploy helpers. Stays empty until stage 7.
 - `docs/` - approved SPEC and PLAN, copied as approved.
 - `.cursor/skills/` - agent skills copied from `ZeMeny/meny-ai-skills` (`family-visit-rotation` omitted).
 - `config.example.yaml` - committed config shape, no secrets.
