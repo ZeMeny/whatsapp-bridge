@@ -61,8 +61,8 @@ Branch: `feat/03-sqlite-dedup-retention`
 **Tests.** The same message injected twice is not stored twice and does not create a second seen record. Text older than 90 days remains in the DB. A media file older than 30 days is deleted, and a younger file remains.
 
 **Acceptance criteria.**
-- [ ] 3.1 "The same message injected twice does not appear twice and does not produce a second wake" — no wake at this stage; closed finally in stage 4; here storage and the UNIQUE constraint are covered.
-- [ ] 3.2 "Text is not deleted after 90 days. A downloaded media file is deleted after 30 days."
+- [x] 3.1 "The same message injected twice does not appear twice and does not produce a second wake" — no wake at this stage; closed finally in stage 4; here storage and the UNIQUE constraint are covered.
+- [x] 3.2 "Text is not deleted after 90 days. A downloaded media file is deleted after 30 days."
 
 ### Stage 4 — Routing table and webhook delivery to routines, with debounce
 Branch: `feat/04-routing-webhooks`
@@ -76,11 +76,11 @@ Branch: `feat/04-routing-webhooks`
 **Tests.** A private message → one POST to Eliezer (אליעזר), not to Dama (דמא), within `quiet_sec + 5`. A message in "דלוין עד 120" → POST to Dama (דמא) only, with `routed_to: "dama"`; without a mention it still wakes, and `addressed_to_bot` follows mention/reply. 10 messages in a 30-second burst → one POST. A webhook that returns 500: retry with the same `batch_id`, and after success no duplication. The payload matches the schema. CI with no external network (local HTTP server / mock).
 
 **Acceptance criteria.**
-- [ ] 4.1 A private message wakes only Eliezer (אליעזר), with a valid payload according to the schema.
-- [ ] 4.2 A message in "דלוין עד 120" wakes only Dama (דמא), including without being addressed to the bot, with a correct `addressed_to_bot`.
-- [ ] 4.3 A burst → one POST (fake clock).
-- [ ] 4.4 Retry after 500 with the same `batch_id`, with no duplication after success.
-- [ ] 4.5 Closing dedup against wake: a duplicate message does not produce a second wake.
+- [x] 4.1 A private message wakes only Eliezer (אליעזר), with a valid payload according to the schema.
+- [x] 4.2 A message in "דלוין עד 120" wakes only Dama (דמא), including without being addressed to the bot, with a correct `addressed_to_bot`.
+- [x] 4.3 A burst → one POST (fake clock).
+- [x] 4.4 Retry after 500 with the same `batch_id`, with no duplication after success.
+- [x] 4.5 Closing dedup against wake: a duplicate message does not produce a second wake.
 
 ### Stage 5 — Shabbat and Yom Tov module
 Branch: `feat/05-shabbat-hebcal`
@@ -92,9 +92,9 @@ Branch: `feat/05-shabbat-hebcal`
 **Tests.** Fake clock + fixed feed: on Friday at 12:01 `send` is blocked (`held_shabbat`) and does not reach the socket until after havdalah, and is then sent once. An inbound message on Shabbat/Yom Tov is stored and does not wake; after havdalah — one digest per bot. At 12:00 on 2027-04-21 (eve of Pesach, per the example) the window is active; during Chol HaMoed it is not. Hebcal failure with no cache → Friday 12:00 until Saturday 21:00. Chanukah without `yomtov` does not block.
 
 **Acceptance criteria.**
-- [ ] 5.1 `send` outside the window passes the gate; on Friday at 12:01 it is held and goes out once after havdalah. (The full CLI is in stage 6; here via the outbox module and the fake client.)
-- [ ] 5.2 No wake on Shabbat/Yom Tov, and one digest after havdalah; the eve of Pesach blocks, Chol HaMoed does not.
-- [ ] 5.3 Hebcal outage with no cache → conservative blocking Friday 12:00–Saturday 21:00.
+- [x] 5.1 `send` outside the window passes the gate; on Friday at 12:01 it is held and goes out once after havdalah. (The full CLI is in stage 6; here via the outbox module and the fake client.)
+- [x] 5.2 No wake on Shabbat/Yom Tov, and one digest after havdalah; the eve of Pesach blocks, Chol HaMoed does not.
+- [x] 5.3 Hebcal outage with no cache → conservative blocking Friday 12:00–Saturday 21:00.
 
 ### Stage 6 — Localhost API and CLI, blue ticks, and media on approval
 Branch: `feat/06-api-cli-media`
@@ -108,11 +108,11 @@ Branch: `feat/06-api-cli-media`
 **Tests.** `wab send` on Monday → `sent` (via the fake). On Friday at 12:01 → `held_shabbat`, and after havdalah it is sent once. Inbound media wakes with no file; after `media download` there is a path; a chat in `auto_download` downloads on its own. After a successful webhook outside the window there is a mark-read; inside the window there is not. A request with no token / with a foreign token → 401/403. The API is not reachable outside `127.0.0.1`. 20 consecutive sends honor `per_minute` and are not lost. An ambiguous `--chat` fails without sending. `secrets.json` with non-600 permissions → the service does not start. grep on the logs does not find a webhook URL, a key, or message text (if logs are already active; closed finally in stage 7).
 
 **Acceptance criteria.**
-- [ ] 6.1 `wab send` on Monday / Friday 12:01 per the SPEC, including going out after havdalah.
-- [ ] 6.2 Blue ticks only after delivery to the bot, and not inside the Shabbat window until the digest.
-- [ ] 6.3 Media: metadata by default, download on approval, and `auto_download`.
-- [ ] 6.4 401/403 auth, no token for Dama (דמא), listen on localhost only, an ambiguous `--chat` does not send, the rate limit is honored, non-600 secrets refuse to start.
-- [ ] 6.5 `wab qr` / `wab status` work against the adapter (with a fake in CI); the criterion "after a scan, state becomes connected within 30 seconds" is demonstrated with the fake, and on a real scan — in the pilot after deployment.
+- [x] 6.1 `wab send` on Monday / Friday 12:01 per the SPEC, including going out after havdalah.
+- [x] 6.2 Blue ticks only after delivery to the bot, and not inside the Shabbat window until the digest.
+- [x] 6.3 Media: metadata by default, download on approval, and `auto_download`.
+- [x] 6.4 401/403 auth, no token for Dama (דמא), listen on localhost only, an ambiguous `--chat` does not send, the rate limit is honored, non-600 secrets refuse to start.
+- [x] 6.5 `wab qr` / `wab status` work against the adapter (with a fake in CI); the criterion "after a scan, state becomes connected within 30 seconds" is demonstrated with the fake, and on a real scan — in the pilot after deployment.
 
 ### Stage 7 — Run loop, `/health`, deployment doc, and the watchdog spec
 Branch: `feat/07-run-health-deploy`
@@ -124,10 +124,10 @@ Branch: `feat/07-run-health-deploy`
 **Tests.** `/health` returns 200 when the account is connected (fake), and 503 on `needs_relink` or after a sustained webhook failure. After `kill` on the process, the restart loop brings it back with no new QR (auth on disk is preserved), and a message that arrived during the outage goes out in a single batch. grep on the logs does not find a webhook URL, a key, or message text.
 
 **Acceptance criteria.**
-- [ ] 7.1 `wab status` shows Eliezer's (אליעזר) account, and `/health` returns 200 when it is connected (and 503 in failure states).
-- [ ] 7.2 The restart loop brings the process back within 15 seconds after `kill -9`, with no new QR, and with no duplicate wake.
-- [ ] 7.3 Non-600 `secrets.json` refuses to start; the logs are clean of secrets and message text.
-- [ ] 7.4 `docs/DEPLOY.md` and `docs/WATCHDOG.md` describe the deployment and the approved routine (every 30 minutes).
+- [x] 7.1 `wab status` shows Eliezer's (אליעזר) account, and `/health` returns 200 when it is connected (and 503 in failure states).
+- [x] 7.2 The restart loop brings the process back within 15 seconds after `kill -9`, with no new QR, and with no duplicate wake.
+- [x] 7.3 Non-600 `secrets.json` refuses to start; the logs are clean of secrets and message text.
+- [x] 7.4 `docs/DEPLOY.md` and `docs/WATCHDOG.md` describe the deployment and the approved routine (every 30 minutes).
 
 ### After all stages have been merged (not a PR)
 - [ ] Deploy on the box according to `docs/DEPLOY.md`.
@@ -197,6 +197,6 @@ Each stage is a small PR; rollback = revert of the last PR. Until the bridge is 
 - 2026-11-21 — Meny: stages 2 through 7 land on one branch and one PR (dev-loop), instead of a PR per stage. Scope of each stage is unchanged.
 
 ## Notes / next session
-- Gate B approved on 2026-11-21, 21:03 (Israel time). Next: Meny creates the repo and adds `meny-bot`, then start stage 0.
-- Do not connect a WhatsApp account, deploy, or create the watchdog routine until stages 0–7 have been merged.
+- 2026-11-21 — stages 2–7 are implemented together on one branch, per Meny. SQLite is `node:sqlite` (synchronous, built into Node 24) rather than `better-sqlite3`. The CLI is a small argv parser rather than Commander.
+- Do not connect a WhatsApp account, deploy, or create the watchdog routine until this work is merged.
 - The 72-hour pilot and disconnecting WhatsApp Web come after deployment, not as part of a PR.
