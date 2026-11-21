@@ -2,7 +2,7 @@
 
 Local WhatsApp bridge that receives messages for Eliezer's bots and wakes the right routine.
 
-Stage 0 is the repository skeleton: Node 24, TypeScript, lint, tests, and CI. It does not connect to WhatsApp.
+Stage 1 adds the `WhatsAppClient` transport interface and an in-memory fake for tests. The service does not connect to WhatsApp.
 
 ## Verify
 

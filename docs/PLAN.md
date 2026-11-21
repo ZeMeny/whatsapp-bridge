@@ -31,8 +31,8 @@ Branch: `feat/01-transport-interface`
 **Tests.** The fake accepts an injected message, records `send`, moves between `connecting` / `connected` / `needs_relink`, and emits a QR. No network calls.
 
 **Acceptance criteria.**
-- [ ] 1.1 The interface is documented in types, and the fake covers all v1 operations in green unit tests.
-- [ ] 1.2 There is no Baileys dependency at this stage.
+- [x] 1.1 The interface is documented in types, and the fake covers all v1 operations in green unit tests.
+- [x] 1.2 There is no Baileys dependency at this stage.
 
 ### Stage 2 — Baileys adapter and the QR pairing flow
 Branch: `feat/02-baileys-adapter`
