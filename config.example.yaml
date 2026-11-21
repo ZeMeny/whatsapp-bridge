@@ -1,0 +1,37 @@
+# Example config. Copy to the data directory on the box (not committed with real values).
+# Secrets live in secrets.json, mode 600, outside git.
+api: { host: 127.0.0.1, port: 8787 }
+timezone: Asia/Jerusalem
+account:
+  name: eliezer
+  phone: "+972552597578"
+  session_dir: accounts/eliezer/auth
+shabbat:
+  enabled: true
+  source:
+    provider: hebcal
+    calendar_url: "https://www.hebcal.com/hebcal"
+    geonameid: 293788 # Ramat Gan. Jerusalem: 281184
+    israel: true # i=on, one-day yom tov (except Rosh Hashanah)
+    havdalah: tzeit # M=on, nightfall
+  start_time: "12:00" # Friday, and erev yom tov
+  fallback_end: { weekday: sat, time: "21:00" }
+  cache_path: shabbat-cache.json
+  refresh: weekly
+  inbound_wake: hold
+routing:
+  default: eliezer # key in secrets.json
+  chats:
+    - name: "דלוין עד 120" # resolved to a JID at startup and saved
+      bot: dama
+      mode: all # all | mentions_only
+  ignore_chats: []
+media:
+  default: metadata_only # type, size, caption; download only after approval
+  auto_download: [] # chat names or JIDs that download without a further approval
+  retention_days: 30
+retention:
+  text: forever
+debounce: { quiet_sec: 20, max_wait_sec: 90 }
+rate_limit: { per_minute: 6, min_gap_sec: 4, typing: true }
+chat_aliases: { family: "דלוין עד 120" }

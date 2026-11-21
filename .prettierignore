@@ -1,0 +1,6 @@
+docs/
+.cursor/skills/
+package-lock.json
+dist/
+coverage/
+node_modules/
