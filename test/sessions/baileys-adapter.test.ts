@@ -1,4 +1,4 @@
-import { stat, mkdtemp, readFile, rm } from "node:fs/promises";
+import { stat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -6,7 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import tls from "node:tls";
-import { CompanionWebClientType, DisconnectReason, getCompanionWebClientType } from "baileys";
+import {
+  BufferJSON,
+  CompanionWebClientType,
+  DisconnectReason,
+  getCompanionWebClientType,
+} from "baileys";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TransportError,
@@ -18,6 +23,7 @@ import {
   linkSocketConfig,
   QR_WINDOW_MS,
   type AccountNotice,
+  type AuthCredsSnapshot,
   type AdapterConnectionUpdate,
   type LinkPurpose,
   type AdapterMessage,
@@ -771,6 +777,233 @@ describe("BaileysWhatsAppClient", () => {
     expect(notices).toContainEqual({ type: "account.logged_out" });
     await flush();
     expect(sockets).toHaveLength(count);
+  });
+
+  it("reloads the me requestPairingCode saved and still opens a registration socket", async () => {
+    const saved: AuthCredsSnapshot & { registered: boolean } = { registered: false };
+    let live: (AuthCredsSnapshot & { registered: boolean }) | undefined;
+    const opened: Array<{ purpose: LinkPurpose; meId?: string; pairingCode?: string }> = [];
+    const root = await mkdtemp(join(tmpdir(), "wab-me-"));
+    roots.push(root);
+    const sockets: MockSocket[] = [];
+    const client = new BaileysWhatsAppClient({
+      authDir: join(root, "auth"),
+      qrPngPath: join(root, "qr.png"),
+      authState: async () => {
+        const creds = {
+          registered: saved.registered,
+          me: saved.me ? { ...saved.me } : undefined,
+          pairingCode: saved.pairingCode,
+        };
+        live = creds;
+        return {
+          registered: creds.registered,
+          meId: creds.me?.id,
+          meLid: creds.me?.lid,
+          creds,
+          saveCreds: async () => {
+            saved.registered = creds.registered;
+            saved.me = creds.me ? { ...creds.me } : undefined;
+            saved.pairingCode = creds.pairingCode;
+          },
+        };
+      },
+      socketFactory: (purpose) => {
+        opened.push({ purpose, meId: live?.me?.id, pairingCode: live?.pairingCode });
+        const socket = new MockSocket();
+        sockets.push(socket);
+        const request = socket.requestPairingCode.bind(socket);
+        socket.requestPairingCode = async (phone: string) => {
+          // baileys socket.js sets these, then emits creds.update, before the IQ returns.
+          if (live) {
+            live.me = { id: `${phone}@s.whatsapp.net`, name: "~" };
+            live.pairingCode = socket.pairingCode;
+          }
+          socket.emitCreds();
+          return request(phone);
+        };
+        return socket;
+      },
+    });
+
+    await client.connect();
+    const pending = client.requestPairingCode("+972552597578");
+    await flush();
+    const socket = sockets.at(-1);
+    if (!socket) throw new Error("missing socket");
+    socket.emitConnection({ qr: "qr-pair" });
+    await expect(pending).resolves.toBe("ABCD2345");
+    await flush();
+    expect(saved.registered).toBe(false);
+    expect(saved.me).toEqual({ id: "972552597578@s.whatsapp.net", name: "~" });
+    expect(saved.pairingCode).toBe("ABCD2345");
+
+    socket.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.timedOut } } },
+    });
+    await flush();
+
+    const again = client.requestPairingCode("+972552597578");
+    await flush();
+    expect(opened.at(-1)).toEqual({ purpose: "pairing", meId: undefined, pairingCode: undefined });
+    expect(saved.me).toBeUndefined();
+    expect(saved.pairingCode).toBeUndefined();
+    expect(saved.registered).toBe(false);
+    sockets.at(-1)?.emitConnection({ qr: "qr-again" });
+    await expect(again).resolves.toBe("ABCD2345");
+  });
+
+  it("keeps me when the reloaded account is registered", async () => {
+    const saved: AuthCredsSnapshot & { registered: boolean } = {
+      registered: true,
+      me: { id: "972552597578:1@s.whatsapp.net", name: "Eliezer" },
+    };
+    let live: (AuthCredsSnapshot & { registered: boolean }) | undefined;
+    const opened: Array<{ meId?: string }> = [];
+    const root = await mkdtemp(join(tmpdir(), "wab-reg-"));
+    roots.push(root);
+    const client = new BaileysWhatsAppClient({
+      authDir: join(root, "auth"),
+      qrPngPath: join(root, "qr.png"),
+      authState: async () => {
+        const creds = {
+          registered: saved.registered,
+          me: saved.me ? { ...saved.me } : undefined,
+          pairingCode: saved.pairingCode,
+        };
+        live = creds;
+        return {
+          registered: creds.registered,
+          meId: creds.me?.id,
+          creds,
+          saveCreds: async () => {
+            saved.registered = creds.registered;
+            saved.me = creds.me ? { ...creds.me } : undefined;
+            saved.pairingCode = creds.pairingCode;
+          },
+        };
+      },
+      socketFactory: () => {
+        opened.push({ meId: live?.me?.id });
+        return new MockSocket();
+      },
+    });
+    await client.connect();
+    expect(opened).toEqual([{ meId: "972552597578:1@s.whatsapp.net" }]);
+    expect(saved.me?.id).toBe("972552597578:1@s.whatsapp.net");
+    expect(client.getState()).toBe("connecting");
+  });
+
+  it("clears a leftover me before a logged-out restart of an unregistered account", async () => {
+    const saved: AuthCredsSnapshot & { registered: boolean } = {
+      registered: false,
+      me: { id: "972552597578@s.whatsapp.net", name: "~" },
+      pairingCode: "ABCD2345",
+    };
+    let live: (AuthCredsSnapshot & { registered: boolean }) | undefined;
+    const opened: Array<{ meId?: string; pairingCode?: string }> = [];
+    const root = await mkdtemp(join(tmpdir(), "wab-logout-me-"));
+    roots.push(root);
+    const sockets: MockSocket[] = [];
+    const client = new BaileysWhatsAppClient({
+      authDir: join(root, "auth"),
+      qrPngPath: join(root, "qr.png"),
+      authState: async () => {
+        const creds = {
+          registered: saved.registered,
+          me: saved.me ? { ...saved.me } : undefined,
+          pairingCode: saved.pairingCode,
+        };
+        live = creds;
+        return {
+          registered: creds.registered,
+          meId: creds.me?.id,
+          creds,
+          saveCreds: async () => {
+            saved.registered = creds.registered;
+            saved.me = creds.me ? { ...creds.me } : undefined;
+            saved.pairingCode = creds.pairingCode;
+          },
+        };
+      },
+      socketFactory: () => {
+        opened.push({ meId: live?.me?.id, pairingCode: live?.pairingCode });
+        const socket = new MockSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+
+    await client.connect();
+    expect(opened[0]).toEqual({ meId: undefined, pairingCode: undefined });
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } },
+    });
+    await flush();
+    expect(sockets).toHaveLength(2);
+    expect(opened[1]).toEqual({ meId: undefined, pairingCode: undefined });
+    sockets[1]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } },
+    });
+    await flush();
+    expect(sockets).toHaveLength(2);
+    expect(saved.me).toBeUndefined();
+    expect(saved.pairingCode).toBeUndefined();
+    expect(saved.registered).toBe(false);
+  });
+
+  it("drops me and pairingCode from creds.json before the next unregistered socket", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wab-creds-file-"));
+    roots.push(root);
+    const authDir = join(root, "auth");
+    const first = new BaileysWhatsAppClient({
+      authDir,
+      qrPngPath: join(root, "qr.png"),
+      socketFactory: () => new MockSocket(),
+    });
+    await first.connect();
+    const credsPath = join(authDir, "creds.json");
+    const creds = JSON.parse(await readFile(credsPath, "utf8"), BufferJSON.reviver) as {
+      me?: { id: string; name?: string };
+      pairingCode?: string;
+      registered?: boolean;
+      noiseKey?: unknown;
+    };
+    const noiseKey = creds.noiseKey;
+    creds.me = { id: "972552597578@s.whatsapp.net", name: "~" };
+    creds.pairingCode = "ABCD2345";
+    creds.registered = false;
+    await writeFile(credsPath, JSON.stringify(creds, BufferJSON.replacer), { mode: 0o600 });
+    await first.disconnect();
+
+    const sockets: MockSocket[] = [];
+    const next = new BaileysWhatsAppClient({
+      authDir,
+      qrPngPath: join(root, "qr-2.png"),
+      socketFactory: () => {
+        const socket = new MockSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    await next.connect();
+    const again = JSON.parse(await readFile(credsPath, "utf8"), BufferJSON.reviver) as {
+      me?: { id: string };
+      pairingCode?: string;
+      registered?: boolean;
+      noiseKey?: unknown;
+    };
+    expect(again.registered).toBe(false);
+    expect(again.me).toBeUndefined();
+    expect(again.pairingCode).toBeUndefined();
+    expect(again.noiseKey).toEqual(noiseKey);
+    sockets[0]?.emitConnection({ qr: "qr-after-restart" });
+    await flush();
+    expect(next.getState()).toBe("needs_relink");
+    await next.disconnect();
   });
 
   it("persists multi-file auth with mode 700 and 600 and saves on creds.update", async () => {

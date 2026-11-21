@@ -180,6 +180,15 @@ export interface AdapterSocket {
   onCreds(listener: () => void): void;
 }
 
+/**
+ * Creds fields a pairing attempt writes before it finishes.
+ * `requestPairingCode` sets `me` and `pairingCode` while `registered` is still false.
+ */
+export interface AuthCredsSnapshot {
+  me?: { id?: string; lid?: string; name?: string };
+  pairingCode?: string;
+}
+
 export interface AuthLoaderResult {
   registered: boolean;
   /** Our own JID, when auth knows it, so a quote can set `fromMe`. */
@@ -187,6 +196,11 @@ export interface AuthLoaderResult {
   /** Account LID, when auth knows it. Mentions often use this instead of the phone. */
   meLid?: string;
   saveCreds: () => Promise<void>;
+  /**
+   * Mutable creds this loader owns. Production passes the multi-file object.
+   * Tests pass the object their `creds.update` handler persists.
+   */
+  creds?: AuthCredsSnapshot;
 }
 
 export interface BaileysClientOptions {
@@ -624,6 +638,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   /** Socket that has already received a QR, so the link handshake is open. */
   private qrReady: AdapterSocket | undefined;
   private readonly qrWaiters = new Set<(socket: AdapterSocket | undefined) => void>();
+  /** In-flight `creds.update` saves. The next auth load waits so it sees `me`. */
+  private credsSaved: Promise<void> = Promise.resolve();
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mediaCache = new Map<string, AdapterMessage>();
@@ -879,7 +895,14 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private async prepareAuth(): Promise<AuthLoaderResult> {
-    if (this.options.authState) return this.options.authState();
+    await this.credsSaved;
+    const auth = this.options.authState
+      ? await this.options.authState()
+      : await this.loadFileAuth();
+    return this.dropUnfinishedPairing(auth);
+  }
+
+  private async loadFileAuth(): Promise<AuthLoaderResult> {
     await ensurePrivateDir(this.options.authDir);
     const { state, saveCreds } = await useMultiFileAuthState(this.options.authDir);
     this.baileysAuth = state;
@@ -893,7 +916,29 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       meId: state.creds.me?.id,
       meLid: state.creds.me?.lid,
       saveCreds: persist,
+      creds: state.creds,
     };
+  }
+
+  /**
+   * `requestPairingCode` sets `creds.me` before the account is registered
+   * (`lib/Socket/socket.js`). The next socket would then send a login node
+   * (`validateConnection`) and never get `pair-device`. Drop that identity
+   * before `makeWASocket` when `registered` is still false. A registered
+   * account keeps `me`.
+   */
+  private async dropUnfinishedPairing(auth: AuthLoaderResult): Promise<AuthLoaderResult> {
+    if (auth.registered || !auth.creds) return auth;
+    if (auth.creds.me === undefined && auth.creds.pairingCode === undefined) return auth;
+    auth.creds.me = undefined;
+    auth.creds.pairingCode = undefined;
+    await auth.saveCreds();
+    return { ...auth, registered: false, meId: undefined, meLid: undefined };
+  }
+
+  private noteCredsSave(save: Promise<void>): void {
+    const tracked = save.catch(() => undefined);
+    this.credsSaved = this.credsSaved.then(() => tracked);
   }
 
   private async createSocket(): Promise<AdapterSocket> {
@@ -977,7 +1022,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       if (this.socket !== socket) return;
       // Relink removes the auth directory. A save already in flight must not
       // surface as an unhandled rejection when the files are gone.
-      void auth.saveCreds().catch(() => undefined);
+      this.noteCredsSave(auth.saveCreds());
     });
   }
 
@@ -1047,9 +1092,9 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private handleClose(update: AdapterConnectionUpdate): void {
     this.socket = undefined;
     if (this.intentionalDisconnect) return;
-    // A code already handed out belongs to this socket. Replacing it (the
-    // logged-out restart, or a reconnect after the QR refs run out) makes
-    // WhatsApp treat the code as wrong. The next `wab pair` opens a new one.
+    // A code already handed out belongs to this socket. Do not replace it here.
+    // The next open loads auth again. When `registered` is still false,
+    // prepareAuth drops the `me` this code saved, so that socket registers.
     if (this.holdPairingSocket) {
       const loggedOut = disconnectCode(update.lastDisconnect?.error) === DisconnectReason.loggedOut;
       this.holdPairingSocket = false;
