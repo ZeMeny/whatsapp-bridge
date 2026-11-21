@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import tls from "node:tls";
-import { DisconnectReason } from "baileys";
+import { CompanionWebClientType, DisconnectReason, getCompanionWebClientType } from "baileys";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TransportError,
@@ -15,8 +15,11 @@ import {
 } from "../../src/sessions/client.js";
 import {
   BaileysWhatsAppClient,
+  linkSocketConfig,
+  QR_WINDOW_MS,
   type AccountNotice,
   type AdapterConnectionUpdate,
+  type LinkPurpose,
   type AdapterMessage,
   type AdapterSendInput,
   type AdapterSocket,
@@ -113,6 +116,7 @@ class MockSocket implements AdapterSocket {
 async function setup(options?: { registered?: boolean; meId?: string }): Promise<{
   client: BaileysWhatsAppClient;
   sockets: MockSocket[];
+  purposes: LinkPurpose[];
   auth: { saves: number };
   root: string;
   qrPath: string;
@@ -123,6 +127,7 @@ async function setup(options?: { registered?: boolean; meId?: string }): Promise
   const authDir = join(root, "auth");
   const qrPath = join(root, "qr.png");
   const sockets: MockSocket[] = [];
+  const purposes: LinkPurpose[] = [];
   const auth = { saves: 0 };
   const client = new BaileysWhatsAppClient({
     authDir,
@@ -135,13 +140,28 @@ async function setup(options?: { registered?: boolean; meId?: string }): Promise
         auth.saves += 1;
       },
     }),
-    socketFactory: () => {
+    socketFactory: (purpose) => {
+      purposes.push(purpose);
       const socket = new MockSocket();
       sockets.push(socket);
       return socket;
     },
   });
-  return { client, sockets, auth, root, qrPath, authDir };
+  return { client, sockets, purposes, auth, root, qrPath, authDir };
+}
+
+/** Start a pairing-code request and deliver the first QR on the socket that serves it. */
+async function beginPairing(
+  client: BaileysWhatsAppClient,
+  sockets: MockSocket[],
+  phone = "+972552597578",
+): Promise<{ socket: MockSocket; code: Promise<string> }> {
+  const code = client.requestPairingCode(phone);
+  await flush();
+  const socket = sockets.at(-1);
+  if (!socket) throw new Error("missing socket");
+  socket.emitConnection({ qr: "qr-pair" });
+  return { socket, code };
 }
 
 function message(overrides: Partial<AdapterMessage> = {}): AdapterMessage {
@@ -604,10 +624,14 @@ describe("BaileysWhatsAppClient", () => {
   it("returns an 8-character pairing code and rejects a bad one", async () => {
     const { client, sockets } = await setup();
     await client.connect();
-    const socket = sockets[0];
+    const pending = client.requestPairingCode("+972 55-259-7578");
+    await flush();
+    expect(sockets[0]?.pairingPhones).toEqual([]);
+    const socket = sockets.at(-1);
     if (!socket) throw new Error("missing socket");
     socket.pairingCode = "abcd-2345";
-    await expect(client.requestPairingCode("+972 55-259-7578")).resolves.toBe("ABCD2345");
+    socket.emitConnection({ qr: "qr-pair" });
+    await expect(pending).resolves.toBe("ABCD2345");
     expect(socket.pairingPhones).toEqual(["972552597578"]);
 
     socket.pairingCode = "ABC";
@@ -616,6 +640,137 @@ describe("BaileysWhatsAppClient", () => {
     await flush();
     socket.pairingCode = "ABCD2345";
     await expectTransportCode(client.requestPairingCode("+972552597578"), "not_connected");
+  });
+
+  it("uses a browser name Baileys maps to a real companion, not OTHER_WEB_CLIENT", () => {
+    // companion-reg-client-utils.js: an unknown browser name becomes type 9.
+    // requestPairingCode sends that id as companion_platform_id (socket.js).
+    for (const purpose of ["qr", "pairing"] as const) {
+      const link = linkSocketConfig(purpose);
+      expect(getCompanionWebClientType(link.browser)).toBe(CompanionWebClientType.CHROME);
+      expect(link.browser[1]).toBe("Chrome");
+    }
+    expect(linkSocketConfig("qr").qrTimeout).toBeUndefined();
+    expect(linkSocketConfig("pairing").qrTimeout).toBeGreaterThanOrEqual(QR_WINDOW_MS);
+  });
+
+  it("requests the pairing code only after the first QR on an unregistered pairing socket", async () => {
+    const { client, sockets, purposes } = await setup();
+    await client.connect();
+    expect(purposes).toEqual(["qr"]);
+    const pending = client.requestPairingCode("+972 55-259-7578");
+    await flush();
+    expect(sockets.every((socket) => socket.pairingPhones.length === 0)).toBe(true);
+    expect(purposes).toEqual(["qr", "pairing"]);
+    const socket = sockets.at(-1);
+    if (!socket) throw new Error("missing socket");
+    expect(sockets[0]?.ended).toBe(true);
+    expect(socket.ended).toBe(false);
+    socket.emitConnection({ connection: "connecting" });
+    await flush();
+    expect(socket.pairingPhones).toEqual([]);
+    socket.emitConnection({ qr: "qr-pair" });
+    await expect(pending).resolves.toBe("ABCD2345");
+    expect(socket.pairingPhones).toEqual(["972552597578"]);
+  });
+
+  it("does not request a pairing code when the account is already registered", async () => {
+    const { client, sockets, purposes } = await setup({ registered: true });
+    await client.connect();
+    const socket = sockets[0];
+    socket?.emitConnection({ qr: "qr-registered" });
+    await flush();
+    await expectTransportCode(client.requestPairingCode("+972552597578"), "not_connected");
+    expect(socket?.pairingPhones).toEqual([]);
+    expect(socket?.ended).toBe(false);
+    expect(purposes).toEqual(["qr"]);
+  });
+
+  it("keeps the pairing socket when WhatsApp refreshes the QR", async () => {
+    const { client, sockets } = await setup();
+    const qrs: string[] = [];
+    client.on("qr", (event) => qrs.push(event.qr));
+    await client.connect();
+    const { socket, code } = await beginPairing(client, sockets);
+    await expect(code).resolves.toBe("ABCD2345");
+    const count = sockets.length;
+    socket.emitConnection({ qr: "qr-next" });
+    await vi.waitFor(() => expect(qrs).toContain("qr-next"));
+    expect(socket.ended).toBe(false);
+    expect(socket.pairingPhones).toEqual(["972552597578"]);
+    expect(sockets).toHaveLength(count);
+  });
+
+  it("does not close the pairing socket when the QR window ends", async () => {
+    useFakeTime();
+    const { client, sockets, qrPath } = await setup();
+    await client.connect();
+    const { socket, code } = await beginPairing(client, sockets);
+    await expect(code).resolves.toBe("ABCD2345");
+    await vi.waitFor(async () => {
+      expect((await stat(qrPath)).isFile()).toBe(true);
+    });
+    const count = sockets.length;
+    await vi.advanceTimersByTimeAsync(QR_WINDOW_MS);
+    await flush();
+    expect(socket.ended).toBe(false);
+    expect(sockets).toHaveLength(count);
+    expect(client.getState()).toBe("needs_relink");
+    await vi.waitFor(async () => {
+      await expect(stat(qrPath)).rejects.toThrow();
+    });
+    socket.emitConnection({ qr: "qr-after-window" });
+    await flush();
+    expect(socket.pairingPhones).toEqual(["972552597578"]);
+    await expect(stat(qrPath)).rejects.toThrow();
+  });
+
+  it("does not replace the socket after a pairing code when the link closes", async () => {
+    useFakeTime();
+    const { client, sockets } = await setup();
+    await client.connect();
+    const { socket, code } = await beginPairing(client, sockets);
+    await expect(code).resolves.toBe("ABCD2345");
+    const count = sockets.length;
+
+    socket.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.timedOut } } },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await flush();
+    expect(sockets).toHaveLength(count);
+    expect(client.getState()).toBe("needs_relink");
+
+    const again = client.requestPairingCode("+972552597578");
+    await flush();
+    const restarted = sockets.at(-1);
+    if (!restarted) throw new Error("missing socket");
+    expect(sockets.length).toBe(count + 1);
+    expect(restarted).not.toBe(socket);
+    restarted.emitConnection({ qr: "qr-again" });
+    await expect(again).resolves.toBe("ABCD2345");
+  });
+
+  it("does not open a logged-out replacement after a pairing code was handed out", async () => {
+    const { client, sockets } = await setup();
+    const notices: AccountNotice[] = [];
+    client.onAccount((notice) => notices.push(notice));
+    await client.connect();
+    const { socket, code } = await beginPairing(client, sockets);
+    await expect(code).resolves.toBe("ABCD2345");
+    const count = sockets.length;
+
+    socket.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } },
+    });
+    await flush();
+    expect(sockets).toHaveLength(count);
+    expect(client.getState()).toBe("needs_relink");
+    expect(notices).toContainEqual({ type: "account.logged_out" });
+    await flush();
+    expect(sockets).toHaveLength(count);
   });
 
   it("persists multi-file auth with mode 700 and 600 and saves on creds.update", async () => {
