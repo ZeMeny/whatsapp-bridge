@@ -1,0 +1,349 @@
+/**
+ * Transport boundary for one WhatsApp account.
+ *
+ * Later stages implement this with a real socket. Tests use the in-memory client
+ * in `./fake.ts`. This module does not open a network connection.
+ */
+
+/**
+ * Session state visible to the rest of the bridge.
+ *
+ * - `disconnected` means this process is not holding a session.
+ * - `connecting` means a socket is opening, or a link is still waiting.
+ * - `connected` means send, presence, read, and media download are allowed.
+ * - `needs_relink` means the account was logged out and must be linked again.
+ */
+export type ConnectionState = "disconnected" | "connecting" | "connected" | "needs_relink";
+
+/** Why a connection update happened, when the transport knows. `logged_out` ends in `needs_relink`. */
+export type ConnectionReason = "logged_out";
+
+export interface ConnectionUpdate {
+  state: ConnectionState;
+  /** Set for the reasons this layer understands. Adapters may omit it. */
+  reason?: ConnectionReason;
+}
+
+/** QR payload for a link that has not completed. Rendering a PNG is not this layer's job. */
+export interface QrEvent {
+  qr: string;
+}
+
+export type MediaKind = "image" | "audio" | "video" | "document" | "sticker";
+
+/** Media metadata carried on an inbound event. Bytes stay behind {@link WhatsAppClient.downloadMedia}. */
+export interface InboundMedia {
+  kind: MediaKind;
+  mimetype?: string;
+  sizeBytes?: number;
+  caption?: string;
+  filename?: string;
+}
+
+export interface OutboundMedia {
+  kind: MediaKind;
+  mimetype: string;
+  data: Uint8Array;
+  filename?: string;
+  caption?: string;
+}
+
+export interface DownloadedMedia {
+  kind: MediaKind;
+  mimetype: string;
+  data: Uint8Array;
+  filename?: string;
+}
+
+/** Person attached to a message. `id` may be a phone JID or a LID. */
+export interface MessageParticipant {
+  id: string;
+  /** E.164 phone number when the transport knows it. */
+  phone?: string;
+  /** Display name when the transport knows it. */
+  name?: string;
+}
+
+/**
+ * Inbound item as the transport sees it.
+ * `message` is ordinary chat content. The other kinds are delivered so a later
+ * stage can store them; this layer does not decide whether they wake a bot.
+ */
+export type InboundKind = "message" | "reaction" | "edit" | "protocol" | "status";
+
+export interface QuotedMessage {
+  id: string;
+  fromMe: boolean;
+  text?: string;
+}
+
+export interface InboundReaction {
+  emoji: string;
+  targetId: string;
+}
+
+export interface InboundEdit {
+  targetId: string;
+}
+
+export interface InboundMessage {
+  id: string;
+  chatId: string;
+  /** ISO-8601 timestamp. */
+  timestamp: string;
+  fromMe: boolean;
+  kind: InboundKind;
+  sender?: MessageParticipant;
+  text?: string;
+  quoted?: QuotedMessage;
+  /** Mentioned ids, JIDs or LIDs. */
+  mentions?: readonly string[];
+  media?: InboundMedia;
+  /** Present when `kind` is `reaction`. */
+  reaction?: InboundReaction;
+  /** Present when `kind` is `edit`. */
+  edit?: InboundEdit;
+}
+
+export interface OutboundMessage {
+  chatId: string;
+  text?: string;
+  replyToId?: string;
+  mentions?: readonly string[];
+  media?: OutboundMedia;
+}
+
+export interface SendResult {
+  /** Id assigned by the transport for the message it handed to the socket. */
+  id: string;
+}
+
+export type AccountPresence = "available" | "unavailable";
+export type ChatPresence = "composing" | "paused" | "recording";
+
+export type PresenceUpdate =
+  | { scope: "account"; presence: AccountPresence }
+  | { scope: "chat"; chatId: string; presence: ChatPresence };
+
+export interface MarkReadInput {
+  chatId: string;
+  /** Ids to mark read. The newest id is last. */
+  messageIds: readonly string[];
+}
+
+export interface DownloadMediaInput {
+  chatId: string;
+  messageId: string;
+}
+
+export interface WhatsAppClientEvents {
+  /** One inbound item. */
+  message: InboundMessage;
+  /** The session state changed. */
+  connection: ConnectionUpdate;
+  /** A new QR payload is ready. */
+  qr: QrEvent;
+}
+
+export type Unsubscribe = () => void;
+
+export type TransportErrorCode = "not_connected" | "invalid_message" | "media_unavailable";
+
+/** Failure from the transport. The message names the problem and never includes chat text. */
+export class TransportError extends Error {
+  readonly code: TransportErrorCode;
+
+  constructor(code: TransportErrorCode, message: string) {
+    super(message);
+    this.name = "TransportError";
+    this.code = code;
+  }
+}
+
+const MEDIA_KINDS: readonly MediaKind[] = ["image", "audio", "video", "document", "sticker"];
+const INBOUND_KINDS: readonly InboundKind[] = ["message", "reaction", "edit", "protocol", "status"];
+const ACCOUNT_PRESENCE: readonly AccountPresence[] = ["available", "unavailable"];
+const CHAT_PRESENCE: readonly ChatPresence[] = ["composing", "paused", "recording"];
+
+function blank(value: string): boolean {
+  return value.trim() === "";
+}
+
+function isOneOf<T extends string>(value: string, allowed: readonly T[]): value is T {
+  return (allowed as readonly string[]).includes(value);
+}
+
+function assertMediaKind(kind: string): asserts kind is MediaKind {
+  if (!isOneOf(kind, MEDIA_KINDS)) {
+    throw new TransportError("invalid_message", "Media kind is not supported");
+  }
+}
+
+/**
+ * Reject a send that has no destination, or neither text nor media.
+ * A media message may omit text. Mentions and reply ids, when set, must be non-empty.
+ */
+export function assertOutboundMessage(message: OutboundMessage): void {
+  if (blank(message.chatId)) {
+    throw new TransportError("invalid_message", "Outbound message is missing a chat id");
+  }
+  const text = message.text?.trim() ?? "";
+  if (text === "" && message.media === undefined) {
+    throw new TransportError("invalid_message", "Outbound message needs text or media");
+  }
+  if (message.replyToId !== undefined && blank(message.replyToId)) {
+    throw new TransportError("invalid_message", "Outbound reply id is empty");
+  }
+  if (message.mentions !== undefined) {
+    if (!Array.isArray(message.mentions) || message.mentions.some((id) => blank(id))) {
+      throw new TransportError("invalid_message", "Outbound mentions must be non-empty ids");
+    }
+  }
+  if (message.media !== undefined) {
+    assertMediaKind(message.media.kind);
+    if (blank(message.media.mimetype)) {
+      throw new TransportError("invalid_message", "Outbound media is missing a mimetype");
+    }
+    if (message.media.data.byteLength === 0) {
+      throw new TransportError("invalid_message", "Outbound media is empty");
+    }
+  }
+}
+
+/** Reject a presence update that names an empty chat or an unknown presence value. */
+export function assertPresenceUpdate(update: PresenceUpdate): void {
+  if (update.scope === "account") {
+    if (!isOneOf(update.presence, ACCOUNT_PRESENCE)) {
+      throw new TransportError("invalid_message", "Account presence is not supported");
+    }
+    return;
+  }
+  if (blank(update.chatId)) {
+    throw new TransportError("invalid_message", "Chat presence is missing a chat id");
+  }
+  if (!isOneOf(update.presence, CHAT_PRESENCE)) {
+    throw new TransportError("invalid_message", "Chat presence is not supported");
+  }
+}
+
+/** Reject a read receipt with no chat or no message ids. */
+export function assertMarkRead(input: MarkReadInput): void {
+  if (blank(input.chatId)) {
+    throw new TransportError("invalid_message", "Read receipt is missing a chat id");
+  }
+  if (!Array.isArray(input.messageIds) || input.messageIds.length === 0) {
+    throw new TransportError("invalid_message", "Read receipt is missing message ids");
+  }
+  if (input.messageIds.some((id) => blank(id))) {
+    throw new TransportError("invalid_message", "Read receipt has an empty message id");
+  }
+}
+
+/** Reject a download that does not name both the chat and the message. */
+export function assertDownloadMedia(input: DownloadMediaInput): void {
+  if (blank(input.chatId) || blank(input.messageId)) {
+    throw new TransportError(
+      "invalid_message",
+      "Media download is missing a chat id or message id",
+    );
+  }
+}
+
+/**
+ * Reject an inbound item the rest of the bridge cannot store.
+ * A reaction needs an emoji and a target. An edit needs a target. Bytes are not accepted here.
+ */
+export function assertInboundMessage(message: InboundMessage): void {
+  if (blank(message.id) || blank(message.chatId)) {
+    throw new TransportError("invalid_message", "Inbound message is missing an id or chat id");
+  }
+  if (blank(message.timestamp) || Number.isNaN(Date.parse(message.timestamp))) {
+    throw new TransportError("invalid_message", "Inbound message timestamp is not a valid date");
+  }
+  if (typeof message.fromMe !== "boolean" || !isOneOf(message.kind, INBOUND_KINDS)) {
+    throw new TransportError("invalid_message", "Inbound message kind is not supported");
+  }
+  if (message.mentions !== undefined) {
+    if (!Array.isArray(message.mentions) || message.mentions.some((id) => blank(id))) {
+      throw new TransportError("invalid_message", "Inbound mentions must be non-empty ids");
+    }
+  }
+  if (message.media !== undefined) {
+    assertMediaKind(message.media.kind);
+  }
+  if (
+    message.kind === "reaction" &&
+    (message.reaction === undefined ||
+      blank(message.reaction.emoji) ||
+      blank(message.reaction.targetId))
+  ) {
+    throw new TransportError("invalid_message", "Inbound reaction is missing an emoji or target");
+  }
+  if (message.kind === "edit" && (message.edit === undefined || blank(message.edit.targetId))) {
+    throw new TransportError("invalid_message", "Inbound edit is missing a target");
+  }
+}
+
+/** Validate bytes that a download returns. */
+export function assertDownloadedMedia(media: DownloadedMedia): void {
+  assertMediaKind(media.kind);
+  if (blank(media.mimetype)) {
+    throw new TransportError("invalid_message", "Downloaded media is missing a mimetype");
+  }
+  if (media.data.byteLength === 0) {
+    throw new TransportError("invalid_message", "Downloaded media is empty");
+  }
+}
+
+/**
+ * One WhatsApp account, as the rest of the bridge calls it.
+ * Implementations must not log message text.
+ */
+export interface WhatsAppClient {
+  /** State after the latest connection event. The initial state is `disconnected`. */
+  getState(): ConnectionState;
+
+  /**
+   * Open the session.
+   * Emits `connection` as the state changes. A caller that still needs a link
+   * receives `qr` while `connecting` and reaches `connected` only after the link succeeds.
+   */
+  connect(): Promise<void>;
+
+  /**
+   * Close the socket without logging the account out.
+   * Emits `connection` with `disconnected` when a session was open.
+   */
+  disconnect(): Promise<void>;
+
+  /**
+   * Send one message. Rejects with `not_connected` unless the state is `connected`,
+   * and with `invalid_message` when the payload has no chat or neither text nor media.
+   */
+  send(message: OutboundMessage): Promise<SendResult>;
+
+  /**
+   * Account presence, or a typing / recording indicator in one chat.
+   * Rejects with `not_connected` unless the state is `connected`.
+   */
+  setPresence(update: PresenceUpdate): Promise<void>;
+
+  /**
+   * Mark the given messages read (blue ticks).
+   * Rejects with `not_connected` unless the state is `connected`.
+   */
+  markRead(input: MarkReadInput): Promise<void>;
+
+  /**
+   * Download bytes for one inbound media message.
+   * Rejects with `not_connected` unless the state is `connected`,
+   * and with `media_unavailable` when the transport no longer has the file.
+   */
+  downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia>;
+
+  /** Subscribe to one event. The returned function removes that listener. */
+  on<K extends keyof WhatsAppClientEvents>(
+    event: K,
+    listener: (payload: WhatsAppClientEvents[K]) => void,
+  ): Unsubscribe;
+}

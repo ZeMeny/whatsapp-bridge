@@ -1,0 +1,181 @@
+/**
+ * In-memory {@link WhatsAppClient} for tests.
+ *
+ * `connect` emits `connecting` and then `connected`. It does not open a socket,
+ * and it does not emit a QR on its own. Tests push inbound messages, QR payloads,
+ * and connection states through the methods below. Outbound calls are stored on
+ * {@link FakeWhatsAppClient.sent}, {@link FakeWhatsAppClient.presence},
+ * {@link FakeWhatsAppClient.reads}, and {@link FakeWhatsAppClient.downloads}.
+ * Stored values are copies, so a test can mutate the object it passed in.
+ */
+
+import {
+  TransportError,
+  assertDownloadMedia,
+  assertDownloadedMedia,
+  assertInboundMessage,
+  assertMarkRead,
+  assertOutboundMessage,
+  assertPresenceUpdate,
+  type ConnectionState,
+  type ConnectionUpdate,
+  type DownloadMediaInput,
+  type DownloadedMedia,
+  type InboundMessage,
+  type MarkReadInput,
+  type OutboundMessage,
+  type PresenceUpdate,
+  type SendResult,
+  type Unsubscribe,
+  type WhatsAppClient,
+  type WhatsAppClientEvents,
+} from "./client.js";
+
+interface StagedMedia {
+  chatId: string;
+  messageId: string;
+  media: DownloadedMedia;
+}
+
+type ListenerMap = {
+  [K in keyof WhatsAppClientEvents]: Set<(payload: WhatsAppClientEvents[K]) => void>;
+};
+
+function copy<T>(value: T): T {
+  return structuredClone(value);
+}
+
+export class FakeWhatsAppClient implements WhatsAppClient {
+  /** Messages accepted by {@link send}, in call order. */
+  readonly sent: OutboundMessage[] = [];
+  /** Presence updates accepted by {@link setPresence}, in call order. */
+  readonly presence: PresenceUpdate[] = [];
+  /** Read receipts accepted by {@link markRead}, in call order. */
+  readonly reads: MarkReadInput[] = [];
+  /** Downloads that returned bytes, in call order. Failed downloads are not listed. */
+  readonly downloads: DownloadMediaInput[] = [];
+
+  private state: ConnectionState = "disconnected";
+  private nextId = 0;
+  private readonly media = new Map<string, DownloadedMedia>();
+  private readonly listeners: ListenerMap = {
+    message: new Set(),
+    connection: new Set(),
+    qr: new Set(),
+  };
+
+  getState(): ConnectionState {
+    return this.state;
+  }
+
+  async connect(): Promise<void> {
+    if (this.state === "connected") {
+      return;
+    }
+    this.emitConnection({ state: "connecting" });
+    // A listener may have moved the session (for example to needs_relink) during connecting.
+    if (this.state !== "connecting") {
+      return;
+    }
+    this.emitConnection({ state: "connected" });
+  }
+
+  async disconnect(): Promise<void> {
+    if (this.state === "disconnected") {
+      return;
+    }
+    this.emitConnection({ state: "disconnected" });
+  }
+
+  async send(message: OutboundMessage): Promise<SendResult> {
+    assertOutboundMessage(message);
+    this.requireConnected();
+    this.sent.push(copy(message));
+    this.nextId += 1;
+    return { id: `fake-${this.nextId}` };
+  }
+
+  async setPresence(update: PresenceUpdate): Promise<void> {
+    assertPresenceUpdate(update);
+    this.requireConnected();
+    this.presence.push(copy(update));
+  }
+
+  async markRead(input: MarkReadInput): Promise<void> {
+    assertMarkRead(input);
+    this.requireConnected();
+    this.reads.push(copy(input));
+  }
+
+  async downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia> {
+    assertDownloadMedia(input);
+    this.requireConnected();
+    const media = this.media.get(mediaKey(input.chatId, input.messageId));
+    if (media === undefined) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    this.downloads.push(copy(input));
+    return copy(media);
+  }
+
+  on<K extends keyof WhatsAppClientEvents>(
+    event: K,
+    listener: (payload: WhatsAppClientEvents[K]) => void,
+  ): Unsubscribe {
+    const listeners = this.listeners[event] as Set<(payload: WhatsAppClientEvents[K]) => void>;
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  }
+
+  /** Deliver one inbound item to `message` listeners. */
+  injectInbound(message: InboundMessage): void {
+    assertInboundMessage(message);
+    this.emit("message", copy(message));
+  }
+
+  /** Emit one QR payload. The value is the QR string, not a file path. */
+  emitQr(qr: string): void {
+    if (qr.trim() === "") {
+      throw new TransportError("invalid_message", "QR payload is empty");
+    }
+    this.emit("qr", { qr });
+  }
+
+  /** Move to `update.state` and emit `connection`. */
+  emitConnection(update: ConnectionUpdate): void {
+    this.state = update.state;
+    this.emit("connection", copy(update));
+  }
+
+  /**
+   * Bytes a later {@link downloadMedia} call returns for this chat and message.
+   * Staging the same id again replaces the previous bytes.
+   */
+  stageMedia(input: StagedMedia): void {
+    assertDownloadMedia(input);
+    assertDownloadedMedia(input.media);
+    this.media.set(mediaKey(input.chatId, input.messageId), copy(input.media));
+  }
+
+  private requireConnected(): void {
+    if (this.state !== "connected") {
+      throw new TransportError("not_connected", `WhatsApp client is ${this.state}`);
+    }
+  }
+
+  private emit<K extends keyof WhatsAppClientEvents>(
+    event: K,
+    payload: WhatsAppClientEvents[K],
+  ): void {
+    const listeners = this.listeners[event] as Set<(payload: WhatsAppClientEvents[K]) => void>;
+    for (const listener of [...listeners]) {
+      listener(payload);
+    }
+  }
+}
+
+function mediaKey(chatId: string, messageId: string): string {
+  return `${chatId}\0${messageId}`;
+}
