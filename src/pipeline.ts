@@ -22,6 +22,10 @@ import {
 export class InboundPipeline {
   private readonly debouncer: Debouncer;
   private batchSequence = 0;
+  /** True until the first group-name lookup after connect settles or gives up. */
+  private namesPending = true;
+  /** Messages already handed to a bot, so a later catch-up does not send them again. */
+  private readonly routed = new Set<string>();
 
   constructor(
     private readonly options: {
@@ -45,7 +49,12 @@ export class InboundPipeline {
     );
   }
 
-  /** Replay wakes that did not finish, after chat names are known. */
+  /** The first name lookup finished or gave up. Group wakes can use the directory now. */
+  noteNamesReady(): void {
+    this.namesPending = false;
+  }
+
+  /** Replay wakes that did not finish. Unknown groups wait while names are still pending. */
   catchUp(): void {
     const account = this.account();
     if (this.shouldHold()) {
@@ -59,7 +68,7 @@ export class InboundPipeline {
     }
     const batched = new Map<string, DebounceItem[]>();
     for (const message of this.options.db.undelivered(account)) {
-      if (message.held) continue;
+      if (message.held || this.wasRouted(message)) continue;
       const batchId = message.batchId;
       if (!batchId) continue;
       const route = routeMessage(message, this.options.config, this.options.directory, this.jids());
@@ -72,15 +81,18 @@ export class InboundPipeline {
     for (const [key, items] of batched) {
       const [bot, batchId, kind] = key.split("\0");
       if (!bot || !batchId) continue;
+      for (const item of items) this.rememberRouted(item.message);
       this.deliver(kind === "digest" ? "shabbat.digest" : "messages", bot, items, batchId);
     }
     const pending = this.options.db
       .pendingWakes(account)
+      .filter((message) => !this.wasRouted(message) && !this.shouldDefer(message))
       .map((message) => ({
         message,
         route: routeMessage(message, this.options.config, this.options.directory, this.jids()),
       }))
       .filter((item) => item.route.wake && item.route.bot);
+    for (const item of pending) this.rememberRouted(item.message);
     this.debouncer.pushPending(pending);
     this.releaseHeld();
   }
@@ -102,6 +114,7 @@ export class InboundPipeline {
       this.options.db.holdForDigest(account, inbound.chatId, inbound.id);
       return;
     }
+    if (this.shouldDefer(result.message)) return;
     const route = routeMessage(
       result.message,
       this.options.config,
@@ -109,6 +122,7 @@ export class InboundPipeline {
       this.jids(),
     );
     if (!route.wake || !route.bot) return;
+    this.rememberRouted(result.message);
     this.debouncer.push({ message: result.message, route });
   }
 
@@ -118,8 +132,10 @@ export class InboundPipeline {
     const held = this.options.db.heldWakes(account);
     const byBot = new Map<string, { batchId?: string; items: DebounceItem[] }>();
     for (const message of held) {
+      if (this.wasRouted(message) || this.shouldDefer(message)) continue;
       const route = routeMessage(message, this.options.config, this.options.directory, this.jids());
       if (!route.wake || !route.bot) continue;
+      this.rememberRouted(message);
       const key = `${route.bot}\0${message.batchId ?? ""}`;
       const bucket = byBot.get(key) ?? { batchId: message.batchId, items: [] };
       bucket.items.push({ message, route });
@@ -181,6 +197,24 @@ export class InboundPipeline {
         );
       }
     });
+  }
+
+  /**
+   * A group with no saved name stays unrouted until the first lookup settles.
+   * Private chats and groups already in the directory are routed immediately.
+   */
+  private shouldDefer(message: { chatId: string }): boolean {
+    if (!this.namesPending) return false;
+    if (!message.chatId.endsWith("@g.us")) return false;
+    return this.options.directory.nameOf(message.chatId) === undefined;
+  }
+
+  private rememberRouted(message: { chatId: string; id: string }): void {
+    this.routed.add(`${message.chatId}\0${message.id}`);
+  }
+
+  private wasRouted(message: { chatId: string; id: string }): boolean {
+    return this.routed.has(`${message.chatId}\0${message.id}`);
   }
 
   private account(): string {

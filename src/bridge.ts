@@ -45,6 +45,8 @@ export class Bridge {
   private readonly startedAt: number;
   private quietArmed = false;
   private nameAttempt = 0;
+  private namesSettled = false;
+  private namesInFlight: Promise<void> | undefined;
   private cancelNameRetry: (() => void) | undefined;
   private readonly unsubscribers: Unsubscribe[] = [];
   private previousState: ConnectionState = "disconnected";
@@ -165,6 +167,7 @@ export class Bridge {
     });
     await options.client.connect();
     await bridge.resolveNames();
+    bridge.settleNames();
     bridge.pipeline.catchUp();
     bridge.outbox.resume();
     bridge.armQuietEnd();
@@ -404,8 +407,20 @@ export class Bridge {
   /**
    * Group subjects are only available once the socket is open, and the first
    * fetch can still be empty. Each transition to connected starts again.
+   * One lookup runs at a time. When it settles, or the retries run out, group
+   * wakes that were waiting are routed from the directory.
    */
-  private async resolveNames(): Promise<void> {
+  private resolveNames(): Promise<void> {
+    if (this.client.getState() !== "connected") return Promise.resolve();
+    if (this.namesInFlight) return this.namesInFlight;
+    const run = this.resolveNamesOnce().finally(() => {
+      if (this.namesInFlight === run) this.namesInFlight = undefined;
+    });
+    this.namesInFlight = run;
+    return run;
+  }
+
+  private async resolveNamesOnce(): Promise<void> {
     this.clearNameRetry();
     if (this.client.getState() !== "connected") return;
     let chats: readonly { id: string; name: string }[];
@@ -414,9 +429,12 @@ export class Bridge {
     } catch {
       chats = [];
     }
-    if (this.client.getState() !== "connected") return;
+    if (this.client.getState() !== "connected") {
+      this.finishNames();
+      return;
+    }
     if (chats.length === 0) {
-      this.scheduleNameRetry();
+      if (!this.scheduleNameRetry()) this.finishNames();
       return;
     }
     this.nameAttempt = 0;
@@ -424,18 +442,43 @@ export class Bridge {
       this.directory.remember(chat.id, chat.name);
       this.db.upsertChat(this.config.account.name, chat.id, chat.name);
     }
-    await this.directory.save();
+    try {
+      await this.directory.save();
+    } catch {
+      // The in-memory directory is enough to route. The next lookup can save.
+    }
+    this.finishNames();
   }
 
-  private scheduleNameRetry(): void {
+  /**
+   * Stop waiting when this process will not open a socket.
+   * `connecting` and `needs_relink` still get a lookup when the socket opens.
+   */
+  private settleNames(): void {
+    if (this.namesSettled) return;
+    const state = this.client.getState();
+    if (state === "connecting" || state === "needs_relink") return;
+    if (state === "connected" && this.cancelNameRetry) return;
+    this.finishNames();
+  }
+
+  private finishNames(): void {
+    if (this.namesSettled) return;
+    this.namesSettled = true;
+    this.pipeline.noteNamesReady();
+    this.pipeline.catchUp();
+  }
+
+  private scheduleNameRetry(): boolean {
     const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
     const delay = delays[this.nameAttempt];
-    if (delay === undefined) return;
+    if (delay === undefined) return false;
     this.nameAttempt += 1;
     this.cancelNameRetry = this.clock.setTimer(() => {
       this.cancelNameRetry = undefined;
       void this.resolveNames();
     }, delay);
+    return true;
   }
 
   private armHebcal(): void {

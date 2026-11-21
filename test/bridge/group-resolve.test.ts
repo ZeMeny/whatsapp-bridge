@@ -71,11 +71,25 @@ class LateGroupsSocket implements AdapterSocket {
     return new Uint8Array();
   }
 
+  /** When set, the next open-socket list waits until `releaseGroups` resolves it. */
+  holdList = false;
+  listEntered = false;
+  private releaseList: ((rows: readonly { id: string; name: string }[]) => void) | undefined;
+
   async listGroups(): Promise<readonly { id: string; name: string }[]> {
     if (!this.opened) return [];
     this.listsAfterOpen += 1;
     if (this.listsAfterOpen <= this.emptyAfterOpen) return [];
-    return [{ id: GROUP, name: GROUP_NAME }];
+    if (!this.holdList) return [{ id: GROUP, name: GROUP_NAME }];
+    this.listEntered = true;
+    return new Promise((resolve) => {
+      this.releaseList = resolve;
+    });
+  }
+
+  releaseGroups(): void {
+    this.holdList = false;
+    this.releaseList?.([{ id: GROUP, name: GROUP_NAME }]);
   }
 
   end(): void {}
@@ -96,9 +110,18 @@ function groupMessage(id: string): AdapterMessage {
   };
 }
 
-async function start(socket: LateGroupsSocket) {
-  const dir = await tempDir();
-  await writeBridgeFiles(dir, { directory: false });
+function privateMessage(id: string): AdapterMessage {
+  return {
+    key: { remoteJid: "972501234567@s.whatsapp.net", fromMe: false, id },
+    messageTimestamp: 1_763_802_880,
+    pushName: "Chaya",
+    message: { conversation: id },
+  };
+}
+
+async function start(socket: LateGroupsSocket, existingDir?: string) {
+  const dir = existingDir ?? (await tempDir());
+  if (!existingDir) await writeBridgeFiles(dir, { directory: false });
   const clock = mondayClock();
   const posts: { url: string; body: string }[] = [];
   const client = new BaileysWhatsAppClient({
@@ -167,5 +190,66 @@ describe("group names after the socket opens", () => {
     expect(dama).toHaveLength(1);
     expect(messagesPayloadSchema.parse(JSON.parse(dama[0]?.body ?? "{}")).routed_to).toBe("dama");
     await bridge.close();
+  });
+
+  it("routes a group notify that arrives while listGroups is still in flight to Dama", async () => {
+    const socket = new LateGroupsSocket();
+    socket.holdList = true;
+    const { bridge, clock, posts } = await start(socket);
+    socket.emitConnection({ connection: "open" });
+    await settle();
+    expect(socket.listEntered).toBe(true);
+
+    socket.emitUpsert({ type: "notify", messages: [privateMessage("private-while-listing")] });
+    socket.emitUpsert({ type: "notify", messages: [groupMessage("group-while-listing")] });
+    clock.advance(20_000);
+    await settle();
+    expect(posts.some((post) => post.body.includes("private-while-listing"))).toBe(true);
+    expect(posts.some((post) => post.body.includes("group-while-listing"))).toBe(false);
+
+    socket.releaseGroups();
+    await settle();
+    clock.advance(20_000);
+    await settle();
+    const groupPosts = posts.filter((post) => post.body.includes("group-while-listing"));
+    expect(groupPosts).toHaveLength(1);
+    expect(groupPosts[0]?.url).toContain("/dama");
+    expect(messagesPayloadSchema.parse(JSON.parse(groupPosts[0]?.body ?? "{}")).routed_to).toBe(
+      "dama",
+    );
+    expect(
+      posts.some(
+        (post) => post.url.includes("/eliezer") && post.body.includes("group-while-listing"),
+      ),
+    ).toBe(false);
+    await bridge.close();
+  });
+
+  it("catches up a pending group message as Dama once the restarted socket resolves the name", async () => {
+    const firstSocket = new LateGroupsSocket();
+    const first = await start(firstSocket);
+    firstSocket.emitUpsert({ type: "notify", messages: [groupMessage("group-before-directory")] });
+    await settle();
+    await expect(readFile(join(first.dir, "chat-directory.json"), "utf8")).rejects.toThrow();
+    await first.bridge.close();
+
+    const secondSocket = new LateGroupsSocket();
+    const second = await start(secondSocket, first.dir);
+    second.clock.advance(30_000);
+    await settle();
+    expect(second.posts.some((post) => post.body.includes("group-before-directory"))).toBe(false);
+
+    secondSocket.emitConnection({ connection: "open" });
+    await settle();
+    expect(await readFile(join(second.dir, "chat-directory.json"), "utf8")).toContain(GROUP_NAME);
+    second.clock.advance(20_000);
+    await settle();
+    const groupPosts = second.posts.filter((post) => post.body.includes("group-before-directory"));
+    expect(groupPosts).toHaveLength(1);
+    expect(groupPosts[0]?.url).toContain("/dama");
+    expect(messagesPayloadSchema.parse(JSON.parse(groupPosts[0]?.body ?? "{}")).routed_to).toBe(
+      "dama",
+    );
+    await second.bridge.close();
   });
 });
