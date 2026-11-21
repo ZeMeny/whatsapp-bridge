@@ -1,0 +1,9 @@
+{
+  "title": "Pesach 5787",
+  "location": { "tzid": "Asia/Jerusalem", "geonameid": 293788 },
+  "items": [
+    { "title": "פֶּסַח א׳", "date": "2027-04-22", "category": "holiday", "yomtov": true },
+    { "title": "הַבְדָּלָה", "date": "2027-04-22T19:53:00+03:00", "category": "havdalah" },
+    { "title": "פֶּסַח ב׳ (חוה״מ)", "date": "2027-04-23", "category": "holiday" }
+  ]
+}
