@@ -57,6 +57,25 @@ describe("Shabbat and Yom Tov windows", () => {
     expect(chanukah).toEqual([]);
   });
 
+  it("honours a later fallback end weekday", () => {
+    const sundayMorning = fallbackQuiet(
+      Date.parse("2026-11-22T10:00:00+02:00"),
+      zone,
+      "12:00",
+      "21:00",
+      "sun",
+    );
+    const sundayNight = fallbackQuiet(
+      Date.parse("2026-11-22T21:00:00+02:00"),
+      zone,
+      "12:00",
+      "21:00",
+      "sun",
+    );
+    expect(sundayMorning.active).toBe(true);
+    expect(sundayNight.active).toBe(false);
+  });
+
   it("falls back to Friday 12:00 through Saturday 21:00 when there is no feed", () => {
     const friday = fallbackQuiet(Date.parse("2026-11-20T12:01:00+02:00"), zone, "12:00", "21:00");
     const saturdayNight = fallbackQuiet(

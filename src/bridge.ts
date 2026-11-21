@@ -98,6 +98,7 @@ export class Bridge {
       timeZone: config.timezone,
       startTime: config.shabbat.start_time,
       fallbackEnd: config.shabbat.fallback_end.time,
+      fallbackWeekday: config.shabbat.fallback_end.weekday,
       israel: config.shabbat.source.israel,
       havdalah: config.shabbat.source.havdalah,
       fetchImpl: options.fetchImpl ?? fetch,

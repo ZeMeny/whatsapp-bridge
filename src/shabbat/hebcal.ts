@@ -43,6 +43,7 @@ export class HebcalCalendar {
       timeZone: string;
       startTime: string;
       fallbackEnd: string;
+      fallbackWeekday?: string;
       israel?: boolean;
       havdalah?: string;
       fetchImpl: typeof fetch;
@@ -85,6 +86,7 @@ export class HebcalCalendar {
         this.options.timeZone,
         this.options.startTime,
         this.options.fallbackEnd,
+        this.options.fallbackWeekday,
       );
     }
     return quietAt(this.windows, nowMs);

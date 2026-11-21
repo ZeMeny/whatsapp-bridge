@@ -95,11 +95,28 @@ export function quietAt(windows: readonly QuietWindow[], nowMs: number): QuietSt
  * Used when Hebcal cannot be reached and there is no usable cache.
  * Friday 12:00 until Saturday 21:00, Asia/Jerusalem by default. Midweek holidays are not blocked.
  */
+const FROM_FRIDAY = ["Fri", "Sat", "Sun", "Mon", "Tue", "Wed", "Thu"];
+
+function weekdayShort(token: string): string {
+  const key = token.trim().toLowerCase().slice(0, 3);
+  const names: Record<string, string> = {
+    sun: "Sun",
+    mon: "Mon",
+    tue: "Tue",
+    wed: "Wed",
+    thu: "Thu",
+    fri: "Fri",
+    sat: "Sat",
+  };
+  return names[key] ?? "Sat";
+}
+
 export function fallbackQuiet(
   nowMs: number,
   timeZone: string,
   startTime: string,
   endTime: string,
+  endWeekday = "Sat",
 ): QuietState {
   const parts = zonedParts(nowMs, timeZone);
   const start = parseHourMinute(startTime);
@@ -107,11 +124,15 @@ export function fallbackQuiet(
   const startMinutes = start.hour * 60 + start.minute;
   const endMinutes = end.hour * 60 + end.minute;
   const nowMinutes = parts.hour * 60 + parts.minute;
-  const onFriday = parts.weekday === "Fri" && nowMinutes >= startMinutes;
-  const onSaturday = parts.weekday === "Sat" && nowMinutes < endMinutes;
-  if (!onFriday && !onSaturday)
+  const nowOffset = FROM_FRIDAY.indexOf(parts.weekday);
+  const endOffset = FROM_FRIDAY.indexOf(weekdayShort(endWeekday));
+  const onStart =
+    nowOffset === 0 && nowMinutes >= startMinutes && (endOffset > 0 || nowMinutes < endMinutes);
+  const between = nowOffset > 0 && nowOffset < endOffset;
+  const onEnd = nowOffset === endOffset && endOffset > 0 && nowMinutes < endMinutes;
+  if (!onStart && !between && !onEnd)
     return { active: false, kind: null, sendAllowed: true, endsAt: null };
-  const endDay = onFriday ? addDays(parts.year, parts.month, parts.day, 1) : parts;
+  const endDay = addDays(parts.year, parts.month, parts.day, endOffset - nowOffset);
   const ends = zonedInstant(endDay.year, endDay.month, endDay.day, end.hour, end.minute, timeZone);
   return {
     active: true,
