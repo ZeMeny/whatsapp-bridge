@@ -46,8 +46,8 @@ Branch: `feat/02-baileys-adapter`
 **Tests.** Baileys mock: a PNG file is created, after 5 minutes QR generation stops, `loggedOut` moves to `needs_relink`, reconnect with backoff, after a simulated "scan" the state is `connected` and the PNG is deleted. No WhatsApp connection in CI.
 
 **Acceptance criteria (partial; the `wab qr` CLI is completed in stage 6).**
-- [ ] 2.1 The adapter implements `WhatsAppClient`, and the tests against the mock are green.
-- [ ] 2.2 The QR flow matches the SPEC description (file, refresh, expiry, events) without a real session.
+- [x] 2.1 The adapter implements `WhatsAppClient`, and the tests against the mock are green.
+- [x] 2.2 The QR flow matches the SPEC description (file, refresh, expiry, events) without a real session.
 
 ### Stage 3 — SQLite storage, dedup, and retention
 Branch: `feat/03-sqlite-dedup-retention`
@@ -194,6 +194,7 @@ Each stage is a small PR; rollback = revert of the last PR. Until the bridge is 
 - 2026-11-21 — auth state: `useMultiFileAuthState` on disk, not a store in SQLite, unless it turns out to be needed (in which case the SPEC and the plan are updated).
 - 2026-11-21 — each stage is a separate PR in the private repo, written by a cloud agent, with an independent review, and Meny merges. No code before Gate B.
 - 2026-11-21, 21:03 (Israel time) — Meny approved the PLAN (Gate B). Documents translated to English; Hebrew originals kept as `SPEC.he.md` and `PLAN.he.md`.
+- 2026-11-21 — Meny: stages 2 through 7 land on one branch and one PR (dev-loop), instead of a PR per stage. Scope of each stage is unchanged.
 
 ## Notes / next session
 - Gate B approved on 2026-11-21, 21:03 (Israel time). Next: Meny creates the repo and adds `meny-bot`, then start stage 0.

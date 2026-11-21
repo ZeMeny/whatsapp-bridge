@@ -14,6 +14,7 @@ secrets.json
 /session/
 auth_info*/
 creds.json
+qr.png
 
 # Database, downloaded media, logs, and the Hebcal cache.
 *.db
