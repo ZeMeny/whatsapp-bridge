@@ -61,6 +61,65 @@ describe("run.sh", () => {
       stop(first);
     }
   });
+
+  it("resets the restart delay after a child that stayed up", async () => {
+    const dir = await tempDir();
+    const mark = join(dir, "marks.txt");
+    const childScript = join(dir, "child.mjs");
+    await writeFile(
+      childScript,
+      [
+        'import { appendFileSync, readFileSync } from "node:fs";',
+        "const mark = process.env.MARK;",
+        "let count = 0;",
+        "try { count = readFileSync(mark, 'utf8').split('\\n').filter(Boolean).length; } catch {}",
+        "appendFileSync(mark, String(Date.now()) + '\\n');",
+        "if (count === 2) setTimeout(() => process.exit(0), 3000);",
+        "else process.exit(0);",
+        "",
+      ].join("\n"),
+    );
+    const root = fileURLToPath(new URL("../..", import.meta.url));
+    const env = {
+      ...process.env,
+      WAB_DATA_DIR: dir,
+      WAB_RESTART_DELAY: "1",
+      WAB_STABLE_SEC: "2",
+      WAB_CHILD_CMD: `node ${childScript}`,
+      WAB_ALLOW_REAL_SOCKET: "0",
+      MARK: mark,
+    };
+    const supervisor = spawn("sh", ["scripts/run.sh"], {
+      cwd: root,
+      env,
+      detached: true,
+      stdio: "ignore",
+    });
+    try {
+      await waitFor(async () => {
+        try {
+          return (await readFile(mark, "utf8")).trim().split("\n").length >= 5;
+        } catch {
+          return false;
+        }
+      }, 20_000);
+      const stamps = (await readFile(mark, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => Number(line));
+      const gap = (index: number) => (stamps[index + 1] ?? 0) - (stamps[index] ?? 0);
+      expect(gap(0)).toBeGreaterThan(500);
+      expect(gap(0)).toBeLessThan(2_500);
+      expect(gap(1)).toBeGreaterThan(1_500);
+      expect(gap(1)).toBeLessThan(3_500);
+      expect(gap(2)).toBeGreaterThan(3_200);
+      expect(gap(2)).toBeLessThan(6_000);
+      expect(gap(3)).toBeGreaterThan(500);
+      expect(gap(3)).toBeLessThan(2_500);
+    } finally {
+      stop(supervisor);
+    }
+  }, 25_000);
 });
 
 function stop(child: ChildProcess): void {
@@ -86,9 +145,9 @@ async function collect(child: ChildProcess): Promise<string> {
   return text;
 }
 
-async function waitFor(check: () => Promise<boolean>): Promise<void> {
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 15_000): Promise<void> {
   const start = Date.now();
-  while (Date.now() - start < 15_000) {
+  while (Date.now() - start < timeoutMs) {
     if (await check()) return;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }

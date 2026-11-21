@@ -602,10 +602,11 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   async listChats(): Promise<readonly { id: string; name: string }[]> {
-    const list = this.socket?.listGroups;
-    if (!list || this.state !== "connected") return [];
+    const socket = this.socket;
+    const list = socket?.listGroups;
+    if (!socket || !list || this.state !== "connected") return [];
     try {
-      return await list();
+      return await list.call(socket);
     } catch {
       return [];
     }

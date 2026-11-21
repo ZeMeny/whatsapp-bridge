@@ -44,6 +44,8 @@ export class Bridge {
   readonly qrPath: string;
   private readonly startedAt: number;
   private quietArmed = false;
+  private nameAttempt = 0;
+  private cancelNameRetry: (() => void) | undefined;
   private readonly unsubscribers: Unsubscribe[] = [];
   private previousState: ConnectionState = "disconnected";
   private readonly qr: QrWindow;
@@ -172,6 +174,7 @@ export class Bridge {
   }
 
   async close(): Promise<void> {
+    this.clearNameRetry();
     for (const stop of this.unsubscribers) stop();
     this.unsubscribers.length = 0;
     await this.client.disconnect();
@@ -337,6 +340,12 @@ export class Bridge {
         const previous = this.previousState;
         this.previousState = update.state;
         this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
+        if (update.state === "connected") {
+          this.nameAttempt = 0;
+          void this.resolveNames();
+        } else {
+          this.clearNameRetry();
+        }
         if (update.state === "connected" && previous === "needs_relink") {
           void deleteQrPng(this.qrPath);
           this.qr.stop();
@@ -387,19 +396,46 @@ export class Bridge {
     return this.config.media.auto_download.some((entry) => entry === chatId || entry === name);
   }
 
+  private clearNameRetry(): void {
+    this.cancelNameRetry?.();
+    this.cancelNameRetry = undefined;
+  }
+
+  /**
+   * Group subjects are only available once the socket is open, and the first
+   * fetch can still be empty. Each transition to connected starts again.
+   */
   private async resolveNames(): Promise<void> {
+    this.clearNameRetry();
+    if (this.client.getState() !== "connected") return;
     let chats: readonly { id: string; name: string }[];
     try {
       chats = await this.client.listChats();
     } catch {
+      chats = [];
+    }
+    if (this.client.getState() !== "connected") return;
+    if (chats.length === 0) {
+      this.scheduleNameRetry();
       return;
     }
-    if (chats.length === 0) return;
+    this.nameAttempt = 0;
     for (const chat of chats) {
       this.directory.remember(chat.id, chat.name);
       this.db.upsertChat(this.config.account.name, chat.id, chat.name);
     }
     await this.directory.save();
+  }
+
+  private scheduleNameRetry(): void {
+    const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
+    const delay = delays[this.nameAttempt];
+    if (delay === undefined) return;
+    this.nameAttempt += 1;
+    this.cancelNameRetry = this.clock.setTimer(() => {
+      this.cancelNameRetry = undefined;
+      void this.resolveNames();
+    }, delay);
   }
 
   private armHebcal(): void {

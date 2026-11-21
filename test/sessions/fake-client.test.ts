@@ -40,6 +40,18 @@ async function expectTransportCode(
 }
 
 describe("FakeWhatsAppClient", () => {
+  it("hides the group list until the client is connected", async () => {
+    const client = new FakeWhatsAppClient();
+    client.setChats([{ id: "120363012345678901@g.us", name: "דלוין עד 120" }]);
+    expect(await client.listChats()).toEqual([]);
+    await client.connect();
+    expect(await client.listChats()).toEqual([
+      { id: "120363012345678901@g.us", name: "דלוין עד 120" },
+    ]);
+    await client.disconnect();
+    expect(await client.listChats()).toEqual([]);
+  });
+
   it("implements the WhatsAppClient transport", () => {
     const client: WhatsAppClient = new FakeWhatsAppClient();
     expect(client.getState()).toBe("disconnected");

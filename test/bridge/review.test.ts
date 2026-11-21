@@ -45,6 +45,29 @@ async function boot(options?: {
 }
 
 describe("review fixes", () => {
+  it("sets replyFromMe from the stored message", async () => {
+    const { bridge, client, clock } = await boot();
+    const chat = "972501234567@s.whatsapp.net";
+    client.injectInbound(inbound({ id: "mine", chatId: chat, fromMe: true, text: "ours" }));
+    client.injectInbound(inbound({ id: "theirs", chatId: chat, fromMe: false, text: "theirs" }));
+    for (const replyTo of ["mine", "theirs"]) {
+      const response = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+        method: "POST",
+        headers: { authorization: "Bearer test-token", "content-type": "application/json" },
+        body: JSON.stringify({ chat, text: `reply ${replyTo}`, reply_to: replyTo }),
+      });
+      expect(response.status).toBe(202);
+    }
+    clock.advance(10_000);
+    await settle();
+    const replies = client.sent.filter((message) => message.replyToId !== undefined);
+    expect(replies.map((message) => [message.replyToId, message.replyFromMe])).toEqual([
+      ["mine", true],
+      ["theirs", false],
+    ]);
+    await bridge.close();
+  });
+
   it("routes דלוין עד 120 from the linked group list without a directory file", async () => {
     const client = new FakeWhatsAppClient();
     client.setChats([{ id: GROUP, name: "דלוין עד 120" }]);

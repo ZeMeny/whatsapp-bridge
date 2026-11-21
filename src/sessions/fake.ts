@@ -121,6 +121,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   }
 
   async listChats(): Promise<readonly { id: string; name: string }[]> {
+    if (this.state !== "connected") return [];
     return this.chats.map((chat) => ({ ...chat }));
   }
 

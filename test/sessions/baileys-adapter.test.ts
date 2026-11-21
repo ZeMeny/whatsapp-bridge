@@ -688,6 +688,30 @@ describe("BaileysWhatsAppClient", () => {
     }
   });
 
+  it("passes replyFromMe through to the quoted key", async () => {
+    const { client, sockets } = await setup({ registered: true });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    await client.send({
+      chatId: "972501234567@s.whatsapp.net",
+      text: "ours",
+      replyToId: "mine",
+      replyFromMe: true,
+    });
+    await client.send({
+      chatId: "972501234567@s.whatsapp.net",
+      text: "theirs",
+      replyToId: "theirs",
+      replyFromMe: false,
+    });
+    expect(sockets[0]?.sent.map((input) => [input.replyToId, input.replyFromMe])).toEqual([
+      ["mine", true],
+      ["theirs", undefined],
+    ]);
+    await client.disconnect();
+  });
+
   it("downloads media from disk after the in-memory cache is gone", async () => {
     const first = await setup({ registered: true });
     await first.client.connect();
