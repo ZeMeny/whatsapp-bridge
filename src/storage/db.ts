@@ -27,6 +27,7 @@ export interface StoredMessage {
   edit?: InboundEdit;
   wakes: boolean;
   held: boolean;
+  delivered: boolean;
   batchId?: string;
 }
 
@@ -54,6 +55,7 @@ interface MessageRow {
   edit_json: string | null;
   wakes: number;
   held: number;
+  delivered: number;
   batch_id: string | null;
 }
 
@@ -68,6 +70,7 @@ export class BridgeDb {
     this.db = new DatabaseSync(filePath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.migrate();
+    this.ensureColumn("messages", "delivered", "INTEGER NOT NULL DEFAULT 0");
   }
 
   static async open(dataDir: string): Promise<BridgeDb> {
@@ -94,8 +97,8 @@ export class BridgeDb {
         .prepare(
           `INSERT INTO messages (
             account, chat_id, msg_id, timestamp, from_me, kind, sender_json, text,
-            quoted_json, mentions_json, media_json, reaction_json, edit_json, wakes, held, batch_id
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            quoted_json, mentions_json, media_json, reaction_json, edit_json, wakes, held, delivered, batch_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           message.account,
@@ -113,6 +116,7 @@ export class BridgeDb {
           json(message.edit),
           message.wakes ? 1 : 0,
           message.held ? 1 : 0,
+          message.delivered ? 1 : 0,
           message.batchId ?? null,
         );
       this.db
@@ -189,9 +193,10 @@ export class BridgeDb {
     return rows.map(mapRow).reverse();
   }
 
+  /** Record the batch id. Delivery is a separate flag, so a restart can resend the same id. */
   setBatch(account: string, ids: readonly { chatId: string; id: string }[], batchId: string): void {
     const statement = this.db.prepare(
-      "UPDATE messages SET batch_id = ?, held = 0 WHERE account = ? AND chat_id = ? AND msg_id = ?",
+      "UPDATE messages SET batch_id = ? WHERE account = ? AND chat_id = ? AND msg_id = ? AND delivered = 0",
     );
     this.db.exec("BEGIN");
     try {
@@ -203,19 +208,23 @@ export class BridgeDb {
     }
   }
 
+  markDelivered(batchId: string): void {
+    this.db.prepare("UPDATE messages SET delivered = 1, held = 0 WHERE batch_id = ?").run(batchId);
+  }
+
   holdForDigest(account: string, chatId: string, id: string): void {
     this.db
       .prepare(
-        "UPDATE messages SET held = 1 WHERE account = ? AND chat_id = ? AND msg_id = ? AND batch_id IS NULL",
+        "UPDATE messages SET held = 1 WHERE account = ? AND chat_id = ? AND msg_id = ? AND delivered = 0",
       )
       .run(account, chatId, id);
   }
 
-  /** Waking messages saved during Shabbat that have not been delivered yet. */
+  /** Waking messages saved during Shabbat that have not been given a batch yet. */
   heldWakes(account: string): StoredMessage[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM messages WHERE account = ? AND wakes = 1 AND held = 1 AND batch_id IS NULL ORDER BY timestamp ASC",
+        "SELECT * FROM messages WHERE account = ? AND wakes = 1 AND held = 1 AND delivered = 0 ORDER BY timestamp ASC",
       )
       .all(account) as unknown as MessageRow[];
     return rows.map(mapRow);
@@ -225,7 +234,17 @@ export class BridgeDb {
   pendingWakes(account: string): StoredMessage[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM messages WHERE account = ? AND wakes = 1 AND held = 0 AND batch_id IS NULL ORDER BY timestamp ASC",
+        "SELECT * FROM messages WHERE account = ? AND wakes = 1 AND held = 0 AND delivered = 0 AND batch_id IS NULL ORDER BY timestamp ASC",
+      )
+      .all(account) as unknown as MessageRow[];
+    return rows.map(mapRow);
+  }
+
+  /** Batches that were handed to the webhook and have not succeeded yet. */
+  undelivered(account: string): StoredMessage[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE account = ? AND wakes = 1 AND delivered = 0 AND batch_id IS NOT NULL ORDER BY timestamp ASC",
       )
       .all(account) as unknown as MessageRow[];
     return rows.map(mapRow);
@@ -334,6 +353,51 @@ export class BridgeDb {
     return row.ts;
   }
 
+  listWebhookHealth(): WebhookHealthRow[] {
+    const rows = this.db.prepare("SELECT * FROM webhook_health").all() as unknown as {
+      bot: string;
+      failure_started_at: number | null;
+      last_failure_at: number | null;
+      last_success_at: number | null;
+      failures_json: string | null;
+    }[];
+    return rows.map((row) => ({
+      bot: row.bot,
+      failureStartedAt: row.failure_started_at ?? undefined,
+      lastFailureAt: row.last_failure_at ?? undefined,
+      lastSuccessAt: row.last_success_at ?? undefined,
+      failures: row.failures_json ? (JSON.parse(row.failures_json) as number[]) : [],
+    }));
+  }
+
+  saveWebhookHealth(row: WebhookHealthRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO webhook_health (bot, failure_started_at, last_failure_at, last_success_at, failures_json)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (bot) DO UPDATE SET
+           failure_started_at = excluded.failure_started_at,
+           last_failure_at = excluded.last_failure_at,
+           last_success_at = excluded.last_success_at,
+           failures_json = excluded.failures_json`,
+      )
+      .run(
+        row.bot,
+        row.failureStartedAt ?? null,
+        row.lastFailureAt ?? null,
+        row.lastSuccessAt ?? null,
+        JSON.stringify(row.failures),
+      );
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as {
+      name: string;
+    }[];
+    if (columns.some((item) => item.name === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+
   private migrate(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS messages (
@@ -352,6 +416,7 @@ export class BridgeDb {
         edit_json TEXT,
         wakes INTEGER NOT NULL,
         held INTEGER NOT NULL DEFAULT 0,
+        delivered INTEGER NOT NULL DEFAULT 0,
         batch_id TEXT,
         PRIMARY KEY (account, chat_id, msg_id)
       );
@@ -367,6 +432,13 @@ export class BridgeDb {
         chat_id TEXT NOT NULL,
         name TEXT,
         PRIMARY KEY (account, chat_id)
+      );
+      CREATE TABLE IF NOT EXISTS webhook_health (
+        bot TEXT PRIMARY KEY,
+        failure_started_at INTEGER,
+        last_failure_at INTEGER,
+        last_success_at INTEGER,
+        failures_json TEXT
       );
       CREATE TABLE IF NOT EXISTS outbox (
         id TEXT PRIMARY KEY,
@@ -384,6 +456,14 @@ export class BridgeDb {
       );
     `);
   }
+}
+
+export interface WebhookHealthRow {
+  bot: string;
+  failureStartedAt?: number;
+  lastFailureAt?: number;
+  lastSuccessAt?: number;
+  failures: number[];
 }
 
 export type OutboxStatus = "queued" | "held_shabbat" | "sending" | "sent" | "failed" | "cancelled";
@@ -437,6 +517,7 @@ function mapRow(row: MessageRow): StoredMessage {
     kind: row.kind as InboundKind,
     wakes: row.wakes === 1,
     held: row.held === 1,
+    delivered: row.delivered === 1,
   };
   const sender = parseJson<MessageParticipant>(row.sender_json);
   const quoted = parseJson<QuotedMessage>(row.quoted_json);

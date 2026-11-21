@@ -16,10 +16,11 @@ export function routeMessage(
   message: StoredMessage,
   config: AppConfig,
   directory: ChatDirectory,
+  accountJids: readonly string[] = [],
 ): RouteDecision {
   const chatName = directory.nameOf(message.chatId) ?? message.chatId;
   const chatType = message.chatId.endsWith("@g.us") ? "group" : "private";
-  const addressedToBot = isAddressed(message, config.account.phone);
+  const addressedToBot = isAddressed(message, config.account.phone, accountJids);
   const ignored = config.routing.ignore_chats.some(
     (entry) => entry === message.chatId || entry === chatName,
   );
@@ -60,11 +61,17 @@ export function routeMessage(
   };
 }
 
-function isAddressed(message: StoredMessage, phone: string): boolean {
+function isAddressed(
+  message: StoredMessage,
+  phone: string,
+  accountJids: readonly string[],
+): boolean {
   if (message.quoted?.fromMe) return true;
   const digits = phone.replace(/\D/g, "");
-  return (message.mentions ?? []).some((mention) => {
-    const user = mention.split("@")[0]?.split(":")[0] ?? "";
-    return user === digits || mention.replace(/\D/g, "") === digits;
-  });
+  const users = new Set([digits, ...accountJids.map(userPart)].filter((user) => user !== ""));
+  return (message.mentions ?? []).some((mention) => users.has(userPart(mention)));
+}
+
+function userPart(jid: string): string {
+  return jid.split("@")[0]?.split(":")[0] ?? "";
 }

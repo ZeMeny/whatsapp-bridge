@@ -20,7 +20,12 @@ import { saveMediaFile } from "./media/files.js";
 import { Outbox, type EnqueueResult } from "./outbox/outbox.js";
 import { InboundPipeline } from "./pipeline.js";
 import { deleteQrPng, QR_WINDOW_MS, QrWindow, type AccountNotice } from "./sessions/qr.js";
-import type { ConnectionState, InboundMessage, WhatsAppClient } from "./sessions/client.js";
+import type {
+  ConnectionState,
+  InboundMessage,
+  Unsubscribe,
+  WhatsAppClient,
+} from "./sessions/client.js";
 import { HebcalCalendar } from "./shabbat/hebcal.js";
 import { BridgeDb, type OutboxRow, type StoredMessage } from "./storage/db.js";
 import { deleteExpiredMedia } from "./storage/retention.js";
@@ -39,6 +44,7 @@ export class Bridge {
   readonly qrPath: string;
   private readonly startedAt: number;
   private quietArmed = false;
+  private readonly unsubscribers: Unsubscribe[] = [];
   private previousState: ConnectionState = "disconnected";
   private readonly qr: QrWindow;
   private server: Server | undefined;
@@ -92,11 +98,22 @@ export class Bridge {
       timeZone: config.timezone,
       startTime: config.shabbat.start_time,
       fallbackEnd: config.shabbat.fallback_end.time,
+      israel: config.shabbat.source.israel,
+      havdalah: config.shabbat.source.havdalah,
       fetchImpl: options.fetchImpl ?? fetch,
       enabled: config.shabbat.enabled,
     });
     await calendar.load();
-    const dispatcher = new WebhookDispatcher(secrets, clock, options.postImpl ?? defaultPost);
+    const dispatcher = new WebhookDispatcher(
+      secrets,
+      clock,
+      options.postImpl ?? defaultPost,
+      undefined,
+      {
+        rows: db.listWebhookHealth(),
+        save: (row) => db.saveWebhookHealth(row),
+      },
+    );
     const pipeline = new InboundPipeline({
       db,
       directory,
@@ -106,7 +123,21 @@ export class Bridge {
       calendar,
       client: options.client,
     });
-    const outbox = new Outbox({ db, clock, config, calendar, client: options.client });
+    const outbox = new Outbox({
+      db,
+      clock,
+      config,
+      calendar,
+      client: options.client,
+      onFailed: (row) => {
+        void dispatcher.deliver(config.routing.default, {
+          type: "outbox.failed",
+          account: config.account.name,
+          id: row.id,
+          chat_id: row.chatId,
+        });
+      },
+    });
     const log =
       options.logger ?? (await createBridgeLogger(join(options.dataDir, "logs"), clock.now()));
     const bridge = new Bridge(
@@ -125,17 +156,23 @@ export class Bridge {
       log,
     );
     bridge.bindClient();
-    bridge.armQuietEnd();
     bridge.server = createApiServer(bridge);
     await new Promise<void>((resolve) => {
       bridge.server?.listen(config.api.port, config.api.host, () => resolve());
     });
     await options.client.connect();
+    await bridge.resolveNames();
+    bridge.pipeline.catchUp();
+    bridge.outbox.resume();
+    bridge.armQuietEnd();
+    bridge.armHebcal();
     log.info({ event: "listening", account: config.account.name, port: config.api.port });
     return bridge;
   }
 
   async close(): Promise<void> {
+    for (const stop of this.unsubscribers) stop();
+    this.unsubscribers.length = 0;
     await this.client.disconnect();
     await new Promise<void>((resolve, reject) => {
       if (!this.server) {
@@ -228,8 +265,14 @@ export class Bridge {
     return this.outbox.cancel(id);
   }
 
-  async markRead(chatId: string, upToId: string): Promise<void> {
+  async markRead(chatId: string, upToId: string): Promise<"ok" | "shabbat"> {
+    if (this.calendar.stateAt(this.clock.now()).active) return "shabbat";
     await this.client.markRead({ chatId, messageIds: [upToId] });
+    return "ok";
+  }
+
+  async pairingCode(): Promise<string> {
+    return this.client.requestPairingCode(this.config.account.phone);
   }
 
   async downloadMedia(chatId: string, messageId: string): Promise<string> {
@@ -278,31 +321,37 @@ export class Bridge {
   private qrExpiry: string | null = null;
 
   private bindClient(): void {
-    this.client.on("message", (message) => {
-      void this.onMessage(message);
-    });
-    this.client.on("qr", (event) => {
-      void this.onQr(event.qr);
-    });
-    this.client.on("connection", (update) => {
-      const previous = this.previousState;
-      this.previousState = update.state;
-      this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
-      if (update.state === "connected" && previous === "needs_relink") {
-        void deleteQrPng(this.qrPath);
-        this.qr.stop();
-        this.dispatcher.deliver(this.config.routing.default, {
-          type: "account.connected",
-          account: this.config.account.name,
-        });
-      }
-      if (update.state === "needs_relink" && update.reason === "logged_out") {
-        this.dispatcher.deliver(this.config.routing.default, {
-          type: "account.logged_out",
-          account: this.config.account.name,
-        });
-      }
-    });
+    this.unsubscribers.push(
+      this.client.on("message", (message) => {
+        void this.onMessage(message);
+      }),
+    );
+    this.unsubscribers.push(
+      this.client.on("qr", (event) => {
+        void this.onQr(event.qr);
+      }),
+    );
+    this.unsubscribers.push(
+      this.client.on("connection", (update) => {
+        const previous = this.previousState;
+        this.previousState = update.state;
+        this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
+        if (update.state === "connected" && previous === "needs_relink") {
+          void deleteQrPng(this.qrPath);
+          this.qr.stop();
+          this.dispatcher.deliver(this.config.routing.default, {
+            type: "account.connected",
+            account: this.config.account.name,
+          });
+        }
+        if (update.state === "needs_relink" && update.reason === "logged_out") {
+          this.dispatcher.deliver(this.config.routing.default, {
+            type: "account.logged_out",
+            account: this.config.account.name,
+          });
+        }
+      }),
+    );
   }
 
   private async onMessage(inbound: InboundMessage): Promise<void> {
@@ -335,6 +384,29 @@ export class Bridge {
   private shouldAutoDownload(chatId: string): boolean {
     const name = this.directory.nameOf(chatId);
     return this.config.media.auto_download.some((entry) => entry === chatId || entry === name);
+  }
+
+  private async resolveNames(): Promise<void> {
+    let chats: readonly { id: string; name: string }[];
+    try {
+      chats = await this.client.listChats();
+    } catch {
+      return;
+    }
+    if (chats.length === 0) return;
+    for (const chat of chats) {
+      this.directory.remember(chat.id, chat.name);
+      this.db.upsertChat(this.config.account.name, chat.id, chat.name);
+    }
+    await this.directory.save();
+  }
+
+  private armHebcal(): void {
+    const threeHours = 3 * 60 * 60 * 1000;
+    this.clock.setTimer(() => {
+      void this.calendar.maybeRefresh();
+      this.armHebcal();
+    }, threeHours);
   }
 
   private armQuietEnd(): void {

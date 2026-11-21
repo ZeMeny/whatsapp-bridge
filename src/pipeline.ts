@@ -35,7 +35,6 @@ export class InboundPipeline {
       account?: string;
     },
   ) {
-    const account = options.account ?? options.config.account.name;
     this.debouncer = new Debouncer(
       options.clock,
       options.config.debounce.quiet_sec * 1000,
@@ -44,11 +43,46 @@ export class InboundPipeline {
         this.deliver("messages", bot, items);
       },
     );
-    const pending = options.db.pendingWakes(account).map((message) => ({
-      message,
-      route: routeMessage(message, options.config, options.directory),
-    }));
-    this.debouncer.pushPending(pending.filter((item) => item.route.wake && item.route.bot));
+  }
+
+  /** Replay wakes that did not finish, after chat names are known. */
+  catchUp(): void {
+    const account = this.account();
+    if (this.shouldHold()) {
+      for (const message of [
+        ...this.options.db.pendingWakes(account),
+        ...this.options.db.undelivered(account),
+      ]) {
+        this.options.db.holdForDigest(account, message.chatId, message.id);
+      }
+      return;
+    }
+    const batched = new Map<string, DebounceItem[]>();
+    for (const message of this.options.db.undelivered(account)) {
+      if (message.held) continue;
+      const batchId = message.batchId;
+      if (!batchId) continue;
+      const route = routeMessage(message, this.options.config, this.options.directory, this.jids());
+      if (!route.bot) continue;
+      const list =
+        batched.get(`${route.bot}\0${batchId}\0${message.held ? "digest" : "messages"}`) ?? [];
+      list.push({ message, route });
+      batched.set(`${route.bot}\0${batchId}\0${message.held ? "digest" : "messages"}`, list);
+    }
+    for (const [key, items] of batched) {
+      const [bot, batchId, kind] = key.split("\0");
+      if (!bot || !batchId) continue;
+      this.deliver(kind === "digest" ? "shabbat.digest" : "messages", bot, items, batchId);
+    }
+    const pending = this.options.db
+      .pendingWakes(account)
+      .map((message) => ({
+        message,
+        route: routeMessage(message, this.options.config, this.options.directory, this.jids()),
+      }))
+      .filter((item) => item.route.wake && item.route.bot);
+    this.debouncer.pushPending(pending);
+    this.releaseHeld();
   }
 
   handle(inbound: InboundMessage, mediaPath?: string): void {
@@ -68,7 +102,12 @@ export class InboundPipeline {
       this.options.db.holdForDigest(account, inbound.chatId, inbound.id);
       return;
     }
-    const route = routeMessage(result.message, this.options.config, this.options.directory);
+    const route = routeMessage(
+      result.message,
+      this.options.config,
+      this.options.directory,
+      this.jids(),
+    );
     if (!route.wake || !route.bot) return;
     this.debouncer.push({ message: result.message, route });
   }
@@ -77,52 +116,83 @@ export class InboundPipeline {
   releaseHeld(): void {
     const account = this.options.account ?? this.options.config.account.name;
     const held = this.options.db.heldWakes(account);
-    const byBot = new Map<string, DebounceItem[]>();
+    const byBot = new Map<string, { batchId?: string; items: DebounceItem[] }>();
     for (const message of held) {
-      const route = routeMessage(message, this.options.config, this.options.directory);
+      const route = routeMessage(message, this.options.config, this.options.directory, this.jids());
       if (!route.wake || !route.bot) continue;
-      const list = byBot.get(route.bot) ?? [];
-      list.push({ message, route });
-      byBot.set(route.bot, list);
+      const key = `${route.bot}\0${message.batchId ?? ""}`;
+      const bucket = byBot.get(key) ?? { batchId: message.batchId, items: [] };
+      bucket.items.push({ message, route });
+      byBot.set(key, bucket);
     }
-    for (const [bot, items] of byBot) this.deliver("shabbat.digest", bot, items);
+    for (const [key, bucket] of byBot) {
+      const bot = key.split("\0")[0];
+      if (!bot) continue;
+      this.deliver("shabbat.digest", bot, bucket.items, bucket.batchId);
+    }
   }
 
   idle(): Promise<void> {
     return this.options.dispatcher.idle();
   }
 
-  private deliver(kind: "messages" | "shabbat.digest", bot: string, items: DebounceItem[]): void {
-    const account = this.options.account ?? this.options.config.account.name;
+  private deliver(
+    kind: "messages" | "shabbat.digest",
+    bot: string,
+    items: DebounceItem[],
+    existingBatchId?: string,
+  ): void {
+    const account = this.account();
+    if (kind === "messages" && this.shouldHold()) {
+      for (const item of items)
+        this.options.db.holdForDigest(account, item.message.chatId, item.message.id);
+      return;
+    }
     const now = this.options.clock.now();
     this.batchSequence += 1;
-    const batchId = makeBatchId(
-      account,
-      bot,
-      now,
-      this.batchSequence.toString(16).padStart(4, "0"),
-    );
+    const batchId =
+      existingBatchId ??
+      makeBatchId(account, bot, now, this.batchSequence.toString(16).padStart(4, "0"));
     const sentAt = new Date(now).toISOString();
     const quiet = this.quiet();
     const input = {
       account,
       bot,
       phone: this.options.config.account.phone,
+      accountJids: this.jids(),
       items,
       db: this.options.db,
       sentAt,
       batchId,
       quiet,
     };
-    const payload = kind === "messages" ? buildMessagesPayload(input) : buildDigestPayload(input);
-    this.options.db.setBatch(
-      account,
-      items.map((item) => ({ chatId: item.message.chatId, id: item.message.id })),
-      batchId,
+    const built = kind === "messages" ? buildMessagesPayload(input) : buildDigestPayload(input);
+    this.options.db.setBatch(account, built.includedIds, batchId);
+    const included = new Set(built.includedIds.map((item) => `${item.chatId}\0${item.id}`));
+    const leftover = items.filter(
+      (item) => !included.has(`${item.message.chatId}\0${item.message.id}`),
     );
-    void this.options.dispatcher.deliver(bot, payload).then(() => {
-      if (!this.quiet().active) void this.markRead(items);
+    if (leftover.length > 0) this.debouncer.pushPending(leftover);
+    void this.options.dispatcher.deliver(bot, built.payload).then(() => {
+      this.options.db.markDelivered(batchId);
+      if (!this.quiet().active) {
+        void this.markRead(
+          items.filter((item) => included.has(`${item.message.chatId}\0${item.message.id}`)),
+        );
+      }
     });
+  }
+
+  private account(): string {
+    return this.options.account ?? this.options.config.account.name;
+  }
+
+  private jids(): readonly string[] {
+    return this.options.client.accountJids();
+  }
+
+  private shouldHold(): boolean {
+    return this.quiet().active && this.options.config.shabbat.inbound_wake === "hold";
   }
 
   private async markRead(items: readonly DebounceItem[]): Promise<void> {

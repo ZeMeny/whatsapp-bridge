@@ -110,6 +110,8 @@ export interface OutboundMessage {
   chatId: string;
   text?: string;
   replyToId?: string;
+  /** True when the quoted message was sent by this account. */
+  replyFromMe?: boolean;
   mentions?: readonly string[];
   media?: OutboundMedia;
 }
@@ -354,4 +356,16 @@ export interface WhatsAppClient {
     event: K,
     listener: (payload: WhatsAppClientEvents[K]) => void,
   ): Unsubscribe;
+
+  /** Chats this account can name. Empty until the socket knows them. */
+  listChats(): Promise<readonly { id: string; name: string }[]>;
+
+  /** JIDs and LIDs that mean this account, for mention and quote matching. */
+  accountJids(): readonly string[];
+
+  /**
+   * Eight-character pairing code. Rejects unless the state is `needs_relink`.
+   * The phone is the account number, digits with country code.
+   */
+  requestPairingCode(phone: string): Promise<string>;
 }

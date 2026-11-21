@@ -61,16 +61,14 @@ export function windowsFromFeed(
       kind: "shabbat",
     });
   }
+  const ordered = [...havdalahs].sort((a, b) => a.end - b.end);
   for (const holiday of feed.items) {
     if (holiday.category !== "holiday" || holiday.yomtov !== true) continue;
     const day = dateOnly(holiday.date);
     if (!day) continue;
-    const matching = havdalahs.find(
-      (item) =>
-        item.local.year === day.year &&
-        item.local.month === day.month &&
-        item.local.day === day.day,
-    );
+    // Havdalah for a two-day Yom Tov, or Yom Tov that runs into Shabbat, is often
+    // on a later civil day. Use the next havdalah on or after this day.
+    const matching = ordered.find((item) => compareDate(item.local, day) >= 0);
     if (!matching) continue;
     const eve = addDays(day.year, day.month, day.day, -1);
     windows.push({
@@ -121,6 +119,15 @@ export function fallbackQuiet(
     sendAllowed: false,
     endsAt: new Date(ends).toISOString(),
   };
+}
+
+function compareDate(
+  local: { year: number; month: number; day: number },
+  day: { year: number; month: number; day: number },
+): number {
+  if (local.year !== day.year) return local.year - day.year;
+  if (local.month !== day.month) return local.month - day.month;
+  return local.day - day.day;
 }
 
 function dateOnly(value: string): { year: number; month: number; day: number } | undefined {

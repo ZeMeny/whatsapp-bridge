@@ -37,6 +37,16 @@ describe("Shabbat and Yom Tov windows", () => {
     expect(quietAt(windows, monday).active).toBe(false);
   });
 
+  it("keeps Rosh Hashana closed from Friday noon until havdalah on the next civil day", () => {
+    const windows = windowsFromFeed(feed("rosh-hashana-5788"), zone, "12:00");
+    expect(quietAt(windows, Date.parse("2027-10-01T12:01:00+03:00")).active).toBe(true);
+    expect(quietAt(windows, Date.parse("2027-10-01T18:30:00+03:00")).active).toBe(true);
+    expect(quietAt(windows, Date.parse("2027-10-02T11:00:00+03:00")).active).toBe(true);
+    expect(quietAt(windows, Date.parse("2027-10-03T18:59:00+03:00")).active).toBe(true);
+    expect(quietAt(windows, Date.parse("2027-10-03T19:00:00+03:00")).active).toBe(false);
+    expect(quietAt(windows, Date.parse("2027-10-01T11:00:00+03:00")).active).toBe(false);
+  });
+
   it("blocks the eve of Pesach and not Chol HaMoed or Chanukah", () => {
     const pesach = windowsFromFeed(feed("pesach-5787"), zone, "12:00");
     expect(quietAt(pesach, Date.parse("2027-04-21T12:00:00+03:00")).active).toBe(true);
@@ -89,6 +99,8 @@ describe("Shabbat and Yom Tov windows", () => {
     expect(calls[0]?.agent).toBe(HEBCAL_USER_AGENT);
     expect(calls[0]?.url).toContain("geonameid=293788");
     expect(calendar.stateAt(Date.parse("2026-11-20T12:01:00+02:00")).active).toBe(true);
+    const pastFeed = calendar.stateAt(Date.parse("2027-02-12T12:01:00+02:00"));
+    expect(pastFeed.active).toBe(true);
     await calendar.maybeRefresh();
     expect(calls).toHaveLength(1);
     clock.advance(8 * 24 * 60 * 60 * 1000);

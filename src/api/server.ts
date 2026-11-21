@@ -111,7 +111,11 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
         send(res, 400, resolved);
         return;
       }
-      await bridge.markRead(resolved.chatId, upTo);
+      const read = await bridge.markRead(resolved.chatId, upTo);
+      if (read === "shabbat") {
+        send(res, 409, { error: "shabbat" });
+        return;
+      }
       send(res, 200, { ok: true });
       return;
     }
@@ -133,6 +137,15 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
         send(res, 200, { path });
       } catch {
         send(res, 404, { error: "media unavailable" });
+      }
+      return;
+    }
+    if (req.method === "POST" && rest[0] === "pair") {
+      try {
+        const code = await bridge.pairingCode();
+        send(res, 200, { code });
+      } catch {
+        send(res, 409, { error: "pairing unavailable" });
       }
       return;
     }

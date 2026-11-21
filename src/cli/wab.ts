@@ -103,6 +103,11 @@ async function dispatch(
     return response.status === 200 ? 0 : 1;
   }
   if (command === "qr") return print(io, await api(base, token, "GET", "/v1/eliezer/qr"));
+  if (command === "pair") {
+    const response = await api(base, token, "POST", "/v1/eliezer/pair");
+    print(io, response);
+    return response.status === 200 ? 0 : 1;
+  }
   if (command === "relink") {
     if (!flags.has("confirm")) {
       io.stderr("wab relink requires --confirm\n");
@@ -186,6 +191,7 @@ function usage(): string {
     "wab outbox [--cancel ID]",
     "wab media download --chat CHAT --id ID",
     "wab qr",
+    "wab pair",
     "wab relink --confirm",
   ].join("\n");
 }

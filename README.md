@@ -12,7 +12,7 @@ After deployment, Meny links the bot phone (+972 55-259-7578):
 
 1. `wab qr` prints the PNG path. On the box that is `/home/box/.whatsapp-bridge/accounts/eliezer/qr.png`. The file refreshes about every 20 seconds and is removed when the session connects.
 2. On the phone: WhatsApp, Settings, Linked devices, Link a device. Scan the PNG.
-3. If a QR is awkward: Link a device, then link with a phone number, and enter the 8-character pairing code.
+3. If a QR is awkward, run `wab pair` and enter the 8-character code on the phone: Link a device, then link with a phone number.
 4. A code that is not scanned within 5 minutes stops until `wab relink --confirm`.
 
 Do not run a live link from CI. A real scan happens after this work is merged and the service is on the box. See [docs/DEPLOY.md](docs/DEPLOY.md) and [docs/WATCHDOG.md](docs/WATCHDOG.md).

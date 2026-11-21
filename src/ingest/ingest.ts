@@ -33,6 +33,7 @@ export function ingestMessage(
     kind: inbound.kind,
     wakes,
     held: false,
+    delivered: false,
   };
   if (inbound.sender) record.sender = inbound.sender;
   if (inbound.text !== undefined) record.text = inbound.text;

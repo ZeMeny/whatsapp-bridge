@@ -18,18 +18,26 @@ export interface QuietPeriod {
   ends_at: string | null;
 }
 
-export function buildMessagesPayload(input: PayloadInput): MessagesPayload {
-  return messagesPayloadSchema.parse(build("messages", input));
+export interface BuiltPayload<T> {
+  payload: T;
+  includedIds: { chatId: string; id: string }[];
 }
 
-export function buildDigestPayload(input: PayloadInput): DigestPayload {
-  return digestPayloadSchema.parse(build("shabbat.digest", input));
+export function buildMessagesPayload(input: PayloadInput): BuiltPayload<MessagesPayload> {
+  const built = build("messages", input);
+  return { payload: messagesPayloadSchema.parse(built.payload), includedIds: built.includedIds };
+}
+
+export function buildDigestPayload(input: PayloadInput): BuiltPayload<DigestPayload> {
+  const built = build("shabbat.digest", input);
+  return { payload: digestPayloadSchema.parse(built.payload), includedIds: built.includedIds };
 }
 
 interface PayloadInput {
   account: string;
   bot: string;
   phone: string;
+  accountJids?: readonly string[];
   items: readonly DebounceItem[];
   db: BridgeDb;
   sentAt: string;
@@ -40,7 +48,7 @@ interface PayloadInput {
 function build(
   type: "messages" | "shabbat.digest",
   input: PayloadInput,
-): MessagesPayload | DigestPayload {
+): { payload: MessagesPayload | DigestPayload; includedIds: { chatId: string; id: string }[] } {
   const byChat = new Map<string, DebounceItem[]>();
   for (const item of input.items) {
     const list = byChat.get(item.message.chatId) ?? [];
@@ -48,6 +56,7 @@ function build(
     byChat.set(item.message.chatId, list);
   }
   let truncated = false;
+  const includedIds: { chatId: string; id: string }[] = [];
   const chats = [...byChat.values()].map((bucket) => {
     let items = bucket;
     if (items.length > MAX_MESSAGES) {
@@ -56,12 +65,16 @@ function build(
     }
     const earliest = items[0]?.message.timestamp ?? input.sentAt;
     const route = items[0]?.route;
+    for (const item of items)
+      includedIds.push({ chatId: item.message.chatId, id: item.message.id });
     return {
       chat_id: items[0]?.message.chatId ?? "",
       chat_name: route?.chatName ?? "",
       chat_type: route?.chatType ?? "private",
       wake_reason: route?.wakeReason ?? "default",
-      messages: items.map((item) => toMessage(item.message, item.route, input.phone)),
+      messages: items.map((item) =>
+        toMessage(item.message, item.route, input.phone, input.accountJids ?? []),
+      ),
       context_before: input.db
         .contextBefore(input.account, items[0]?.message.chatId ?? "", earliest, 5)
         .map((message) => ({
@@ -93,18 +106,33 @@ function build(
     truncated = true;
     const chat = payload.chats.find((candidate) => candidate.messages.length > 1);
     if (!chat) break;
-    chat.messages.pop();
+    const removed = chat.messages.pop();
+    if (removed) {
+      const index = includedIds.findIndex(
+        (item) => item.chatId === chat.chat_id && item.id === removed.id,
+      );
+      if (index >= 0) includedIds.splice(index, 1);
+    }
   }
   if (truncated) payload = { ...payload, truncated: true };
-  return payload;
+  return { payload, includedIds };
 }
 
-function toMessage(message: StoredMessage, route: RouteDecision, phone: string) {
-  const digits = phone.replace(/\D/g, "");
-  const mentionsMe = (message.mentions ?? []).some((mention) => {
-    const user = mention.split("@")[0]?.split(":")[0] ?? "";
-    return user === digits;
-  });
+function toMessage(
+  message: StoredMessage,
+  route: RouteDecision,
+  phone: string,
+  accountJids: readonly string[],
+) {
+  const users = new Set(
+    [
+      phone.replace(/\D/g, ""),
+      ...accountJids.map((jid) => jid.split("@")[0]?.split(":")[0] ?? ""),
+    ].filter((user) => user !== ""),
+  );
+  const mentionsMe = (message.mentions ?? []).some((mention) =>
+    users.has(mention.split("@")[0]?.split(":")[0] ?? ""),
+  );
   return {
     id: message.id,
     ts: message.timestamp,

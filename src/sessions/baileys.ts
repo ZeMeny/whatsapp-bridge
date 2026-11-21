@@ -10,7 +10,8 @@
  * not ask GitHub for a newer protocol version.
  */
 
-import { rm } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import makeWASocket, {
   Browsers,
   DisconnectReason,
@@ -117,6 +118,7 @@ export interface AdapterSendInput {
   text?: string;
   mentions?: readonly string[];
   replyToId?: string;
+  replyFromMe?: boolean;
   media?: {
     kind: MediaKind;
     mimetype: string;
@@ -136,6 +138,7 @@ export interface AdapterSocket {
   readMessages(input: MarkReadInput): Promise<void>;
   requestPairingCode(phoneDigits: string): Promise<string>;
   downloadMedia(message: AdapterMessage): Promise<Uint8Array>;
+  listGroups?(): Promise<readonly { id: string; name: string }[]>;
   end(): void;
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void;
   onUpsert(listener: (upsert: AdapterUpsert) => void): void;
@@ -146,6 +149,8 @@ export interface AuthLoaderResult {
   registered: boolean;
   /** Our own JID, when auth knows it, so a quote can set `fromMe`. */
   meId?: string;
+  /** Account LID, when auth knows it. Mentions often use this instead of the phone. */
+  meLid?: string;
   saveCreds: () => Promise<void>;
 }
 
@@ -298,7 +303,7 @@ function mediaCacheKey(chatId: string, messageId: string): string {
  */
 export function mapBaileysMessage(
   raw: AdapterMessage,
-  meId: string | undefined,
+  meIds: readonly string[] | undefined,
 ): InboundMessage | undefined {
   const id = raw.key?.id?.trim() ?? "";
   const chatId = raw.key?.remoteJid?.trim() ?? "";
@@ -359,10 +364,9 @@ export function mapBaileysMessage(
         const participant = typeof info.participant === "string" ? info.participant : undefined;
         quoted = {
           id: info.stanzaId,
-          fromMe:
-            meId !== undefined &&
-            userPart(participant) !== "" &&
-            userPart(participant) === userPart(meId),
+          fromMe: (meIds ?? []).some(
+            (id) => userPart(participant) !== "" && userPart(participant) === userPart(id),
+          ),
         };
         const quotedText = textOf(
           isRecord(info.quotedMessage) ? unwrap(info.quotedMessage) : undefined,
@@ -475,7 +479,11 @@ function openBaileysSocket(auth: AuthenticationState): AdapterSocket {
     async sendMessage(input) {
       const quoted = input.replyToId
         ? ({
-            key: { remoteJid: input.chatId, id: input.replyToId, fromMe: false },
+            key: {
+              remoteJid: input.chatId,
+              id: input.replyToId,
+              fromMe: input.replyFromMe === true,
+            },
             message: { conversation: "" },
           } as WAMessage)
         : undefined;
@@ -510,7 +518,7 @@ function openBaileysSocket(auth: AuthenticationState): AdapterSocket {
         {},
         {
           logger,
-          reuploadRequest: async (current) => current,
+          reuploadRequest: async (current) => sock.updateMediaMessage(current),
         },
       );
       return new Uint8Array(buffer);
@@ -541,6 +549,10 @@ function openBaileysSocket(auth: AuthenticationState): AdapterSocket {
         listener();
       });
     },
+    async listGroups() {
+      const groups = await sock.groupFetchAllParticipating();
+      return Object.values(groups).map((group) => ({ id: group.id, name: group.subject }));
+    },
   };
 }
 
@@ -556,6 +568,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private baileysAuth: AuthenticationState | undefined;
   private registered = false;
   private meId: string | undefined;
+  private meLid: string | undefined;
   private opening = false;
   private session = 0;
   private attempt = 0;
@@ -582,6 +595,20 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
 
   getState(): ConnectionState {
     return this.state;
+  }
+
+  accountJids(): readonly string[] {
+    return [this.meId, this.meLid].filter((id): id is string => id !== undefined && id !== "");
+  }
+
+  async listChats(): Promise<readonly { id: string; name: string }[]> {
+    const list = this.socket?.listGroups;
+    if (!list || this.state !== "connected") return [];
+    try {
+      return await list();
+    } catch {
+      return [];
+    }
   }
 
   async connect(): Promise<void> {
@@ -652,6 +679,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     const input: AdapterSendInput = { chatId: message.chatId };
     if (message.text !== undefined) input.text = message.text;
     if (message.replyToId !== undefined) input.replyToId = message.replyToId;
+    if (message.replyFromMe) input.replyFromMe = true;
     if (message.mentions !== undefined) input.mentions = [...message.mentions];
     if (message.media) {
       input.media = {
@@ -702,7 +730,9 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   async downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia> {
     assertDownloadMedia(input);
     this.requireConnected();
-    const raw = this.mediaCache.get(mediaCacheKey(input.chatId, input.messageId));
+    const raw =
+      this.mediaCache.get(mediaCacheKey(input.chatId, input.messageId)) ??
+      (await this.readStoredMedia(input.chatId, input.messageId));
     if (!raw) {
       throw new TransportError("media_unavailable", "Media is not available for that message");
     }
@@ -716,7 +746,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
       throw new TransportError("media_unavailable", "Media is not available for that message");
     }
-    const mapped = mapBaileysMessage(raw, this.meId);
+    const mapped = mapBaileysMessage(raw, this.accountJids());
     const downloaded: DownloadedMedia = {
       kind: mapped?.media?.kind ?? "document",
       mimetype: mapped?.media?.mimetype ?? "application/octet-stream",
@@ -755,6 +785,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       this.auth = auth;
       this.registered = auth.registered;
       this.meId = auth.meId;
+      this.meLid = auth.meLid;
       const pairing = this.requirePairing || !auth.registered;
       this.setState(
         pairing
@@ -788,6 +819,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     return {
       registered: state.creds.registered === true,
       meId: state.creds.me?.id,
+      meLid: state.creds.me?.lid,
       saveCreds: persist,
     };
   }
@@ -932,7 +964,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     // those ids were used for, and offline delivery uses the same field.
     if (upsert.type !== "notify") return;
     for (const raw of upsert.messages ?? []) {
-      const message = mapBaileysMessage(raw, this.meId);
+      const message = mapBaileysMessage(raw, this.accountJids());
       if (!message) continue;
       if (message.media) this.rememberMedia(message.chatId, message.id, raw);
       this.emit("message", message);
@@ -946,6 +978,35 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       if (oldest !== undefined) this.mediaCache.delete(oldest);
     }
     this.mediaCache.set(key, raw);
+    void this.writeStoredMedia(chatId, messageId, raw);
+  }
+
+  private mediaFile(chatId: string, messageId: string): string {
+    const name = `${Buffer.from(chatId).toString("base64url")}--${Buffer.from(messageId).toString("base64url")}.json`;
+    return join(this.options.authDir, "inbound-media", name);
+  }
+
+  private async writeStoredMedia(
+    chatId: string,
+    messageId: string,
+    raw: AdapterMessage,
+  ): Promise<void> {
+    const file = this.mediaFile(chatId, messageId);
+    await mkdir(join(this.options.authDir, "inbound-media"), { recursive: true, mode: 0o700 });
+    await writeFile(file, JSON.stringify(raw), { mode: 0o600 });
+  }
+
+  private async readStoredMedia(
+    chatId: string,
+    messageId: string,
+  ): Promise<AdapterMessage | undefined> {
+    try {
+      return JSON.parse(
+        await readFile(this.mediaFile(chatId, messageId), "utf8"),
+      ) as AdapterMessage;
+    } catch {
+      return undefined;
+    }
   }
 
   private clearTimers(): void {

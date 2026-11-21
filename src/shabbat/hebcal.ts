@@ -9,6 +9,7 @@ import {
   type QuietState,
   type QuietWindow,
 } from "./window.js";
+import { zonedParts } from "./time.js";
 
 export const HEBCAL_USER_AGENT = "whatsapp-bridge/0.1 (ZeMeny; local bot bridge)";
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
@@ -30,6 +31,8 @@ export class HebcalCalendar {
   private source: "live" | "cache" | "fallback" = "fallback";
   private fetchedAt: number | undefined;
   private lastAttempt: number | undefined;
+  /** End of the range last applied. Past this, a stale live feed uses the Friday fallback. */
+  private feedUntil: number | undefined;
 
   constructor(
     private readonly options: {
@@ -40,6 +43,8 @@ export class HebcalCalendar {
       timeZone: string;
       startTime: string;
       fallbackEnd: string;
+      israel?: boolean;
+      havdalah?: string;
       fetchImpl: typeof fetch;
       enabled: boolean;
     },
@@ -72,7 +77,9 @@ export class HebcalCalendar {
   stateAt(nowMs: number): QuietState {
     if (!this.options.enabled)
       return { active: false, kind: null, sendAllowed: true, endsAt: null };
-    if (this.source === "fallback") {
+    const uncovered =
+      this.feedUntil !== undefined && nowMs > this.feedUntil && this.source === "live";
+    if (this.source === "fallback" || uncovered) {
       return fallbackQuiet(
         nowMs,
         this.options.timeZone,
@@ -114,19 +121,20 @@ export class HebcalCalendar {
   }
 
   private async fetchFeed(): Promise<HebcalFeed> {
-    const start = new Date(this.options.clock.now());
-    const end = new Date(this.options.clock.now() + RANGE_DAYS * 24 * 60 * 60 * 1000);
+    const startMs = this.options.clock.now();
+    const endMs = startMs + RANGE_DAYS * 24 * 60 * 60 * 1000;
+    this.feedUntil = endMs;
     const url = new URL(this.options.calendarUrl);
     url.searchParams.set("v", "1");
     url.searchParams.set("cfg", "json");
     url.searchParams.set("maj", "on");
     url.searchParams.set("c", "on");
-    url.searchParams.set("M", "on");
-    url.searchParams.set("i", "on");
+    if ((this.options.havdalah ?? "tzeit") === "tzeit") url.searchParams.set("M", "on");
+    if (this.options.israel !== false) url.searchParams.set("i", "on");
     url.searchParams.set("lg", "h");
     url.searchParams.set("geonameid", String(this.options.geonameid));
-    url.searchParams.set("start", isoDay(start));
-    url.searchParams.set("end", isoDay(end));
+    url.searchParams.set("start", isoDay(startMs, this.options.timeZone));
+    url.searchParams.set("end", isoDay(endMs, this.options.timeZone));
     const response = await this.options.fetchImpl(url, {
       headers: { "user-agent": HEBCAL_USER_AGENT, accept: "application/json" },
     });
@@ -140,6 +148,9 @@ export class HebcalCalendar {
     this.windows = windowsFromFeed(feed, this.options.timeZone, this.options.startTime);
     this.source = source;
     this.fetchedAt = fetchedAt;
+    if (this.feedUntil === undefined) {
+      this.feedUntil = fetchedAt + RANGE_DAYS * 24 * 60 * 60 * 1000;
+    }
   }
 
   private async writeCache(feed: HebcalFeed): Promise<void> {
@@ -160,8 +171,11 @@ export class HebcalCalendar {
   }
 }
 
-function isoDay(date: Date): string {
-  return date.toISOString().slice(0, 10);
+function isoDay(epochMs: number, timeZone: string): string {
+  const parts = zonedParts(epochMs, timeZone);
+  const month = String(parts.month).padStart(2, "0");
+  const day = String(parts.day).padStart(2, "0");
+  return `${parts.year}-${month}-${day}`;
 }
 
 function isMissing(error: unknown): boolean {

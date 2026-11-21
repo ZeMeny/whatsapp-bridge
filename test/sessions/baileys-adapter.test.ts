@@ -688,6 +688,40 @@ describe("BaileysWhatsAppClient", () => {
     }
   });
 
+  it("downloads media from disk after the in-memory cache is gone", async () => {
+    const first = await setup({ registered: true });
+    await first.client.connect();
+    first.sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    first.sockets[0]?.emitUpsert({
+      type: "notify",
+      messages: [
+        message({
+          key: { remoteJid: "972501234567@s.whatsapp.net", id: "pic", fromMe: false },
+          message: { imageMessage: { mimetype: "image/jpeg", mediaKey: "keep-me", fileLength: 4 } },
+        }),
+      ],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const second = new BaileysWhatsAppClient({
+      authDir: first.authDir,
+      qrPngPath: join(first.root, "qr-2.png"),
+      authState: async () => ({ registered: true, saveCreds: async () => undefined }),
+      socketFactory: () => first.sockets[0] ?? new MockSocket(),
+    });
+    await second.connect();
+    first.sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    const downloaded = await second.downloadMedia({
+      chatId: "972501234567@s.whatsapp.net",
+      messageId: "pic",
+    });
+    expect(downloaded.kind).toBe("image");
+    expect(downloaded.data).toEqual(new Uint8Array([1, 2, 3, 4]));
+    await first.client.disconnect();
+    await second.disconnect();
+  });
+
   it("pins Baileys to the patched rc and keeps the dependency inside the adapter", () => {
     expect(DisconnectReason.loggedOut).toBe(401);
     const packageJson = JSON.parse(

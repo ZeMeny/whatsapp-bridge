@@ -17,11 +17,16 @@ const HOUR_MS = 60 * 60 * 1000;
  * POST a payload and retry the same body (same batch_id) until it succeeds.
  * Delays double from one second and never wait longer than an hour.
  */
+export interface WebhookHealth {
+  bot: string;
+  failureStartedAt?: number;
+  lastFailureAt?: number;
+  lastSuccessAt?: number;
+  failures: number[];
+}
+
 export class WebhookDispatcher {
-  private failureStreakStartedAt: number | undefined;
-  private lastFailureAt: number | undefined;
-  private lastSuccessAt: number | undefined;
-  private failures24h: { at: number }[] = [];
+  private readonly bots = new Map<string, WebhookHealth>();
   private inflight = 0;
   private readonly idleWaiters: (() => void)[] = [];
 
@@ -30,11 +35,18 @@ export class WebhookDispatcher {
     private readonly clock: Clock,
     private readonly post: WebhookPost,
     private readonly retryDelayMs: (attempt: number) => number = defaultRetryDelay,
-  ) {}
+    health?: { rows: readonly WebhookHealth[]; save: (row: WebhookHealth) => void },
+  ) {
+    this.saveHealth = health?.save ?? (() => undefined);
+    for (const row of health?.rows ?? [])
+      this.bots.set(row.bot, { ...row, failures: [...row.failures] });
+  }
+
+  private readonly saveHealth: (row: WebhookHealth) => void;
 
   deliver(bot: string, body: unknown): Promise<void> {
     const raw = JSON.stringify(body);
-    const work = this.attempt(bot, raw, 0);
+    const work = this.attempt(bot, raw);
     this.track(work);
     return work;
   }
@@ -47,45 +59,79 @@ export class WebhookDispatcher {
   }
 
   webhookFailingFor(now: number): number {
-    if (this.failureStreakStartedAt === undefined) return 0;
-    if (this.lastSuccessAt !== undefined && this.lastSuccessAt >= (this.lastFailureAt ?? 0))
-      return 0;
-    return now - this.failureStreakStartedAt;
+    let longest = 0;
+    for (const row of this.bots.values()) {
+      if (row.failureStartedAt === undefined) continue;
+      if (row.lastSuccessAt !== undefined && row.lastSuccessAt >= (row.lastFailureAt ?? 0))
+        continue;
+      longest = Math.max(longest, now - row.failureStartedAt);
+    }
+    return longest;
   }
 
   snapshot(now: number): { failures24h: number; lastSuccessAt: string | null } {
-    this.failures24h = this.failures24h.filter((item) => now - item.at <= 24 * HOUR_MS);
+    let failures = 0;
+    let lastSuccess: number | undefined;
+    for (const row of this.bots.values()) {
+      row.failures = row.failures.filter((at) => now - at <= 24 * HOUR_MS);
+      failures += row.failures.length;
+      if (
+        row.lastSuccessAt !== undefined &&
+        (lastSuccess === undefined || row.lastSuccessAt > lastSuccess)
+      ) {
+        lastSuccess = row.lastSuccessAt;
+      }
+    }
     return {
-      failures24h: this.failures24h.length,
-      lastSuccessAt:
-        this.lastSuccessAt === undefined ? null : new Date(this.lastSuccessAt).toISOString(),
+      failures24h: failures,
+      lastSuccessAt: lastSuccess === undefined ? null : new Date(lastSuccess).toISOString(),
     };
   }
 
-  private async attempt(bot: string, raw: string, attempt: number): Promise<void> {
+  private async attempt(bot: string, raw: string): Promise<void> {
     const hook = this.secrets.webhooks[bot];
     if (!hook) throw new Error(`No webhook is configured for ${bot}`);
-    let status: number;
-    try {
-      const response = await this.post(hook.url, hook.headers, raw);
-      status = response.status;
-    } catch {
-      status = 0;
+    for (let tries = 0; ; tries += 1) {
+      let status: number;
+      try {
+        status = (await this.post(hook.url, hook.headers, raw)).status;
+      } catch {
+        status = 0;
+      }
+      if (status >= 200 && status < 300) {
+        this.noteSuccess(bot);
+        return;
+      }
+      this.noteFailure(bot);
+      const delay = this.retryDelayMs(tries);
+      await new Promise<void>((resolve) => {
+        this.clock.setTimer(() => resolve(), delay);
+      });
     }
-    if (status >= 200 && status < 300) {
-      this.lastSuccessAt = this.clock.now();
-      this.failureStreakStartedAt = undefined;
-      return;
-    }
+  }
+
+  private row(bot: string): WebhookHealth {
+    const existing = this.bots.get(bot);
+    if (existing) return existing;
+    const created: WebhookHealth = { bot, failures: [] };
+    this.bots.set(bot, created);
+    return created;
+  }
+
+  private noteSuccess(bot: string): void {
+    const row = this.row(bot);
+    row.lastSuccessAt = this.clock.now();
+    row.failureStartedAt = undefined;
+    this.saveHealth(row);
+  }
+
+  private noteFailure(bot: string): void {
     const now = this.clock.now();
-    this.lastFailureAt = now;
-    if (this.failureStreakStartedAt === undefined) this.failureStreakStartedAt = now;
-    this.failures24h.push({ at: now });
-    const delay = this.retryDelayMs(attempt);
-    await new Promise<void>((resolve) => {
-      this.clock.setTimer(() => resolve(), delay);
-    });
-    await this.attempt(bot, raw, attempt + 1);
+    const row = this.row(bot);
+    row.lastFailureAt = now;
+    if (row.failureStartedAt === undefined) row.failureStartedAt = now;
+    row.failures.push(now);
+    this.saveHealth(row);
   }
 
   private track(work: Promise<void>): void {

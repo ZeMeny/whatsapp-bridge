@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import type { Clock } from "../clock.js";
@@ -23,9 +24,8 @@ const MIME: Record<string, { kind: MediaKind; mimetype: string }> = {
  * The rate limit spaces sends and does not drop them. Typing is skipped inside the quiet window.
  */
 export class Outbox {
-  private sequence = 0;
   private cancelTimer: (() => void) | undefined;
-  private readonly sentAt: number[] = [];
+  private sentAt: number[] = [];
 
   constructor(
     private readonly options: {
@@ -36,8 +36,23 @@ export class Outbox {
       client: WhatsAppClient;
       jitterMs?: number;
       account?: string;
+      onFailed?: (row: { id: string; chatId: string }) => void;
     },
   ) {}
+
+  /** After a restart, finish sends this process did not arm. */
+  resume(): void {
+    for (const row of this.options.db.listOutbox("sending")) {
+      this.options.db.updateOutbox(row.id, { status: "queued" });
+    }
+    const quiet = this.options.calendar.stateAt(this.options.clock.now());
+    if (quiet.active) {
+      if (quiet.endsAt) this.arm(Math.max(0, Date.parse(quiet.endsAt) - this.options.clock.now()));
+      return;
+    }
+    this.promoteHeld();
+    if (this.options.db.listOutbox("queued").length > 0) this.arm(0);
+  }
 
   enqueue(input: {
     chatId: string;
@@ -50,8 +65,7 @@ export class Outbox {
     const quiet = this.options.calendar.stateAt(this.options.clock.now());
     if (quiet.active && input.noHold) return { rejected: "shabbat" };
     const account = this.options.account ?? this.options.config.account.name;
-    this.sequence += 1;
-    const id = `ob-${this.sequence}`;
+    const id = this.nextId();
     const status: OutboxStatus = quiet.active ? "held_shabbat" : "queued";
     const row: OutboxRow = {
       id,
@@ -117,16 +131,27 @@ export class Outbox {
       this.arm(wait);
       return;
     }
-    const sentAt = new Date(this.options.clock.now()).toISOString();
-    this.sentAt.push(this.options.clock.now());
+    const sentAt = new Date(now).toISOString();
+    this.sentAt.push(now);
+    this.sentAt = this.sentAt.filter((at) => now - at < 60_000);
     this.options.db.updateOutbox(next.id, { status: "sending", sentAt });
     if (this.options.db.listOutbox("queued").length > 0) this.arm(this.delayUntilAllowed());
     try {
       await this.sendRow(next);
       this.options.db.updateOutbox(next.id, { status: "sent" });
-    } catch {
-      this.options.db.updateOutbox(next.id, { status: "failed", error: "send failed" });
+    } catch (error) {
+      const reason = error instanceof Error && error.message !== "" ? error.message : "send failed";
+      this.options.db.updateOutbox(next.id, { status: "failed", error: reason.slice(0, 200) });
+      this.options.onFailed?.({ id: next.id, chatId: next.chatId });
     }
+  }
+
+  private nextId(): string {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const id = `ob-${this.options.clock.now().toString(36)}-${randomBytes(3).toString("hex")}`;
+      if (!this.options.db.getOutbox(id)) return id;
+    }
+    return `ob-${randomBytes(8).toString("hex")}`;
   }
 
   private promoteHeld(): void {
@@ -167,10 +192,19 @@ export class Outbox {
     }
     const file = row.mediaPath ? await readOutboundMedia(row.mediaPath) : undefined;
     const media = file ? { ...file, caption: row.text } : undefined;
+    const quoted = row.replyTo
+      ? this.options.db.getMessage(
+          this.options.account ?? this.options.config.account.name,
+          row.chatId,
+          row.replyTo,
+        )
+      : undefined;
+    const replyFromMe = quoted?.fromMe === true;
     await this.options.client.send({
       chatId: row.chatId,
       text: row.text,
       replyToId: row.replyTo,
+      replyFromMe,
       mentions: row.mentions,
       media,
     });

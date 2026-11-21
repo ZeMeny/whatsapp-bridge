@@ -45,7 +45,7 @@ tmux new -s wab -d 'cd /home/box/whatsapp-bridge && WAB_DATA_DIR=/home/box/.what
 1. `wab qr` prints the PNG path (`/home/box/.whatsapp-bridge/accounts/eliezer/qr.png`). The file refreshes about every 20 seconds.
 2. Eliezer shows that PNG to Meny.
 3. On the phone `+972 55-259-7578`: WhatsApp → Settings → Linked devices → Link a device. Scan the PNG.
-4. If a QR is awkward: Link a device → Link with phone number, and enter the 8-character pairing code.
+4. If a QR is awkward, run `wab pair`. It prints an 8-character code while the account is `needs_relink`. On the phone: Link a device → Link with phone number, and enter that code.
 5. After the scan the state is `connected`, the PNG is deleted, and Eliezer gets `account.connected`.
 6. A code that is not scanned within 5 minutes stops until `wab relink --confirm`.
 

@@ -18,7 +18,13 @@ export async function cleanupDirs(): Promise<void> {
 
 export async function writeBridgeFiles(
   dir: string,
-  options?: { port?: number; ignore?: string[]; autoDownload?: string[]; shabbat?: boolean },
+  options?: {
+    port?: number;
+    ignore?: string[];
+    autoDownload?: string[];
+    shabbat?: boolean;
+    directory?: boolean;
+  },
 ): Promise<void> {
   const yaml = `
 api: { host: 127.0.0.1, port: ${options?.port ?? 0} }
@@ -72,6 +78,7 @@ chat_aliases: { family: "דלוין עד 120" }
     }),
   );
   await chmod(join(dir, "secrets.json"), 0o600);
+  if (options?.directory === false) return;
   await writeFile(
     join(dir, "chat-directory.json"),
     JSON.stringify(
