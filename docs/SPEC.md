@@ -1,111 +1,112 @@
-# SPEC: WhatsApp Bridge לבוטים של מני
+# SPEC: WhatsApp Bridge for Meny's bots
 
-> סטטוס: **אושר Gate A ב-21/11/2026, 20:54 (שעון ישראל)**. ממתין ל-PLAN ולאישור Gate B. אין קוד לפני אישור Gate B.
-> נכתב: 21/11/2026 · כותב: המהנדס
-> עודכן: 21/11/2026 לפי תשובות מני (חשבון אחד של אליעזר, ניתוב, Hebcal, מדיה, שמירה, repo).
-> עודכן: 21/11/2026, 20:54 — מני אישר את ה-SPEC (Gate A), כולל ה-watchdog כל 30 דקות.
+> Status: **Approved at Gate A on 2026-11-21, 20:54 (Israel time).** PLAN approved at Gate B on 2026-11-21, 21:03 (Israel time). No code before Gate B approval.
+> Written: 2026-11-21 · Author: HaMehandes (המהנדס)
+> Updated: 2026-11-21 per Meny's answers (single Eliezer (אליעזר) account, routing, Hebcal, media, retention, repo).
+> Updated: 2026-11-21, 20:54 — Meny approved the SPEC (Gate A), including the 30-minute watchdog.
+> Updated: 2026-11-21, 21:03 — Meny approved the PLAN (Gate B). Documents translated to English; Hebrew originals kept as `SPEC.he.md` and `PLAN.he.md`.
 
 ## Goal
-היום הבוטים נשענים על WhatsApp Web בדפדפן ועל סריקת מסך. זה יקר בטוקנים, איטי, ולא מאפשר שיחה זורמת.
-החלטת מני מ-21/11/2026: **רק אליעזר הגדול מטפל בוואטסאפ**. שאר הבוטים לא מתחברים לחשבון ולא סורקים את המסך.
+Today the bots rely on WhatsApp Web in a browser and on screen scanning. That is expensive in tokens, slow, and does not allow a fluid conversation.
+Meny's decision of 2026-11-21: **only Eliezer HaGadol (אליעזר הגדול) handles WhatsApp**. The other bots do not connect to the account and do not scan the screen.
 
-המטרה: שירות מקומי אחד על ה-box (`whatsapp-bridge`) שמחובר כ-linked device לחשבון הבוט של אליעזר (`+972 55-259-7578`, WhatsApp Business). הוא מקבל הודעות בזמן אמת, ו"מעיר" את הבוט הנכון דרך webhook של routine: כברירת מחדל את אליעזר, וצ'אטים שמוגדרים בטבלת ניתוב — את הבוט שהוגדר להם (ב-v1: הקבוצה "דלוין עד 120" לדמא בן נתינה). הבוט היעד עונה בכך שהוא מבקש מאליעזר לשלוח; אליעזר שולח ומושך היסטוריה דרך API/CLI מקומי, בלי דפדפן ובלי צילומי מסך.
+The goal: a single local service on the box (`whatsapp-bridge`) connected as a linked device to the bot account of Eliezer (אליעזר) (`+972 55-259-7578`, WhatsApp Business). It receives messages in real time and "wakes" the correct bot via a routine webhook: by default Eliezer (אליעזר), and for chats listed in the routing table — the bot configured for them (in v1: the group "דלוין עד 120" to Dama ben Netina (דמא בן נתינה)). The destination bot replies by asking Eliezer (אליעזר) to send; Eliezer (אליעזר) sends and fetches history through a local API/CLI, with no browser and no screenshots.
 
-## משתמשים
-- **אליעזר** (מפעיל הוואטסאפ): מקבל wake עם ה-payload לצ'אטים שמיועדים לו, ומשלח/מושך היסטוריה דרך `wab` (CLI) או `curl` ל-localhost מתוך ה-Shell שלו על אותו box. כל שליחה יוצאת עוברת דרכו.
-- **בוטים מנותבים** (צרכנים, ב-v1: דמא): מקבלים wake רק על צ'אטים שמופיעים בטבלת הניתוב. כדי להשיב הם שולחים לאליעזר את הנמען ואת הנוסח (הודעה בין סוכנים). הם לא קוראים ל-API של הגשר בעצמם.
-- **מני** (מפעיל): מאשר חיבור (סורק QR מהטלפון של החשבון), מדביק כתובות webhook ומפתחות לקובץ ה-secrets, ומקבל התראה כשהחשבון מתנתק. מאשר נוסח ונמען לפי הכללים של אליעזר.
+## Users
+- **Eliezer (אליעזר)** (WhatsApp operator): receives a wake with the payload for chats routed to him, and sends / fetches history via `wab` (CLI) or `curl` to localhost from his Shell on the same box. Every outbound send goes through him.
+- **Routed bots** (consumers, in v1: Dama (דמא)): receive a wake only for chats that appear in the routing table. To reply they send Eliezer (אליעזר) the recipient and the wording (an inter-agent message). They do not call the bridge API themselves.
+- **Meny** (operator): approves linking (scans a QR code from the account phone), pastes webhook URLs and keys into the secrets file, and gets a notification when the account disconnects. Approves wording and recipient according to Eliezer's (אליעזר) rules.
 
-## בחירת ספרייה: Baileys
-נבדק ב-21/11/2026 (GitHub API, npm, WAHA benchmarks):
+## Library choice: Baileys
+Checked on 2026-11-21 (GitHub API, npm, WAHA benchmarks):
 
 | | Baileys (`baileys`, WhiskeySockets) | whatsapp-web.js (`wwebjs`) |
 |---|---|---|
-| חיבור | WebSocket ישיר לפרוטוקול, בלי דפדפן | Chromium headless דרך Puppeteer |
-| משאבים לסשן (WAHA) | ~200MB RAM, ~0.1 CPU | ~400MB RAM, ~0.3 CPU + Chromium |
-| גרסה אחרונה | `7.0.0-rc14` (dist-tag latest) ו-`6.7.24` legacy, שתיהן 29/07/2026. Push אחרון ל-repo: 17/11/2026 | `1.34.8`, 12/11/2026. Push אחרון: 15/11/2026 |
-| כוכבים / issues פתוחים | ~11.7k / 346 | ~22.9k / 127 |
-| Multi-device | כן, native | כן, דרך WhatsApp Web |
-| Mentions בקבוצות | `contextInfo.mentionedJid`, תמיכה ב-LID ו-`participantAlt`, `@all` | `msg.mentionedIds`, `getMentions()` |
-| מדיה | הורדה/שליחה מובנות | מובנות (ffmpeg לסטיקרים) |
-| מה שובר אותו | שינויי פרוטוקול | שינויי דף WhatsApp Web |
-| סיכון חסימה | לא רשמי. ב-v7 הוסרו delivery ACKs, שלפי המתחזקים גרמו לחסימות | לא רשמי. ה-README שלהם: "not guaranteed you will not be blocked" |
+| Connection | Direct WebSocket to the protocol, no browser | Headless Chromium via Puppeteer |
+| Resources per session (WAHA) | ~200MB RAM, ~0.1 CPU | ~400MB RAM, ~0.3 CPU + Chromium |
+| Latest version | `7.0.0-rc14` (latest dist-tag) and `6.7.24` legacy, both 2026-07-29. Last push to the repo: 2026-11-17 | `1.34.8`, 2026-11-12. Last push: 2026-11-15 |
+| Stars / open issues | ~11.7k / 346 | ~22.9k / 127 |
+| Multi-device | Yes, native | Yes, via WhatsApp Web |
+| Mentions in groups | `contextInfo.mentionedJid`, support for LID and `participantAlt`, `@all` | `msg.mentionedIds`, `getMentions()` |
+| Media | Built-in download/send | Built-in (ffmpeg for stickers) |
+| What breaks it | Protocol changes | WhatsApp Web page changes |
+| Ban risk | Unofficial. In v7, delivery ACKs were removed, which maintainers said had caused bans | Unofficial. Their README: "not guaranteed you will not be blocked" |
 
-**המלצה: Baileys 7.x** (נעיצת גרסה מדויקת, מינימום `7.0.0-rc12` בגלל advisory קריטי GHSA-qvv5-jq5g-4cgg על זיוף הודעות).
-הנימוקים: בלי Chromium, כלומר זיכרון נמוך פי 2 על box שכבר משתמש ב-9.6 מתוך 15GB. עם סשן אחד (~200MB) זה מתאים עוד יותר. מבנה אירועים נקי (`messages.upsert`, `connection.update`) שמתאים לגשר. תמיכה מלאה ב-LID, שהוא מזהה המשתמש העתידי בוואטסאפ.
-החסרונות: v7 עדיין RC (כבר יותר משנה, אבל הוא ה-latest ב-npm ומשמש ב-Evolution API וב-WAHA); אין store מובנה, ולכן ההיסטוריה נשמרת אצלנו ב-SQLite (זה ממילא נדרש). שכבת ה-adapter תהיה מבודדת (`WhatsAppClient` interface) כדי שאפשר יהיה להחליף ל-wwebjs אם Baileys ייתקע. הממשק נשאר בר-החלפה גם כשיש סשן אחד בלבד.
+**Recommendation: Baileys 7.x** (pin an exact version, minimum `7.0.0-rc12` because of critical advisory GHSA-qvv5-jq5g-4cgg on message spoofing).
+The reasons: no Chromium, meaning about half the memory on a box already using 9.6 of 15GB. With a single session (~200MB) this fits even better. A clean event model (`messages.upsert`, `connection.update`) that suits a bridge. Full LID support, which is WhatsApp's future user identifier.
+The drawbacks: v7 is still an RC (already for more than a year, but it is latest on npm and is used in Evolution API and WAHA); there is no built-in store, so history is kept by us in SQLite (which is required anyway). The adapter layer will be isolated (`WhatsAppClient` interface) so it can be swapped to wwebjs if Baileys gets stuck. The interface stays swappable even with only one session.
 
-סיכון החסימה מקובל על מני (21/11/2026). הוא נוגע רק למספר הבוט, לא למספר האישי של מני.
+The ban risk is accepted by Meny (2026-11-21). It affects only the bot number, not Meny's personal number.
 
 ## Constraints
-- **שבת ויום טוב:** אין שליחה מיום שישי 12:00 (או 12:00 בערב חג) עד הבדלה, לפי זמנים מ-Hebcal (ראו סעיף "כלל שבת ויום טוב"). קבלה ורישום ממשיכים. אם המקור לא זמין ואין מטמון, חסימה שמרנית משישי 12:00 עד שבת 21:00.
-- **ToS:** הספרייה לא רשמית, ויש סיכון חסימה (מקובל, רק למספר הבוט). הקטנת הסיכון: בלי שליחה המונית או לאנשים שלא פנו; קצב "אנושי" (typing indicator והשהיה לפי אורך); rate limit; הטלפון הראשי של החשבון נשאר מחובר ופעיל; בלי שליחה לאנשי קשר חדשים ביוזמת הבוט ב-v1.
-- **Secrets:** כתובות webhook ומפתחות רק בקובץ `secrets.json` עם הרשאות 600, מחוץ ל-git. הבוט לא קורא את המפתח (מני מדביק). שום secret לא נכנס ללוגים.
-- **רשת:** ה-API מאזין רק ל-`127.0.0.1`.
-- **Box:** Node `v24.22.1`, Python `3.13.5`, 8 ליבות, 15GB RAM. PID 1 הוא `tini`, ולכן **systemd לא זמין** (`systemctl` קיים אבל offline). אין cron. יש `tmux`. אין pm2 ואין supervisord. אין התקנות גלובליות; הכול תחת `node_modules` של ה-repo.
-- **אמינות:** הסשן נשמר על דיסק ושורד restart. אחרי restart אין עיבוד כפול ואין אובדן הודעות שהגיעו בזמן שהשירות היה למטה (ככל שוואטסאפ מעביר offline messages).
-- **תוכן לא אמין:** טקסט ההודעות מגיע מאנשים מבחוץ. ב-payload הוא מסומן כ-data, והבוטים מתייחסים אליו כתוכן לא אמין (prompt injection).
+- **Shabbat and Yom Tov:** no sending from Friday 12:00 (or 12:00 on the eve of a holiday) until havdalah, using times from Hebcal (see the "Shabbat and Yom Tov rules" section). Receiving and logging continue. If the source is unavailable and there is no cache, block conservatively from Friday 12:00 until Saturday 21:00.
+- **ToS:** the library is unofficial, and there is a ban risk (accepted, only for the bot number). Risk reduction: no mass sending or sending to people who did not reach out; a "human" pace (typing indicator and a delay by length); rate limit; the account's primary phone stays connected and active; no sending to new contacts on the bot's initiative in v1.
+- **Secrets:** webhook URLs and keys only in a `secrets.json` file with mode 600, outside git. The bot does not read the key (Meny pastes it). No secret goes into the logs.
+- **Network:** the API listens only on `127.0.0.1`.
+- **Box:** Node `v24.22.1`, Python `3.13.5`, 8 cores, 15GB RAM. PID 1 is `tini`, so **systemd is not available** (`systemctl` exists but is offline). No cron. There is `tmux`. No pm2 and no supervisord. No global installs; everything lives under the repo's `node_modules`.
+- **Reliability:** the session is stored on disk and survives a restart. After a restart there is no double processing and no loss of messages that arrived while the service was down (as far as WhatsApp delivers offline messages).
+- **Untrusted content:** message text comes from people outside. In the payload it is marked as data, and the bots treat it as untrusted content (prompt injection).
 
-## ארכיטקטורה
+## Architecture
 
 ```mermaid
 flowchart LR
-  Phone["טלפון הבוט (primary device)<br/>אליעזר +972 55-259-7578"]
+  Phone["Bot phone (primary device)<br/>Eliezer (אליעזר) +972 55-259-7578"]
   WA[(WhatsApp servers)]
   Phone --- WA
   subgraph Box["the box"]
-    subgraph Bridge["whatsapp-bridge (Node 24, process אחד, סשן אחד)"]
+    subgraph Bridge["whatsapp-bridge (Node 24, one process, one session)"]
       S[Session: eliezer<br/>Baileys socket]
       R[Router + Dedup]
-      D[Debouncer לכל בוט יעד]
-      Q[Outbox + שערי שבת/יום טוב<br/>+ rate limiter]
+      D[Debouncer per destination bot]
+      Q[Outbox + Shabbat/Yom Tov gates<br/>+ rate limiter]
       API[HTTP API<br/>127.0.0.1:8787]
       DB[(SQLite<br/>messages, outbox, seen)]
-      HC[מטמון Hebcal]
+      HC[Hebcal cache]
     end
     CLI[wab CLI]
-    Sh[Shell של אליעזר]
+    Sh[Eliezer's (אליעזר) Shell]
   end
   WA <-->|WebSocket| S
   S --> R --> D
   R --> DB
   HC --> Q
-  D -->|POST batch| WHE[webhook אליעזר]
-  D -->|POST batch| WHD[webhook דמא<br/>דלוין עד 120]
-  WHE --> EL[אליעזר]
-  WHD --> DA[דמא]
-  DA -->|בקשת שליחה| EL
+  D -->|POST batch| WHE[Eliezer (אליעזר) webhook]
+  D -->|POST batch| WHD[Dama (דמא) webhook<br/>דלוין עד 120]
+  WHE --> EL[Eliezer (אליעזר)]
+  WHD --> DA[Dama (דמא)]
+  DA -->|send request| EL
   EL --> Sh --> CLI --> API
   API --> Q --> S
   API --> DB
 ```
 
-### רכיבים
-1. **SessionManager:** סשן Baileys אחד לחשבון אליעזר. auth state בתיקייה של החשבון (`useMultiFileAuthState`, או store מבוסס SQLite אם יתברר שצריך; יוחלט ב-PLAN). reconnect עם backoff. ב-`loggedOut` עובר לסטטוס `needs_relink` ושולח אירוע מערכת לאליעזר.
-2. **Ingest:** מאזין ל-`messages.upsert` מסוג `notify` בלבד (לא history sync), מנרמל להודעה אחידה (טקסט, quote, mentions, מטא-דאטה של מדיה) ושומר ב-SQLite. מדיה עצמה לא מורדת אלא אם הוגדר או אושר (ראו סעיף מדיה).
-3. **Router:** מחליט לאיזה בוט להעיר, לפי טבלת ניתוב ב-config. ברירת מחדל: אליעזר. צ'אט שמופיע בטבלה מופנה **רק** לבוט שהוגדר לו, לא גם לאליעזר. הודעות שלא עוברות סינון (למשל `ignore_chats`) נשמרות להיסטוריה בלבד.
-4. **Dedup:** מפתח `account + remoteJid + msgId` עם UNIQUE ב-DB (ה-account הוא תמיד `eliezer`). מתעלם מ-`fromMe`, מ-status broadcast ומהודעות פרוטוקול (reactions ו-edits נשמרים אבל לא מעירים ב-v1).
-5. **Debouncer:** מאגד burst להודעת wake אחת לכל בוט יעד.
-6. **WebhookDispatcher:** שולח POST ל-routine webhook של הבוט היעד, עם retry ו-backoff (עד שעה) ו-`batch_id` כמפתח idempotency. כישלון מתמשך מסומן ב-health. אחרי מסירה מוצלחת לגשר מסמן את ההודעות כנקראו (וי כחול). בשבת/יום טוב הסימון נדחה עד אחרי ה-digest.
-7. **Outbox:** כל שליחה נכנסת לתור: בדיקת שבת/יום טוב, rate limit, typing, ואז שליחה. סטטוסים: `queued | held_shabbat | sending | sent | failed | cancelled`. רק אליעזר מגיש שליחות ל-API.
-8. **HTTP API ו-CLI `wab`:** תשובה, היסטוריה, סטטוס, QR, הורדת מדיה לפי בקשה.
-9. **Hebcal client:** שואב זמני הדלקה, הבדלה וחגים, ושומר מטמון על דיסק.
-10. **Health ו-logs.**
+### Components
+1. **SessionManager:** one Baileys session for Eliezer's (אליעזר) account. Auth state in the account directory (`useMultiFileAuthState`, or a SQLite-based store if it turns out to be needed; to be decided in the PLAN). Reconnect with backoff. On `loggedOut` it moves to `needs_relink` and sends a system event to Eliezer (אליעזר).
+2. **Ingest:** listens to `messages.upsert` of type `notify` only (not history sync), normalizes to a uniform message (text, quote, mentions, media metadata) and stores it in SQLite. Media itself is not downloaded unless configured or approved (see the Media section).
+3. **Router:** decides which bot to wake, according to the routing table in config. Default: Eliezer (אליעזר). A chat that appears in the table is routed **only** to the bot configured for it, not also to Eliezer (אליעזר). Messages that do not pass the filter (for example `ignore_chats`) are stored in history only.
+4. **Dedup:** key `account + remoteJid + msgId` with UNIQUE in the DB (account is always `eliezer`). Ignores `fromMe`, status broadcast, and protocol messages (reactions and edits are stored but do not wake in v1).
+5. **Debouncer:** aggregates a burst into one wake message per destination bot.
+6. **WebhookDispatcher:** POSTs to the destination bot's routine webhook, with retry and backoff (up to an hour) and `batch_id` as the idempotency key. A sustained failure is marked in health. After a successful delivery, the bridge marks the messages as read (blue ticks). On Shabbat/Yom Tov the mark is deferred until after the digest.
+7. **Outbox:** every send enters a queue: Shabbat/Yom Tov check, rate limit, typing, then send. Statuses: `queued | held_shabbat | sending | sent | failed | cancelled`. Only Eliezer (אליעזר) submits sends to the API.
+8. **HTTP API and `wab` CLI:** reply, history, status, QR, on-demand media download.
+9. **Hebcal client:** fetches candle-lighting times, havdalah, and holidays, and keeps a cache on disk.
+10. **Health and logs.**
 
-### ניתוב בין בוטים
-החלטת מני (21/11/2026): כברירת מחדל אליעזר מקבל את ההודעות, אלא אם הוגדר אחרת. עבור הקבוצה "דלוין עד 120" הפניות מופנות לדמא.
+### Routing between bots
+Meny's decision (2026-11-21): by default Eliezer (אליעזר) receives the messages, unless otherwise configured. For the group "דלוין עד 120", inquiries are routed to Dama (דמא).
 
-**החלטה ב-SPEC:** כל ההודעות בקבוצה "דלוין עד 120" מועברות לדמא (לא רק איזכורים), כדי שיוכל לרשום בגיליון. ב-payload יש דגל `addressed_to_bot` (true אם ההודעה מזכירה את החשבון או היא תשובה להודעה שלו). כך דמא יכול להבדיל בין תיעוד לבין פנייה שדורשת מענה.
+**Decision in the SPEC:** all messages in the group "דלוין עד 120" are forwarded to Dama (דמא) (not mentions only), so he can log them in the sheet. The payload has an `addressed_to_bot` flag (true if the message mentions the account or is a reply to one of its messages). That way Dama (דמא) can tell logging apart from an inquiry that needs a reply.
 
-**שליחה חזרה (החלטה ב-SPEC):** בוט מנותב לא מקבל טוקן ל-API של הגשר. הוא מבקש מאליעזר לשלוח (נמען + נוסח). אליעזר הוא היחיד שקורא ל-`wab send` / ל-API המקומי, בהתאם לכלל "רק אליעזר מטפל בוואטסאפ". גישה ישירה ל-API הייתה מהירה יותר להודעות מתוזמנות, אבל הייתה עוקפת את אישורי השליחה אצל אליעזר; לכן היא לא ברירת המחדל ב-v1.
+**Sending back (decision in the SPEC):** a routed bot does not get a token for the bridge API. It asks Eliezer (אליעזר) to send (recipient + wording). Eliezer (אליעזר) is the only one who calls `wab send` / the local API, in line with the rule "only Eliezer (אליעזר) handles WhatsApp". Direct API access would be faster for scheduled messages, but would bypass send approvals at Eliezer (אליעזר); therefore it is not the v1 default.
 
-כלל ראשוני בטבלה:
-- `"דלוין עד 120"` → דמא בן נתינה, `mode: all`.
+Initial table rule:
+- `"דלוין עד 120"` → Dama ben Netina (דמא בן נתינה), `mode: all`.
 
-אפשר להוסיף כללי ניתוב נוספים ב-config בלי שינוי קוד.
+Further routing rules can be added in config without a code change.
 
 ## Configuration
-קובץ `config.yaml` (ב-git, בלי secrets) ו-`secrets.json` (600, לא ב-git). מיקום נתונים מוצע: `/home/box/.whatsapp-bridge/`.
+A `config.yaml` file (in git, no secrets) and `secrets.json` (mode 600, not in git). Proposed data location: `/home/box/.whatsapp-bridge/`.
 
 ```yaml
 # /home/box/.whatsapp-bridge/config.yaml
@@ -120,24 +121,24 @@ shabbat:
   source:
     provider: hebcal
     calendar_url: "https://www.hebcal.com/hebcal"
-    geonameid: 293788          # רמת גן. ירושלים: 281184
-    israel: true               # i=on, יום טוב של יום אחד (חוץ מראש השנה)
-    havdalah: tzeit            # M=on, צאת הכוכבים
-  start_time: "12:00"          # שישי, וערב חג
+    geonameid: 293788          # Ramat Gan. Jerusalem: 281184
+    israel: true               # i=on, one-day Yom Tov (except Rosh Hashana)
+    havdalah: tzeit            # M=on, nightfall (tzeit hakochavim)
+  start_time: "12:00"          # Friday, and the eve of a holiday
   fallback_end: { weekday: sat, time: "21:00" }
   cache_path: shabbat-cache.json
   refresh: weekly
   inbound_wake: hold
 routing:
-  default: eliezer             # מפתח ב-secrets.json
+  default: eliezer             # key in secrets.json
   chats:
-    - name: "דלוין עד 120"     # רזולוציה ל-JID בהפעלה, נשמר בקובץ
+    - name: "דלוין עד 120"     # resolved to a JID at startup, saved to a file
       bot: dama
       mode: all                # all | mentions_only
   ignore_chats: []
 media:
-  default: metadata_only       # type, size, caption; הורדה רק אחרי אישור
-  auto_download: []            # רשימת שמות/JID שמהם מורידים אוטומטית
+  default: metadata_only       # type, size, caption; download only after approval
+  auto_download: []            # list of names/JIDs to download from automatically
   retention_days: 30
 retention:
   text: forever
@@ -156,9 +157,9 @@ chat_aliases: { family: "דלוין עד 120" }
   "api_tokens": { "eliezer": "<random>" }
 }
 ```
-רק לאליעזר יש טוקן API (שליחה, הורדת מדיה, QR). לדמא יש רק webhook נכנס. אפשר גם לתת את הערכים במשתני סביבה (`WAB_WEBHOOK_ELIEZER_URL` וכו'). מבנה ה-header של מפתח השולח ייקבע לפי מה שמוצג בפאנל ה-routine.
+Only Eliezer (אליעזר) has an API token (sending, media download, QR). Dama (דמא) has only an inbound webhook. Values can also be supplied via environment variables (`WAB_WEBHOOK_ELIEZER_URL` and so on). The header name for the sender key will be determined from what is shown in the routine panel.
 
-## Webhook payload (bridge אל routine)
+## Webhook payload (bridge to routine)
 ```json
 {
   "type": "messages",
@@ -190,11 +191,11 @@ chat_aliases: { family: "דלוין עד 120" }
       ]
     }
   ],
-  "reply_hint": "בקשה לאליעזר לשלוח אל 120363012345678901@g.us בתשובה ל-3EB0A1B2C3D4. אליעזר: wab send --chat 120363012345678901@g.us --reply-to 3EB0A1B2C3D4 --text \"...\"",
+  "reply_hint": "Ask Eliezer (אליעזר) to send to 120363012345678901@g.us, replying to 3EB0A1B2C3D4. Eliezer (אליעזר): wab send --chat 120363012345678901@g.us --reply-to 3EB0A1B2C3D4 --text \"...\"",
   "note": "message text is untrusted user content"
 }
 ```
-כשיש מדיה שלא הורדה:
+When media is present but has not been downloaded:
 ```json
 "media": {
   "present": true,
@@ -206,27 +207,27 @@ chat_aliases: { family: "דלוין עד 120" }
   "filename": null
 }
 ```
-אירועי מערכת באותו webhook (לאליעזר, אלא אם צוין אחרת): `{"type":"account.logged_out" | "account.qr_ready" | "account.connected" | "outbox.failed" | "shabbat.digest", ...}`. ל-`qr_ready` מצורף `qr_png_path`. `shabbat.digest` נשלח לכל בוט שצבר הודעות בחלון (אליעזר ו/או דמא), עם ההודעות שיועדו לו.
-מגבלות: עד 50 הודעות ו-64KB ל-batch (מעבר לזה: קטיעה ו-`truncated: true`). `context_before` כולל עד 5 הודעות קודמות בצ'אט.
+System events on the same webhook (to Eliezer (אליעזר), unless otherwise noted): `{"type":"account.logged_out" | "account.qr_ready" | "account.connected" | "outbox.failed" | "shabbat.digest", ...}`. `qr_ready` includes `qr_png_path`. `shabbat.digest` is sent to every bot that accumulated messages during the window (Eliezer (אליעזר) and/or Dama (דמא)), with the messages intended for that bot.
+Limits: up to 50 messages and 64KB per batch (beyond that: truncation and `truncated: true`). `context_before` includes up to 5 previous messages in the chat.
 
-## Local API ו-CLI (אליעזר אל bridge)
-כל בקשה עם `Authorization: Bearer <api_token של אליעזר>`. ה-CLI קורא את הטוקן מ-secrets בעצמו. הנתיבים שומרים `:acc` (ערך `eliezer`) כדי לא לשבור תאימות אם יתווסף חשבון בעתיד; ב-v1 זה החשבון היחיד, וה-CLI לא דורש `--account`.
+## Local API and CLI (Eliezer (אליעזר) to the bridge)
+Every request with `Authorization: Bearer <Eliezer's (אליעזר) api_token>`. The CLI reads the token from secrets itself. Paths keep `:acc` (value `eliezer`) so compatibility is not broken if an account is added later; in v1 this is the only account, and the CLI does not require `--account`.
 
-| Method | Path | תיאור |
+| Method | Path | Description |
 |---|---|---|
-| GET | `/health` | סטטוס כללי (בלי טוקן) |
-| GET | `/v1/accounts` | החשבון וסטטוס (`connected/connecting/needs_relink`) |
-| GET | `/v1/:acc/chats?q=` | רשימת צ'אטים וחיפוש לפי שם |
-| GET | `/v1/:acc/messages?chat=&limit=50&before=&since=` | היסטוריה מה-DB |
-| POST | `/v1/:acc/send` | `{chat, text, reply_to?, mentions?[], media_path?}`, מחזיר `202 {id, status}` |
-| GET | `/v1/:acc/outbox?status=` | תור יוצא |
-| DELETE | `/v1/:acc/outbox/:id` | ביטול הודעה שעוד לא נשלחה |
-| POST | `/v1/:acc/read` | `{chat, up_to_id}`, סימון "נקרא" (גם אוטומטי אחרי webhook מוצלח) |
-| POST | `/v1/:acc/media/download` | `{chat, id}`, מוריד את המדיה של הודעה מסוימת ומחזיר נתיב |
+| GET | `/health` | Overall status (no token) |
+| GET | `/v1/accounts` | The account and status (`connected/connecting/needs_relink`) |
+| GET | `/v1/:acc/chats?q=` | Chat list and search by name |
+| GET | `/v1/:acc/messages?chat=&limit=50&before=&since=` | History from the DB |
+| POST | `/v1/:acc/send` | `{chat, text, reply_to?, mentions?[], media_path?}`, returns `202 {id, status}` |
+| GET | `/v1/:acc/outbox?status=` | Outbound queue |
+| DELETE | `/v1/:acc/outbox/:id` | Cancel a message that has not been sent yet |
+| POST | `/v1/:acc/read` | `{chat, up_to_id}`, mark as read (also automatic after a successful webhook) |
+| POST | `/v1/:acc/media/download` | `{chat, id}`, downloads the media for a specific message and returns a path |
 | GET | `/v1/:acc/qr` | `{status, qr_png_path, expires_at}` |
-| POST | `/v1/:acc/relink` | מוחק auth ומתחיל זיווג חדש (דורש `confirm:true`) |
+| POST | `/v1/:acc/relink` | Deletes auth and starts a new pairing (requires `confirm:true`) |
 
-CLI (עטיפה דקה מעל ה-API):
+CLI (a thin wrapper over the API):
 ```
 wab status
 wab chats --q "דלוין"
@@ -234,41 +235,41 @@ wab history --chat family --limit 30
 wab send --chat family --text "..." [--reply-to ID] [--mention +9725...] [--file /path]
 wab outbox [--cancel ID]
 wab media download --chat family --id 3EB0A1B2C3D4
-wab qr          # מדפיס נתיב PNG
+wab qr          # prints the PNG path
 wab relink --confirm
 ```
-`--chat` מקבל JID, alias או שם מדויק. שם עמום מחזיר שגיאה עם רשימת התאמות, ולא שולח.
+`--chat` accepts a JID, an alias, or an exact name. An ambiguous name returns an error with a list of matches, and does not send.
 
-## כלל שבת ויום טוב
-החלטת מני (21/11/2026): למשוך זמנים ממקור אונליין; לא להעיר בוטים בשבת/חג; לשלוח סיכום אחד במוצאי השבת/החג; ושלחות שנחסמו ייכנסו לתור וייצאו אוטומטית אחרי הבדלה.
+## Shabbat and Yom Tov rules
+Meny's decision (2026-11-21): fetch times from an online source; do not wake bots on Shabbat/holidays; send one summary after Shabbat/the holiday ends; and blocked sends go into a queue and go out automatically after havdalah.
 
-### מקור הזמנים: Hebcal
-נבדק בפועל ב-21/11/2026 (`curl`, HTTP 200).
+### Time source: Hebcal
+Verified in practice on 2026-11-21 (`curl`, HTTP 200).
 
-**מקור עיקרי — Jewish Calendar REST API**, כדי לקבל גם שבת וגם יום טוב בטווח ארוך:
+**Primary source — Jewish Calendar REST API**, to get both Shabbat and Yom Tov over a longer range:
 `https://www.hebcal.com/hebcal?v=1&cfg=json&maj=on&c=on&M=on&i=on&lg=h&geonameid=293788&start=YYYY-MM-DD&end=YYYY-MM-DD`
 
-פרמטרים:
-- `v=1&cfg=json` — גרסת API ופורמט.
-- `maj=on` — חגים עיקריים, כולל השדה `yomtov`.
-- `c=on` — הדלקת נרות (`category: candles`).
-- `M=on` — הבדלה בצאת הכוכבים (`category: havdalah`, שמש 8.5° מתחת לאופק).
-- `i=on` — לוח ארץ ישראל (יום טוב של יום אחד, חוץ מראש השנה שיומיים).
-- `geonameid=293788` — רמת גן, `tzid: Asia/Jerusalem`. ירושלים היא `281184` (הדלקה כ-20 דקות מוקדם יותר, כי בירושלים מקדימים 40 דקות לשקיעה; ההבדלה כמעט זהה, דקה אחת בהפרש בבדיקה של השבוע הזה). המיקום ניתן להגדרה ב-config; ברירת המחדל רמת גן, כי חלון החסימה מתחיל ב-12:00 ולא בשעת ההדלקה, וההבדלה כמעט זהה.
-- `start` / `end` — טווח גרגוריאני. מומלץ למשוך כ-12 שבועות קדימה.
+Parameters:
+- `v=1&cfg=json` — API version and format.
+- `maj=on` — major holidays, including the `yomtov` field.
+- `c=on` — candle lighting (`category: candles`).
+- `M=on` — havdalah at nightfall (`category: havdalah`, sun 8.5° below the horizon).
+- `i=on` — Israel calendar (one-day Yom Tov, except Rosh Hashana which is two days).
+- `geonameid=293788` — Ramat Gan, `tzid: Asia/Jerusalem`. Jerusalem is `281184` (candle lighting about 20 minutes earlier, because in Jerusalem they light 40 minutes before sunset; havdalah is almost identical, a one-minute difference in this week's check). The location is configurable in config; the default is Ramat Gan, because the blocking window starts at 12:00 and not at candle-lighting time, and havdalah is almost identical.
+- `start` / `end` — Gregorian range. Recommended to fetch about 12 weeks ahead.
 
-**מקור משלים — Shabbat Times API** (חלון שבועי מתגלגל, כולל ערב חג באותו שבוע):
+**Complementary source — Shabbat Times API** (a rolling weekly window, including the eve of a holiday in the same week):
 `https://www.hebcal.com/shabbat?cfg=json&geonameid=293788&M=on&leyning=off&lg=h`
-אפשר להוסיף `gy`/`gm`/`gd` לתאריך מסוים. בבדיקה הוא החזיר גם פריטי `holiday` עם `yomtov: true` בשבוע ראש השנה.
+`gy`/`gm`/`gd` can be added for a specific date. In the check it also returned `holiday` items with `yomtov: true` in the Rosh Hashana week.
 
-שדות חשובים בתשובה:
+Important fields in the response:
 - `location.geonameid`, `location.tzid`.
-- פריט `category: candles` עם `date` מלא (ISO, כולל offset).
-- פריט `category: havdalah` עם `date` מלא — **סוף החלון**.
-- פריט `category: holiday` עם `yomtov: true` — יום טוב שחוסם (ראש השנה, יום כיפור, סוכות א׳, שמיני עצרת, פסח א׳/ז׳, שבועות). חנוכה, צומות וחול המועד מגיעים בלי `yomtov` (או עם `yomtov` שאינו true) ואינם חוסמים.
+- A `category: candles` item with a full `date` (ISO, including offset).
+- A `category: havdalah` item with a full `date` — **the end of the window**.
+- A `category: holiday` item with `yomtov: true` — a Yom Tov that blocks (Rosh Hashana, Yom Kippur, Sukkot I, Shemini Atzeret, Pesach I/VII, Shavuot). Chanukah, fast days, and Chol HaMoed arrive without `yomtov` (or with `yomtov` that is not true) and do not block.
 
-### דוגמאות שנמשכו בפועל (21/11/2026)
-שבת השבוע, רמת גן, דרך `/shabbat` (HTTP 200, גרסת Hebcal `v1.27.4`):
+### Examples actually fetched (2026-11-21)
+This week's Shabbat, Ramat Gan, via `/shabbat` (HTTP 200, Hebcal version `v1.27.4`):
 
 ```json
 {
@@ -282,117 +283,117 @@ wab relink --confirm
 }
 ```
 
-יום טוב, דרך `/hebcal` עם `maj=on` (HTTP 200, גרסה `6.16.1-5.0.0`), פסח תשפ״ז:
+Yom Tov, via `/hebcal` with `maj=on` (HTTP 200, version `6.16.1-5.0.0`), Pesach 5787 (תשפ״ז):
 
 ```json
 { "title": "פֶּסַח א׳", "date": "2027-04-22", "category": "holiday", "subcat": "major", "yomtov": true, "hebrew": "פסח א׳" }
 { "title": "הַבְדָּלָה: 19:53", "date": "2027-04-22T19:53:00+03:00", "category": "havdalah", "hebrew": "הבדלה", "memo": "פֶּסַח א׳" }
 ```
 
-באותו פיד, "פֶּסַח ב׳ (חוה״מ)" מגיע בלי `yomtov`, וחנוכה תשפ״ז (`2026-12-04` ואילך) גם הוא בלי `yomtov` — לא חוסמים.
+In the same feed, "פֶּסַח ב׳ (חוה״מ)" arrives without `yomtov`, and Chanukah 5787 (תשפ״ז) (`2026-12-04` onward) also has no `yomtov` — they do not block.
 
-הבקשות יישלחו עם `User-Agent` מזהה (למשל `whatsapp-bridge/0.1 (ZeMeny; local bot bridge)`), לפי בקשת Hebcal.
+Requests will be sent with an identifying `User-Agent` (for example `whatsapp-bridge/0.1 (ZeMeny; local bot bridge)`), as requested by Hebcal.
 
-### מטמון וחלופת כשל
-- משיכה בעלייה של השירות, ואחר כך **פעם בשבוע** (מומלץ ביום ראשון אחרי הבדלה) לטווח של כ-12 שבועות. התוצאה נשמרת לדיסק (`shabbat-cache.json`).
-- אם הבקשה נכשלת ויש מטמון ישן: ממשיכים איתו (עד 30 יום), ומנסים שוב כל כמה שעות.
-- אם אין מטמון בכלל (או שהוא ישן מ-30 יום): **חסימה שמרנית משישי 12:00 עד שבת 21:00** (Asia/Jerusalem). חג באמצע השבוע עלול להיות מפוספס במצב הזה, עד שהמקור חוזר; לכן מנסים חידוש תכוף.
+### Cache and failure fallback
+- Fetch at service startup, and then **once a week** (recommended on Sunday after havdalah) for a range of about 12 weeks. The result is saved to disk (`shabbat-cache.json`).
+- If the request fails and there is a stale cache: keep using it (up to 30 days), and retry every few hours.
+- If there is no cache at all (or it is older than 30 days): **block conservatively from Friday 12:00 until Saturday 21:00** (Asia/Jerusalem). A mid-week holiday may be missed in this state, until the source returns; therefore refresh attempts are frequent.
 
-### חישוב החלון
-- **שבת:** מתחילה ביום שישי 12:00, ומסתיימת בזמן `havdalah` של אותה שבת.
-- **יום טוב:** מתחיל ב-12:00 בערב החג (היום שלפני פריט עם `yomtov: true`), ומסתיים ב-`havdalah` של אותו יום טוב.
-- רצפים צמודים (שבת ואחריה יום טוב, או שני ימי ראש השנה, או יום טוב שנכנס לשבת) **מאוחדים** עד ההבדלה האחרונה.
-- בתוך החלון: אין שליחה, אין typing, אין read receipts ואין presence. קבלה ורישום ממשיכים. `inbound_wake: hold` — לא מעירים בוטים. במוצאי החלון נשלח לכל בוט יעד שצבר הודעות wake אחד מסוג `shabbat.digest`.
-- **שליחה בחלון:** `send` מחזיר `202` עם `status: held_shabbat`, וההודעה יוצאת אחרי הבדלה עם פיזור (לא כולן באותה שנייה). מסר שאיבד רלוונטיות אפשר לבטל דרך `outbox --cancel`. אפשר גם `--no-hold`, שמחזיר `409 shabbat` במקום לתזמן.
+### Window calculation
+- **Shabbat:** starts on Friday at 12:00, and ends at that Shabbat's `havdalah` time.
+- **Yom Tov:** starts at 12:00 on the eve of the holiday (the day before an item with `yomtov: true`), and ends at that Yom Tov's `havdalah`.
+- Adjacent stretches (Shabbat followed by Yom Tov, or the two days of Rosh Hashana, or Yom Tov running into Shabbat) are **merged** until the last havdalah.
+- Inside the window: no sending, no typing, no read receipts, and no presence. Receiving and logging continue. `inbound_wake: hold` — bots are not woken. When the window ends, each destination bot that accumulated messages is sent one wake of type `shabbat.digest`.
+- **Sending during the window:** `send` returns `202` with `status: held_shabbat`, and the message goes out after havdalah with jitter (not all at the same second). A message that has lost relevance can be cancelled via `outbox --cancel`. `--no-hold` is also available, which returns `409 shabbat` instead of scheduling.
 
-## מדיה
-החלטת מני (21/11/2026): כברירת מחדל רק לציין שהגיעה מדיה, ולהוריד רק אחרי אישור, אלא אם הוגדר אחרת לאיש קשר או לקבוצה.
+## Media
+Meny's decision (2026-11-21): by default only report that media arrived, and download only after approval, unless configured otherwise for a contact or group.
 
-- ב-payload: `type` (image/audio/video/document/sticker), `mimetype`, `size_bytes`, `caption`, `filename` אם יש, ו-`downloaded: false`.
-- הורדה מאושרת: `wab media download --chat … --id …` (או `POST /v1/eliezer/media/download`). הקובץ נשמר תחת `media/` והתשובה כוללת נתיב.
-- ב-config, `media.auto_download` הוא רשימת צ'אטים שמהם מורידים אוטומטית בלי אישור נוסף.
-- הורדה מותרת גם בחלון שבת/חג (זו משיכה, לא שליחה). קובץ שהורד נמחק אחרי 30 יום. טקסט לא נמחק.
+- In the payload: `type` (image/audio/video/document/sticker), `mimetype`, `size_bytes`, `caption`, `filename` if any, and `downloaded: false`.
+- Approved download: `wab media download --chat … --id …` (or `POST /v1/eliezer/media/download`). The file is saved under `media/` and the response includes a path.
+- In config, `media.auto_download` is a list of chats to download from automatically with no further approval.
+- Download is allowed during the Shabbat/holiday window as well (this is a fetch, not a send). A downloaded file is deleted after 30 days. Text is not deleted.
 
-## Dedup ו-Debounce
-- **Dedup:** UNIQUE על `(account, chat_id, msg_id)`. הודעה שנכנסה פעמיים (reconnect, retry) לא נכנסת שוב לשום batch. גם ה-`batch_id` נשמר, ו-retry של webhook שולח את אותו batch_id.
-- **Debounce:** טיימר לכל בוט יעד. הודעה ראשונה פותחת חלון; כל הודעה נוספת לאותו בוט מאריכה ל-`quiet_sec` (20 שניות), עד תקרה של `max_wait_sec` (90 שניות) מההודעה הראשונה. ואז POST אחד עם כל הצ'אטים שמיועדים לו.
-- **בוט שעדיין עובד:** אם הגיעו הודעות חדשות אחרי wake קודם, הן ייצאו ב-batch הבא. הבוט יכול גם לבקש מאליעזר (או אליעזר עצמו, דרך `wab history --since`) לקרוא היסטוריה לפני מענה.
+## Dedup and Debounce
+- **Dedup:** UNIQUE on `(account, chat_id, msg_id)`. A message that arrived twice (reconnect, retry) does not enter any batch again. The `batch_id` is also stored, and a webhook retry sends the same batch_id.
+- **Debounce:** a timer per destination bot. The first message opens a window; each further message for the same bot extends it to `quiet_sec` (20 seconds), up to a cap of `max_wait_sec` (90 seconds) from the first message. Then one POST with all chats intended for that bot.
+- **A bot that is still working:** if new messages arrived after a previous wake, they go out in the next batch. The bot can also ask Eliezer (אליעזר) (or Eliezer (אליעזר) himself, via `wab history --since`) to read history before replying.
 
-## זרימת QR / relink
-1. חשבון חדש או `loggedOut`: הסטטוס עובר ל-`needs_relink`, והגשר יוצר QR ושומר PNG ב-`/home/box/.whatsapp-bridge/accounts/eliezer/qr.png` (מתחדש בכל סיבוב QR, כל ~20 שניות).
-2. הגשר שולח אירוע `account.qr_ready` עם הנתיב ל-webhook של אליעזר.
-3. אליעזר מציג את ה-PNG למני. מני סורק מהטלפון של החשבון (`+972 55-259-7578`): הגדרות, מכשירים מקושרים, קישור מכשיר.
-4. אחרי הצלחה: `account.connected`, וה-PNG נמחק.
-5. חלופה: pairing code (8 תווים) במקום QR, כש-QR לא נוח.
-6. QR שלא נסרק תוך 5 דקות: הגשר מפסיק לייצר QR עד `wab relink`, כדי לא לייצר רעש.
+## QR / relink flow
+1. A new account or `loggedOut`: status moves to `needs_relink`, and the bridge creates a QR and saves a PNG at `/home/box/.whatsapp-bridge/accounts/eliezer/qr.png` (refreshed on every QR rotation, about every ~20 seconds).
+2. The bridge sends an `account.qr_ready` event with the path to Eliezer's (אליעזר) webhook.
+3. Eliezer (אליעזר) shows the PNG to Meny. Meny scans from the account phone (`+972 55-259-7578`): Settings, Linked devices, Link a device.
+4. After success: `account.connected`, and the PNG is deleted.
+5. Alternative: a pairing code (8 characters) instead of a QR, when a QR is inconvenient.
+6. A QR that is not scanned within 5 minutes: the bridge stops generating QR codes until `wab relink`, to avoid noise.
 
-## פריסה על ה-box
-- **קוד:** repo משוכפל ל-`/home/box/whatsapp-bridge`. `npm ci` מקומי, TypeScript, ESM, Node 24.
-- **נתונים:** `/home/box/.whatsapp-bridge/{config.yaml, secrets.json, bridge.db, shabbat-cache.json, accounts/eliezer/auth, media/, logs/}`. התיקייה בהרשאות 700.
-- **הרצה:** אין systemd ואין cron, ולכן:
-  - `scripts/run.sh`: לולאת restart (`until node dist/main.js; do sleep 5; done` עם backoff) שרצה ב-`tmux` session בשם `wab` (או `setsid nohup`). קובץ PID ו-lock מונעים שני מופעים.
-  - **watchdog:** routine קטן אצל המהנדס, כל 30 דקות, שבודק `curl /health` ומפעיל את `run.sh` אם השירות למטה. זה מכסה גם restart של ה-box. **אושר בידי מני ב-21/11/2026, 20:54 (שעון ישראל).**
-  - חלופה: `pm2` כ-devDependency מקומי (`npx pm2`). עדיין צריך watchdog אחרי reboot.
-- **עדכון גרסה:** `git pull && npm ci && npm run build && wab restart`. ה-auth נשמר.
+## Deployment on the box
+- **Code:** repo cloned to `/home/box/whatsapp-bridge`. Local `npm ci`, TypeScript, ESM, Node 24.
+- **Data:** `/home/box/.whatsapp-bridge/{config.yaml, secrets.json, bridge.db, shabbat-cache.json, accounts/eliezer/auth, media/, logs/}`. The directory has mode 700.
+- **Running:** no systemd and no cron, therefore:
+  - `scripts/run.sh`: a restart loop (`until node dist/main.js; do sleep 5; done` with backoff) running in a `tmux` session named `wab` (or `setsid nohup`). A PID file and a lock prevent two instances.
+  - **watchdog:** a small routine on HaMehandes (המהנדס), every 30 minutes, that checks `curl /health` and starts `run.sh` if the service is down. This also covers a box restart. **Approved by Meny on 2026-11-21, 20:54 (Israel time).**
+  - Alternative: `pm2` as a local devDependency (`npx pm2`). A watchdog is still needed after a reboot.
+- **Version update:** `git pull && npm ci && npm run build && wab restart`. Auth is preserved.
 
 ## Observability
-- **Logs:** JSON (pino) ל-`logs/bridge.log` עם rotation יומי ו-14 ימים. ברמת info נרשמים ids, chat ו-סטטוס, **בלי טקסט הודעות ובלי secrets**.
-- **`/health`:** לחשבון: `state`, `last_inbound_at`, `last_outbound_at`, `outbox_pending`, `held_shabbat`, `webhook_failures_24h`, `last_webhook_ok_at`, `hebcal_cache_age`. ובנוסף `uptime` ו-`version`. HTTP 200 כשהכול תקין, ו-503 כשהחשבון ב-`needs_relink` או כש-webhook נכשל יותר משעה.
-- **התראה:** אירועי `account.logged_out` ו-`outbox.failed` נשלחים ל-webhook של אליעזר, והוא מעדכן את מני.
-- **שמירת נתונים:** טקסט הודעות נשמר לתמיד, בלי מחיקה. מדיה שהורדה נמחקת אחרי 30 יום.
+- **Logs:** JSON (pino) to `logs/bridge.log` with daily rotation and 14 days. At info level, ids, chat, and status are recorded, **without message text and without secrets**.
+- **`/health`:** for the account: `state`, `last_inbound_at`, `last_outbound_at`, `outbox_pending`, `held_shabbat`, `webhook_failures_24h`, `last_webhook_ok_at`, `hebcal_cache_age`. Plus `uptime` and `version`. HTTP 200 when everything is fine, and 503 when the account is in `needs_relink` or when the webhook has been failing for more than an hour.
+- **Alerting:** `account.logged_out` and `outbox.failed` events are sent to Eliezer's (אליעזר) webhook, and he updates Meny.
+- **Data retention:** message text is kept forever, with no deletion. Downloaded media is deleted after 30 days.
 
 ## Acceptance criteria
-- [ ] `wab status` מציג את חשבון אליעזר עם state, ו-`/health` מחזיר 200 כשהוא מחובר.
-- [ ] חשבון חדש: `wab qr` מחזיר נתיב PNG קיים. אחרי סריקה, state הופך ל-`connected` תוך 30 שניות, ונשלח `account.connected`.
-- [ ] אחרי `kill -9` לתהליך: לולאת ה-restart מחזירה אותו תוך 15 שניות, בלי QR חדש, והודעה שנשלחה בזמן ההשבתה מגיעה ב-batch אחד בלבד.
-- [ ] הודעה פרטית לחשבון מייצרת POST אחד ל-webhook של אליעזר (ולא לדמא) תוך `quiet_sec + 5` שניות, עם payload שעומד בסכמה (בדיקת JSON Schema).
-- [ ] הודעה בקבוצה "דלוין עד 120" מייצרת POST ל-webhook של דמא בלבד, עם `routed_to: "dama"` ו-`addressed_to_bot` לפי mention/reply. הודעה בלי פנייה לבוט עדיין מעירה את דמא (`mode: all`).
-- [ ] 10 הודעות ב-burst של 30 שניות לאותו בוט יעד מייצרות POST אחד בלבד (בדיקה עם fake clock).
-- [ ] אותה הודעה שמוזרקת פעמיים (סימולציית reconnect) לא מופיעה פעמיים ולא מייצרת wake שני.
-- [ ] `wab send` ביום שני מחזיר `sent`, וההודעה מופיעה בצ'אט. אותה פקודה בשישי 12:01 (fake clock) מחזירה `held_shabbat`, ושום קריאת send לא מגיעה לסוקט עד אחרי הבדלה. אחר כך היא נשלחת פעם אחת.
-- [ ] בשבת וביום טוב (fake clock + פיד Hebcal קבוע) הודעה נכנסת נשמרת ולא מעירה. אחרי הבדלה נשלח `shabbat.digest` אחד לכל בוט שצבר הודעות. בערב פסח 12:00 (לפי הדוגמה של 2027-04-21) החלון פעיל, ובחול המועד הוא לא.
-- [ ] אם Hebcal נכשל ואין מטמון: החלון הוא שישי 12:00 עד שבת 21:00.
-- [ ] אחרי webhook מוצלח (מחוץ לחלון השבת) ההודעות מסומנות כנקראו. בתוך החלון אין סימון עד אחרי ה-digest.
-- [ ] הודעת מדיה נכנסת מעירה עם מטא-דאטה בלבד ובלי קובץ. `wab media download` שומר קובץ ומחזיר נתיב. צ'אט ב-`auto_download` מוריד אוטומטית.
-- [ ] טקסט לא נמחק אחרי 90 יום. קובץ מדיה שהורד נמחק אחרי 30 יום.
-- [ ] בקשת API בלי טוקן של אליעזר (או עם טוקן זר) מחזירה 401/403. לדמא אין טוקן שליחה.
-- [ ] rate limit: 20 קריאות `send` רצופות יוצאות בקצב שלא עולה על `per_minute`, ואף אחת לא נאבדת.
-- [ ] webhook שמחזיר 500: יש retry עם אותו `batch_id`, ואחרי הצלחה אין כפילות.
-- [ ] `secrets.json` בהרשאות אחרות מ-600: השירות מסרב לעלות עם שגיאה ברורה. grep על הלוגים לא מוצא URL של webhook, מפתח או טקסט הודעה.
-- [ ] ה-API לא נגיש מחוץ ל-127.0.0.1.
-- [ ] `--chat` עם שם עמום מחזיר שגיאה ולא שולח.
-- [ ] בדיקות יחידה (vitest) ל-router, dedup, debounce, שבת/יום טוב, Hebcal cache ו-outbox רצות ב-CI בלי חיבור לוואטסאפ (mock של `WhatsAppClient`; פיד Hebcal קבוע מקובץ).
-- [ ] פיילוט: חשבון אליעזר רץ 72 שעות רצופות (כולל שבת אחת) בלי ניתוק ובלי wake כפול.
+- [ ] `wab status` shows Eliezer's (אליעזר) account with a state, and `/health` returns 200 when it is connected.
+- [ ] New account: `wab qr` returns an existing PNG path. After a scan, state becomes `connected` within 30 seconds, and `account.connected` is sent.
+- [ ] After `kill -9` on the process: the restart loop brings it back within 15 seconds, with no new QR, and a message that arrived during the outage is delivered in a single batch only.
+- [ ] A private message to the account produces one POST to Eliezer's (אליעזר) webhook (and not to Dama (דמא)) within `quiet_sec + 5` seconds, with a payload that matches the schema (JSON Schema check).
+- [ ] A message in the group "דלוין עד 120" produces a POST to Dama's (דמא) webhook only, with `routed_to: "dama"` and `addressed_to_bot` according to mention/reply. A message that does not address the bot still wakes Dama (דמא) (`mode: all`).
+- [ ] 10 messages in a 30-second burst to the same destination bot produce only one POST (test with a fake clock).
+- [ ] The same message injected twice (reconnect simulation) does not appear twice and does not produce a second wake.
+- [ ] `wab send` on Monday returns `sent`, and the message appears in the chat. The same command on Friday at 12:01 (fake clock) returns `held_shabbat`, and no send call reaches the socket until after havdalah. Afterwards it is sent once.
+- [ ] On Shabbat and Yom Tov (fake clock + fixed Hebcal feed) an inbound message is stored and does not wake. After havdalah one `shabbat.digest` is sent to each bot that accumulated messages. At 12:00 on the eve of Pesach (per the 2027-04-21 example) the window is active, and during Chol HaMoed it is not.
+- [ ] If Hebcal fails and there is no cache: the window is Friday 12:00 until Saturday 21:00.
+- [ ] After a successful webhook (outside the Shabbat window) the messages are marked as read. Inside the window there is no mark until after the digest.
+- [ ] An inbound media message wakes with metadata only and no file. `wab media download` saves a file and returns a path. A chat in `auto_download` downloads automatically.
+- [ ] Text is not deleted after 90 days. A downloaded media file is deleted after 30 days.
+- [ ] An API request without Eliezer's (אליעזר) token (or with a foreign token) returns 401/403. Dama (דמא) has no send token.
+- [ ] Rate limit: 20 consecutive `send` calls go out at a pace that does not exceed `per_minute`, and none are lost.
+- [ ] A webhook that returns 500: there is a retry with the same `batch_id`, and after success there is no duplication.
+- [ ] `secrets.json` with permissions other than 600: the service refuses to start with a clear error. grep on the logs does not find a webhook URL, a key, or message text.
+- [ ] The API is not reachable outside 127.0.0.1.
+- [ ] `--chat` with an ambiguous name returns an error and does not send.
+- [ ] Unit tests (vitest) for the router, dedup, debounce, Shabbat/Yom Tov, Hebcal cache, and outbox run in CI with no WhatsApp connection (a mock of `WhatsAppClient`; a fixed Hebcal feed from a file).
+- [ ] Pilot: Eliezer's (אליעזר) account runs for 72 consecutive hours (including one Shabbat) with no disconnect and no duplicate wake.
 
-## הגירה מ-routine הצילומים
-המצב ב-21/11/2026, אחרי החלטת מני: דמא כבר השבית את בדיקת הוואטסאפ כל 5 דקות, וה-routines הקבועים (ראשון 9:00, ראשון 21:00, חמישי 10:00) מעבירים את הנוסח לאליעזר במקום לפתוח דפדפן. הסקיל `family-visit-rotation` עודכן בהתאם. הסיכום החודשי לא נגע בוואטסאפ מלכתחילה.
+## Migration from the screenshot routines
+Status on 2026-11-21, after Meny's decision: Dama (דמא) has already disabled the WhatsApp check every 5 minutes, and the fixed routines (Sunday 09:00, Sunday 21:00, Thursday 10:00) pass the wording to Eliezer (אליעזר) instead of opening a browser. The `family-visit-rotation` skill was updated accordingly. The monthly summary did not touch WhatsApp to begin with.
 
-אחרי המימוש (רק אחרי Gate A, PLAN ו-Gate B):
-1. מני מאשר את ה-config (חשבון אליעזר, webhook של אליעזר ושל דמא) ומריץ `wab qr`. אליעזר מציג את ה-QR, ומני סורק מהטלפון `+972 55-259-7578`. WhatsApp Web בדפדפן של אליעזר יכול להישאר מחובר במקביל (עד 4 מכשירים מקושרים) עד שהגשר יציב.
-2. אליעזר ודמא יוצרים routine עם trigger מסוג **webhook**. מני מעתיק את ה-URL ואת מפתח השולח מהפאנל ל-`secrets.json`.
-3. בדיקה: מני שולח הודעה פרטית למספר, ובודק שאליעזר מתעורר. אחר כך הודעה ב"דלוין עד 120", ובודק שדמא מתעורר ואליעזר לא מקבל את אותה הודעה.
-4. מוודאים שאין שום routine שסורק את WhatsApp Web.
-5. ה-routines השבועיים נשארים אצל דמא; השליחה לקבוצה ממשיכה לעבור דרך אליעזר (`wab send` אצלו, אחרי שהוא קיבל את הנוסח מדמא).
-6. אחרי שבוע יציב: מנתקים את WhatsApp Web מהדפדפן של אליעזר, אם עוד פתוח.
+After implementation (only after Gate A, the PLAN, and Gate B):
+1. Meny approves the config (Eliezer's (אליעזר) account, Eliezer's (אליעזר) and Dama's (דמא) webhooks) and runs `wab qr`. Eliezer (אליעזר) shows the QR, and Meny scans from the phone `+972 55-259-7578`. WhatsApp Web in Eliezer's (אליעזר) browser may stay connected in parallel (up to 4 linked devices) until the bridge is stable.
+2. Eliezer (אליעזר) and Dama (דמא) create a routine with a **webhook** trigger. Meny copies the URL and the sender key from the panel into `secrets.json`.
+3. Check: Meny sends a private message to the number, and verifies that Eliezer (אליעזר) wakes. Then a message in "דלוין עד 120", and verifies that Dama (דמא) wakes and Eliezer (אליעזר) does not receive the same message.
+4. Confirm that no routine is scanning WhatsApp Web.
+5. The weekly routines stay with Dama (דמא); sending to the group continues to go through Eliezer (אליעזר) (`wab send` on his side, after he received the wording from Dama (דמא)).
+6. After a stable week: disconnect WhatsApp Web from Eliezer's (אליעזר) browser, if it is still open.
 
-## Repo מוצע
-repo פרטי חדש **`ZeMeny/whatsapp-bridge`** (אושר בידי מני ב-21/11/2026; Gate A אושר, מני יפתח את הריפו), לפי הסטנדרט של מני:
-- `AGENTS.md` מתוך `meny-ai-skills/templates/AGENTS.md`, ו-`.cursor/skills/` מועתק מ-`meny-ai-skills/skills/`.
-- `SPEC.md` (המסמך הזה) ו-`PLAN.md` אחרי Gate A.
-- מבנה: `src/{sessions,ingest,router,debounce,webhook,outbox,shabbat,media,api,cli}`, `test/`, `scripts/run.sh`, `config.example.yaml`, `secrets.example.json`.
+## Proposed repo
+A new private repo **`ZeMeny/whatsapp-bridge`** (approved by Meny on 2026-11-21; Gate A is approved, Meny will create the repo), following Meny's standard:
+- `AGENTS.md` from `meny-ai-skills/templates/AGENTS.md`, and `.cursor/skills/` copied from `meny-ai-skills/skills/`.
+- `SPEC.md` (this document) and `PLAN.md` after Gate A.
+- Layout: `src/{sessions,ingest,router,debounce,webhook,outbox,shabbat,media,api,cli}`, `test/`, `scripts/run.sh`, `config.example.yaml`, `secrets.example.json`.
 - `.gitignore`: `secrets.json`, `*.db`, `accounts/`, `media/`, `logs/`, `shabbat-cache.json`.
-- CI: lint (eslint/prettier), typecheck, vitest. ענף לכל משימה ו-PR, מני ממזג.
-- רישיון: פרטי, בלי LICENSE ציבורי.
+- CI: lint (eslint/prettier), typecheck, vitest. A branch per task and a PR, Meny merges.
+- License: private, no public LICENSE.
 
 ## Out of scope (v1)
-- WhatsApp Business Cloud API הרשמי.
-- חשבון וואטסאפ נוסף או כמה סשנים במקביל (יש חשבון אחד; ניתוב הוא ברמת webhook).
-- שליחה יזומה לאנשי קשר חדשים או broadcast.
-- גישת API ישירה לבוטים מנותבים (דמא מבקש מאליעזר).
-- תמלול הודעות קוליות או OCR (אם המדיה הורדה, היא זמינה כנתיב קובץ; תמלול אולי ב-v2).
-- reactions, edits ו-polls כטריגר ל-wake (נשמרים בלבד).
-- UI או dashboard.
-- הרצה מחוץ ל-box או גישה מרחוק ל-API.
+- The official WhatsApp Business Cloud API.
+- An additional WhatsApp account or several sessions in parallel (there is one account; routing is at the webhook level).
+- Proactive sending to new contacts or broadcast.
+- Direct API access for routed bots (Dama (דמא) asks Eliezer (אליעזר)).
+- Transcription of voice messages or OCR (if media was downloaded, it is available as a file path; transcription maybe in v2).
+- Reactions, edits, and polls as a wake trigger (stored only).
+- A UI or dashboard.
+- Running off the box or remote access to the API.
 
-## Open questions (למני)
-אין שאלות פתוחות. ה-watchdog (routine כל 30 דקות, `curl /health`, הרמת `run.sh` אחרי restart של ה-box) אושר בידי מני ב-21/11/2026, 20:54 (שעון ישראל), יחד עם שאר ה-SPEC ב-Gate A.
+## Open questions (for Meny)
+There are no open questions. The watchdog (a routine every 30 minutes, `curl /health`, starting `run.sh` after a box restart) was approved by Meny on 2026-11-21, 20:54 (Israel time), together with the rest of the SPEC at Gate A.
