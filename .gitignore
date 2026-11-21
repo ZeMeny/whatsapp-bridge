@@ -1,0 +1,27 @@
+node_modules/
+dist/
+coverage/
+
+# Secrets. The example file is committed; the real file is not.
+secrets.json
+.env
+.env.*
+*.pem
+
+# WhatsApp session and auth state (Baileys multi-file auth).
+/accounts/
+/auth/
+/session/
+auth_info*/
+creds.json
+
+# Database, downloaded media, logs, and the Hebcal cache.
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+/media/
+/logs/
+shabbat-cache.json
+
+.DS_Store
