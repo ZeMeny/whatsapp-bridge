@@ -1,0 +1,520 @@
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import type { Server } from "node:http";
+import { createApiServer } from "./api/server.js";
+import { healthStatus, type HealthReport } from "./api/health.js";
+import { ChatDirectory } from "./chats/directory.js";
+import { resolveChat, type ChatResolution } from "./chats/resolve.js";
+import type { Clock } from "./clock.js";
+import { systemClock } from "./clock.js";
+import {
+  assertSecretsMode,
+  isLoopbackHost,
+  loadConfig,
+  loadSecrets,
+  type AppConfig,
+  type Secrets,
+} from "./config/load.js";
+import { createBridgeLogger } from "./log.js";
+import { saveMediaFile } from "./media/files.js";
+import { Outbox, type EnqueueResult } from "./outbox/outbox.js";
+import { InboundPipeline } from "./pipeline.js";
+import { deleteQrPng, QR_WINDOW_MS, QrWindow, type AccountNotice } from "./sessions/qr.js";
+import type {
+  ConnectionState,
+  InboundMessage,
+  Unsubscribe,
+  WhatsAppClient,
+} from "./sessions/client.js";
+import { HebcalCalendar } from "./shabbat/hebcal.js";
+import { BridgeDb, type OutboxRow, type StoredMessage } from "./storage/db.js";
+import { deleteExpiredMedia } from "./storage/retention.js";
+import { WebhookDispatcher, type WebhookPost } from "./webhook/dispatcher.js";
+
+export interface BridgeHandle {
+  server: Server;
+  close(): Promise<void>;
+}
+
+/**
+ * One local bridge: WhatsApp client, storage, routing, Shabbat, outbox, and the localhost API.
+ * The client is injected so tests use the in-memory fake and CI never dials WhatsApp.
+ */
+export class Bridge {
+  readonly qrPath: string;
+  private readonly startedAt: number;
+  private quietArmed = false;
+  private nameAttempt = 0;
+  private namesSettled = false;
+  private namesInFlight: Promise<void> | undefined;
+  private cancelNameRetry: (() => void) | undefined;
+  private readonly unsubscribers: Unsubscribe[] = [];
+  private previousState: ConnectionState = "disconnected";
+  private readonly qr: QrWindow;
+  private server: Server | undefined;
+
+  private constructor(
+    private readonly config: AppConfig,
+    private readonly secrets: Secrets,
+    private readonly db: BridgeDb,
+    private readonly directory: ChatDirectory,
+    private readonly calendar: HebcalCalendar,
+    private readonly dispatcher: WebhookDispatcher,
+    private readonly pipeline: InboundPipeline,
+    private readonly outbox: Outbox,
+    private readonly client: WhatsAppClient,
+    private readonly clock: Clock,
+    private readonly dataDir: string,
+    private readonly version: string,
+    private readonly log: { info: (obj: Record<string, unknown>) => void },
+  ) {
+    this.startedAt = clock.now();
+    this.qrPath = join(dataDir, "accounts", config.account.name, "qr.png");
+    this.qr = new QrWindow(this.qrPath, QR_WINDOW_MS, (notice) => {
+      this.dispatcher.deliver(config.routing.default, accountBody(config.account.name, notice));
+    });
+  }
+
+  static async start(options: {
+    dataDir: string;
+    client: WhatsAppClient;
+    clock?: Clock;
+    fetchImpl?: typeof fetch;
+    postImpl?: WebhookPost;
+    version?: string;
+    logger?: { info: (obj: Record<string, unknown>) => void };
+  }): Promise<Bridge> {
+    const clock = options.clock ?? systemClock();
+    const secretsPath = join(options.dataDir, "secrets.json");
+    assertSecretsMode(secretsPath);
+    const config = loadConfig(options.dataDir);
+    if (!isLoopbackHost(config.api.host)) {
+      throw new Error("The API host must be a loopback address");
+    }
+    const secrets = loadSecrets(options.dataDir);
+    const db = await BridgeDb.open(options.dataDir);
+    const directory = await ChatDirectory.load(join(options.dataDir, "chat-directory.json"));
+    const calendar = new HebcalCalendar({
+      clock,
+      cachePath: join(options.dataDir, config.shabbat.cache_path),
+      calendarUrl: config.shabbat.source.calendar_url,
+      geonameid: config.shabbat.source.geonameid,
+      timeZone: config.timezone,
+      startTime: config.shabbat.start_time,
+      fallbackEnd: config.shabbat.fallback_end.time,
+      fallbackWeekday: config.shabbat.fallback_end.weekday,
+      israel: config.shabbat.source.israel,
+      havdalah: config.shabbat.source.havdalah,
+      fetchImpl: options.fetchImpl ?? fetch,
+      enabled: config.shabbat.enabled,
+    });
+    await calendar.load();
+    const dispatcher = new WebhookDispatcher(
+      secrets,
+      clock,
+      options.postImpl ?? defaultPost,
+      undefined,
+      {
+        rows: db.listWebhookHealth(),
+        save: (row) => db.saveWebhookHealth(row),
+      },
+    );
+    const pipeline = new InboundPipeline({
+      db,
+      directory,
+      config,
+      clock,
+      dispatcher,
+      calendar,
+      client: options.client,
+    });
+    const outbox = new Outbox({
+      db,
+      clock,
+      config,
+      calendar,
+      client: options.client,
+      onFailed: (row) => {
+        void dispatcher.deliver(config.routing.default, {
+          type: "outbox.failed",
+          account: config.account.name,
+          id: row.id,
+          chat_id: row.chatId,
+        });
+      },
+    });
+    const log =
+      options.logger ?? (await createBridgeLogger(join(options.dataDir, "logs"), clock.now()));
+    const bridge = new Bridge(
+      config,
+      secrets,
+      db,
+      directory,
+      calendar,
+      dispatcher,
+      pipeline,
+      outbox,
+      options.client,
+      clock,
+      options.dataDir,
+      options.version ?? "0.1.0",
+      log,
+    );
+    bridge.bindClient();
+    bridge.server = createApiServer(bridge);
+    await new Promise<void>((resolve) => {
+      bridge.server?.listen(config.api.port, config.api.host, () => resolve());
+    });
+    await options.client.connect();
+    await bridge.resolveNames();
+    bridge.settleNames();
+    bridge.pipeline.catchUp();
+    bridge.outbox.resume();
+    bridge.armQuietEnd();
+    bridge.armHebcal();
+    log.info({ event: "listening", account: config.account.name, port: config.api.port });
+    return bridge;
+  }
+
+  async close(): Promise<void> {
+    this.clearNameRetry();
+    for (const stop of this.unsubscribers) stop();
+    this.unsubscribers.length = 0;
+    await this.client.disconnect();
+    await new Promise<void>((resolve, reject) => {
+      if (!this.server) {
+        resolve();
+        return;
+      }
+      this.server.close((error) => (error ? reject(error) : resolve()));
+    });
+    this.db.close();
+  }
+
+  baseUrl(): string {
+    const address = this.server?.address();
+    if (!address || typeof address === "string") throw new Error("The API is not listening");
+    return `http://${address.address}:${address.port}`;
+  }
+
+  listenHost(): string {
+    const address = this.server?.address();
+    if (!address || typeof address === "string") return "";
+    return address.address;
+  }
+
+  token(): string {
+    return this.secrets.api_tokens.eliezer;
+  }
+
+  accountName(): string {
+    return this.config.account.name;
+  }
+
+  clientState(): ConnectionState {
+    return this.client.getState();
+  }
+
+  health(): HealthReport {
+    const now = this.clock.now();
+    const webhook = this.dispatcher.snapshot(now);
+    return {
+      state: this.client.getState(),
+      last_inbound_at: this.db.lastInboundAt(this.config.account.name),
+      last_outbound_at: this.db.lastOutboundAt(),
+      outbox_pending: this.db.countOutbox("queued") + this.db.countOutbox("sending"),
+      held_shabbat: this.db.countOutbox("held_shabbat"),
+      webhook_failures_24h: webhook.failures24h,
+      last_webhook_ok_at: webhook.lastSuccessAt,
+      hebcal_cache_age: this.calendar.cacheAgeMs(now),
+      uptime: now - this.startedAt,
+      version: this.version,
+    };
+  }
+
+  healthCode(): 200 | 503 {
+    return healthStatus(this.health(), this.dispatcher.webhookFailingFor(this.clock.now()));
+  }
+
+  listChats(query: string): { chatId: string; name: string | null }[] {
+    return this.db.listChats(this.config.account.name, query);
+  }
+
+  resolve(input: string): ChatResolution {
+    return resolveChat(input, this.config, this.directory);
+  }
+
+  history(query: {
+    chatId: string;
+    limit: number;
+    before?: string;
+    since?: string;
+  }): StoredMessage[] {
+    return this.db.listMessages({ account: this.config.account.name, ...query });
+  }
+
+  enqueue(input: {
+    chatId: string;
+    text?: string;
+    replyTo?: string;
+    mentions?: string[];
+    mediaPath?: string;
+    noHold?: boolean;
+  }): EnqueueResult {
+    return this.outbox.enqueue(input);
+  }
+
+  listOutbox(status?: string): OutboxRow[] {
+    return this.outbox.list(status);
+  }
+
+  cancelOutbox(id: string): boolean {
+    return this.outbox.cancel(id);
+  }
+
+  async markRead(chatId: string, upToId: string): Promise<"ok" | "shabbat"> {
+    if (this.calendar.stateAt(this.clock.now()).active) return "shabbat";
+    await this.client.markRead({ chatId, messageIds: [upToId] });
+    return "ok";
+  }
+
+  async pairingCode(): Promise<string> {
+    return this.client.requestPairingCode(this.config.account.phone);
+  }
+
+  async downloadMedia(chatId: string, messageId: string): Promise<string> {
+    const bytes = await this.client.downloadMedia({ chatId, messageId });
+    const path = await saveMediaFile(
+      join(this.dataDir, "media"),
+      chatId,
+      messageId,
+      bytes.data,
+      bytes.filename,
+    );
+    this.db.setMediaPath(this.config.account.name, chatId, messageId, path);
+    return path;
+  }
+
+  qrStatus(): { status: ConnectionState; qr_png_path: string | null; expires_at: string | null } {
+    return {
+      status: this.client.getState(),
+      qr_png_path: this.client.getState() === "needs_relink" ? this.qrPath : null,
+      expires_at: this.qrExpiry,
+    };
+  }
+
+  async relink(): Promise<void> {
+    const authDir = join(this.dataDir, this.config.account.session_dir);
+    await rm(authDir, { recursive: true, force: true });
+    await deleteQrPng(this.qrPath);
+    this.qr.reset();
+    this.qrExpiry = null;
+    const client = this.client as WhatsAppClient & { relink?: () => Promise<void> };
+    if (typeof client.relink === "function") {
+      await client.relink();
+      return;
+    }
+    await this.client.connect();
+  }
+
+  async sweepMedia(): Promise<void> {
+    await deleteExpiredMedia(
+      join(this.dataDir, "media"),
+      this.clock.now(),
+      this.config.media.retention_days,
+    );
+  }
+
+  private qrExpiry: string | null = null;
+
+  private bindClient(): void {
+    this.unsubscribers.push(
+      this.client.on("message", (message) => {
+        void this.onMessage(message);
+      }),
+    );
+    this.unsubscribers.push(
+      this.client.on("qr", (event) => {
+        void this.onQr(event.qr);
+      }),
+    );
+    this.unsubscribers.push(
+      this.client.on("connection", (update) => {
+        const previous = this.previousState;
+        this.previousState = update.state;
+        this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
+        if (update.state === "connected") {
+          this.nameAttempt = 0;
+          void this.resolveNames();
+        } else {
+          this.clearNameRetry();
+        }
+        if (update.state === "connected" && previous === "needs_relink") {
+          void deleteQrPng(this.qrPath);
+          this.qr.stop();
+          this.dispatcher.deliver(this.config.routing.default, {
+            type: "account.connected",
+            account: this.config.account.name,
+          });
+        }
+        if (update.state === "needs_relink" && update.reason === "logged_out") {
+          this.dispatcher.deliver(this.config.routing.default, {
+            type: "account.logged_out",
+            account: this.config.account.name,
+          });
+        }
+      }),
+    );
+  }
+
+  private async onMessage(inbound: InboundMessage): Promise<void> {
+    let mediaPath: string | undefined;
+    if (inbound.media && this.shouldAutoDownload(inbound.chatId)) {
+      try {
+        mediaPath = await this.downloadMedia(inbound.chatId, inbound.id);
+      } catch {
+        mediaPath = undefined;
+      }
+    }
+    this.pipeline.handle(inbound, mediaPath);
+    this.log.info({
+      event: "inbound",
+      chatId: inbound.chatId,
+      messageId: inbound.id,
+      kind: inbound.kind,
+    });
+    this.armQuietEnd();
+  }
+
+  private async onQr(qr: string): Promise<void> {
+    const decision = this.qr.begin(this.clock.now());
+    if (!decision) return;
+    this.qrExpiry = decision.expiresAt;
+    await this.qr.publish(qr, decision.expiresAt);
+    this.log.info({ event: "qr_ready", path: this.qrPath });
+  }
+
+  private shouldAutoDownload(chatId: string): boolean {
+    const name = this.directory.nameOf(chatId);
+    return this.config.media.auto_download.some((entry) => entry === chatId || entry === name);
+  }
+
+  private clearNameRetry(): void {
+    this.cancelNameRetry?.();
+    this.cancelNameRetry = undefined;
+  }
+
+  /**
+   * Group subjects are only available once the socket is open, and the first
+   * fetch can still be empty. Each transition to connected starts again.
+   * One lookup runs at a time. When it settles, or the retries run out, group
+   * wakes that were waiting are routed from the directory.
+   */
+  private resolveNames(): Promise<void> {
+    if (this.client.getState() !== "connected") return Promise.resolve();
+    if (this.namesInFlight) return this.namesInFlight;
+    const run = this.resolveNamesOnce().finally(() => {
+      if (this.namesInFlight === run) this.namesInFlight = undefined;
+    });
+    this.namesInFlight = run;
+    return run;
+  }
+
+  private async resolveNamesOnce(): Promise<void> {
+    this.clearNameRetry();
+    if (this.client.getState() !== "connected") return;
+    let chats: readonly { id: string; name: string }[];
+    try {
+      chats = await this.client.listChats();
+    } catch {
+      chats = [];
+    }
+    if (this.client.getState() !== "connected") {
+      this.finishNames();
+      return;
+    }
+    if (chats.length === 0) {
+      if (!this.scheduleNameRetry()) this.finishNames();
+      return;
+    }
+    this.nameAttempt = 0;
+    for (const chat of chats) {
+      this.directory.remember(chat.id, chat.name);
+      this.db.upsertChat(this.config.account.name, chat.id, chat.name);
+    }
+    try {
+      await this.directory.save();
+    } catch {
+      // The in-memory directory is enough to route. The next lookup can save.
+    }
+    this.finishNames();
+  }
+
+  /**
+   * Stop waiting when this process will not open a socket.
+   * `connecting` and `needs_relink` still get a lookup when the socket opens.
+   */
+  private settleNames(): void {
+    if (this.namesSettled) return;
+    const state = this.client.getState();
+    if (state === "connecting" || state === "needs_relink") return;
+    if (state === "connected" && this.cancelNameRetry) return;
+    this.finishNames();
+  }
+
+  private finishNames(): void {
+    if (this.namesSettled) return;
+    this.namesSettled = true;
+    this.pipeline.noteNamesReady();
+    this.pipeline.catchUp();
+  }
+
+  private scheduleNameRetry(): boolean {
+    const delays = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
+    const delay = delays[this.nameAttempt];
+    if (delay === undefined) return false;
+    this.nameAttempt += 1;
+    this.cancelNameRetry = this.clock.setTimer(() => {
+      this.cancelNameRetry = undefined;
+      void this.resolveNames();
+    }, delay);
+    return true;
+  }
+
+  private armHebcal(): void {
+    const threeHours = 3 * 60 * 60 * 1000;
+    this.clock.setTimer(() => {
+      void this.calendar.maybeRefresh();
+      this.armHebcal();
+    }, threeHours);
+  }
+
+  private armQuietEnd(): void {
+    if (this.quietArmed) return;
+    const state = this.calendar.stateAt(this.clock.now());
+    if (!state.active || !state.endsAt) return;
+    this.quietArmed = true;
+    const delay = Math.max(0, Date.parse(state.endsAt) - this.clock.now());
+    this.clock.setTimer(() => {
+      this.quietArmed = false;
+      this.pipeline.releaseHeld();
+      this.log.info({ event: "shabbat_end" });
+    }, delay);
+  }
+}
+
+function accountBody(account: string, notice: AccountNotice): Record<string, unknown> {
+  if (notice.type === "account.qr_ready") {
+    return { type: notice.type, account, qr_png_path: notice.qrPngPath };
+  }
+  return { type: notice.type, account };
+}
+
+const defaultPost: WebhookPost = async (url, headers, body) => {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body,
+  });
+  return { status: response.status };
+};

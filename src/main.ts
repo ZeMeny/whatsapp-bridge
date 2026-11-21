@@ -1,0 +1,37 @@
+import { join } from "node:path";
+import { Bridge } from "./bridge.js";
+import { createBridgeLogger } from "./log.js";
+import { BaileysWhatsAppClient } from "./sessions/baileys.js";
+
+/**
+ * Process entry. A real WhatsApp socket is opened only when WAB_ALLOW_REAL_SOCKET=1.
+ * Tests and CI do not set that variable.
+ */
+const dataDir = process.env.WAB_DATA_DIR ?? "/home/box/.whatsapp-bridge";
+const allowRealSocket = process.env.WAB_ALLOW_REAL_SOCKET === "1";
+
+const logger = await createBridgeLogger(join(dataDir, "logs"));
+const client = new BaileysWhatsAppClient({
+  authDir: join(dataDir, "accounts", "eliezer", "auth"),
+  qrPngPath: join(dataDir, "accounts", "eliezer", "qr.png"),
+  allowRealSocket,
+});
+const bridge = await Bridge.start({
+  dataDir,
+  client,
+  version: "0.1.0",
+  logger: {
+    info(obj) {
+      logger.info(obj);
+    },
+  },
+});
+await bridge.sweepMedia();
+const day = 24 * 60 * 60 * 1000;
+setInterval(() => {
+  void bridge.sweepMedia();
+}, day);
+
+process.on("SIGTERM", () => {
+  void bridge.close().then(() => process.exit(0));
+});

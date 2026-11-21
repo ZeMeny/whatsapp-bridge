@@ -1,0 +1,786 @@
+import { stat, mkdtemp, readFile, rm } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import tls from "node:tls";
+import { DisconnectReason } from "baileys";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  TransportError,
+  type InboundMessage,
+  type WhatsAppClient,
+} from "../../src/sessions/client.js";
+import {
+  BaileysWhatsAppClient,
+  type AccountNotice,
+  type AdapterConnectionUpdate,
+  type AdapterMessage,
+  type AdapterSendInput,
+  type AdapterSocket,
+  type AdapterUpsert,
+  type AuthLoaderResult,
+} from "../../src/sessions/baileys.js";
+import type { MarkReadInput, PresenceUpdate } from "../../src/sessions/client.js";
+
+const roots: string[] = [];
+
+afterEach(async () => {
+  vi.useRealTimers();
+  await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+function useFakeTime(iso = "2026-11-21T12:00:00.000Z"): void {
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+  });
+  vi.setSystemTime(new Date(iso));
+}
+
+async function flush(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+class MockSocket implements AdapterSocket {
+  readonly sent: AdapterSendInput[] = [];
+  readonly presence: PresenceUpdate[] = [];
+  readonly reads: MarkReadInput[] = [];
+  readonly downloads: string[] = [];
+  readonly pairingPhones: string[] = [];
+  ended = false;
+  pairingCode = "ABCD2345";
+  failDownload = false;
+  private connection: ((update: AdapterConnectionUpdate) => void) | undefined;
+  private upsert: ((upsert: AdapterUpsert) => void) | undefined;
+  private creds: (() => void) | undefined;
+
+  onConnection(listener: (update: AdapterConnectionUpdate) => void): void {
+    this.connection = listener;
+  }
+
+  onUpsert(listener: (upsert: AdapterUpsert) => void): void {
+    this.upsert = listener;
+  }
+
+  onCreds(listener: () => void): void {
+    this.creds = listener;
+  }
+
+  emitConnection(update: AdapterConnectionUpdate): void {
+    this.connection?.(update);
+  }
+
+  emitUpsert(upsert: AdapterUpsert): void {
+    this.upsert?.(upsert);
+  }
+
+  emitCreds(): void {
+    this.creds?.();
+  }
+
+  async sendMessage(input: AdapterSendInput): Promise<{ id: string }> {
+    this.sent.push(input);
+    return { id: `out-${this.sent.length}` };
+  }
+
+  async sendPresence(update: PresenceUpdate): Promise<void> {
+    this.presence.push(update);
+  }
+
+  async readMessages(input: MarkReadInput): Promise<void> {
+    this.reads.push(input);
+  }
+
+  async requestPairingCode(phoneDigits: string): Promise<string> {
+    this.pairingPhones.push(phoneDigits);
+    return this.pairingCode;
+  }
+
+  async downloadMedia(): Promise<Uint8Array> {
+    this.downloads.push("called");
+    if (this.failDownload) throw new Error("cdn missing");
+    return new Uint8Array([1, 2, 3, 4]);
+  }
+
+  end(): void {
+    this.ended = true;
+  }
+}
+
+async function setup(options?: { registered?: boolean; meId?: string }): Promise<{
+  client: BaileysWhatsAppClient;
+  sockets: MockSocket[];
+  auth: { saves: number };
+  root: string;
+  qrPath: string;
+  authDir: string;
+}> {
+  const root = await mkdtemp(join(tmpdir(), "wab-baileys-"));
+  roots.push(root);
+  const authDir = join(root, "auth");
+  const qrPath = join(root, "qr.png");
+  const sockets: MockSocket[] = [];
+  const auth = { saves: 0 };
+  const client = new BaileysWhatsAppClient({
+    authDir,
+    qrPngPath: qrPath,
+    reconnectDelayMs: (attempt) => 1_000 * 2 ** attempt,
+    authState: async (): Promise<AuthLoaderResult> => ({
+      registered: options?.registered ?? false,
+      meId: options?.meId,
+      saveCreds: async () => {
+        auth.saves += 1;
+      },
+    }),
+    socketFactory: () => {
+      const socket = new MockSocket();
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  return { client, sockets, auth, root, qrPath, authDir };
+}
+
+function message(overrides: Partial<AdapterMessage> = {}): AdapterMessage {
+  return {
+    key: {
+      remoteJid: "120363012345678901@g.us",
+      fromMe: false,
+      id: "3EB0A1B2C3D4",
+      participant: "1234567890@lid",
+      participantAlt: "972501234567@s.whatsapp.net",
+    },
+    messageTimestamp: 1_763_802_880,
+    pushName: "Chaya",
+    message: { conversation: "Can I swap with Yossi this week?" },
+    ...overrides,
+  };
+}
+
+async function expectTransportCode(
+  work: Promise<unknown>,
+  code: TransportError["code"],
+): Promise<void> {
+  try {
+    await work;
+  } catch (error) {
+    expect(error).toBeInstanceOf(TransportError);
+    expect((error as TransportError).code).toBe(code);
+    return;
+  }
+  expect.fail(`expected TransportError ${code}`);
+}
+
+function modeOf(path: string): number {
+  return statSync(path).mode & 0o777;
+}
+
+describe("BaileysWhatsAppClient", () => {
+  it("implements WhatsAppClient and starts disconnected", async () => {
+    const { client } = await setup();
+    const typed: WhatsAppClient = client;
+    expect(typed.getState()).toBe("disconnected");
+  });
+
+  it("writes a mode-600 PNG, refreshes it, and stops five minutes later until relink", async () => {
+    useFakeTime();
+    const { client, sockets, qrPath } = await setup();
+    const notices: AccountNotice[] = [];
+    const qrs: string[] = [];
+    client.onAccount((notice) => notices.push(notice));
+    client.on("qr", (event) => qrs.push(event.qr));
+
+    await client.connect();
+    expect(client.getState()).toBe("needs_relink");
+    const socket = sockets[0];
+    expect(socket).toBeDefined();
+    socket?.emitConnection({ connection: "connecting", qr: "qr-one" });
+    await vi.waitFor(() => expect(qrs).toEqual(["qr-one"]));
+
+    const first = await readFile(qrPath);
+    expect(first.subarray(0, 4)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    expect(modeOf(qrPath)).toBe(0o600);
+    expect(modeOf(join(qrPath, ".."))).toBe(0o700);
+    expect(notices).toEqual([
+      {
+        type: "account.qr_ready",
+        qrPngPath: qrPath,
+        expiresAt: "2026-11-21T12:05:00.000Z",
+      },
+    ]);
+
+    socket?.emitConnection({ qr: "qr-two" });
+    await vi.waitFor(() => expect(qrs).toEqual(["qr-one", "qr-two"]));
+    const second = await readFile(qrPath);
+    expect(Buffer.compare(first, second)).not.toBe(0);
+    expect(notices).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
+    await flush();
+    expect(socket?.ended).toBe(true);
+    expect(client.getState()).toBe("needs_relink");
+    await vi.waitFor(async () => {
+      await expect(stat(qrPath)).rejects.toThrow();
+    });
+    socket?.emitConnection({ qr: "qr-late" });
+    await flush();
+    expect(qrs).toEqual(["qr-one", "qr-two"]);
+    expect(sockets).toHaveLength(1);
+    await expect(stat(qrPath)).rejects.toThrow();
+
+    await client.connect();
+    expect(sockets).toHaveLength(1);
+
+    await client.relink();
+    expect(sockets).toHaveLength(2);
+    sockets[1]?.emitConnection({ qr: "qr-relink" });
+    await vi.waitFor(() => expect(qrs).toContain("qr-relink"));
+    expect(modeOf(qrPath)).toBe(0o600);
+  });
+
+  it("moves to connected after a simulated scan and deletes the PNG", async () => {
+    useFakeTime();
+    const { client, sockets, qrPath } = await setup();
+    const notices: AccountNotice[] = [];
+    client.onAccount((notice) => notices.push(notice));
+    await client.connect();
+    sockets[0]?.emitConnection({ qr: "qr-scan" });
+    await vi.waitFor(async () => {
+      expect((await stat(qrPath)).isFile()).toBe(true);
+    });
+
+    sockets[0]?.emitConnection({ connection: "open" });
+    await vi.waitFor(() => expect(client.getState()).toBe("connected"));
+    await vi.waitFor(async () => {
+      await expect(stat(qrPath)).rejects.toThrow();
+    });
+    expect(notices.map((notice) => notice.type)).toEqual(["account.qr_ready", "account.connected"]);
+  });
+
+  it("maps loggedOut to needs_relink and does not keep reconnecting on a second logout", async () => {
+    const { client, sockets } = await setup({ registered: true });
+    const states: Array<{ state: string; reason?: string }> = [];
+    const notices: AccountNotice[] = [];
+    client.on("connection", (update) =>
+      states.push({ state: update.state, reason: update.reason }),
+    );
+    client.onAccount((notice) => notices.push(notice));
+
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    expect(client.getState()).toBe("connected");
+
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.loggedOut } } },
+    });
+    await flush();
+    expect(client.getState()).toBe("needs_relink");
+    expect(states).toContainEqual({ state: "needs_relink", reason: "logged_out" });
+    expect(notices).toContainEqual({ type: "account.logged_out" });
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+
+    const restarted = sockets.at(-1);
+    restarted?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 401 } } },
+    });
+    await flush();
+    expect(client.getState()).toBe("needs_relink");
+    const after = sockets.length;
+    await flush();
+    expect(sockets).toHaveLength(after);
+  });
+
+  it("reconnects a registered session with backoff and resets after it opens", async () => {
+    useFakeTime();
+    const { client, sockets } = await setup({ registered: true });
+    const notices: AccountNotice[] = [];
+    client.onAccount((notice) => notices.push(notice));
+    await client.connect();
+    expect(client.getState()).toBe("connecting");
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    expect(client.getState()).toBe("connected");
+    expect(notices).toEqual([]);
+
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 408 } } },
+    });
+    expect(client.getState()).toBe("connecting");
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sockets).toHaveLength(2);
+
+    sockets[1]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 408 } } },
+    });
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sockets).toHaveLength(3);
+
+    sockets[2]?.emitConnection({ connection: "open" });
+    await flush();
+    expect(client.getState()).toBe("connected");
+    sockets[2]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 408 } } },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sockets).toHaveLength(4);
+  });
+
+  it("does not reconnect after disconnect", async () => {
+    useFakeTime();
+    const { client, sockets } = await setup({ registered: true });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    await client.disconnect();
+    expect(client.getState()).toBe("disconnected");
+    expect(sockets[0]?.ended).toBe(true);
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 408 } } },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sockets).toHaveLength(1);
+  });
+
+  it("drops append and prepend and maps notify messages", async () => {
+    const meId = "972552597578:1@s.whatsapp.net";
+    const { client, sockets } = await setup({ registered: true, meId });
+    const delivered: InboundMessage[] = [];
+    client.on("message", (inbound) => delivered.push(inbound));
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    const socket = sockets[0];
+
+    socket?.emitUpsert({
+      type: "append",
+      messages: [message({ key: { ...message().key, id: "history" } })],
+    });
+    socket?.emitUpsert({
+      type: "prepend",
+      messages: [message({ key: { ...message().key, id: "prepended" } })],
+    });
+    socket?.emitUpsert({
+      type: "notify",
+      requestId: "offline-1",
+      messages: [
+        message(),
+        message({
+          key: { ...message().key, id: "quoted" },
+          message: {
+            extendedTextMessage: {
+              text: "Can I swap with Yossi this week?",
+              contextInfo: {
+                stanzaId: "3EB0FFEE",
+                participant: "972552597578@s.whatsapp.net",
+                quotedMessage: { conversation: "Reminder" },
+                mentionedJid: ["972552597578@s.whatsapp.net"],
+              },
+            },
+          },
+        }),
+        message({
+          key: { ...message().key, id: "media" },
+          message: {
+            imageMessage: {
+              mimetype: "image/jpeg",
+              caption: "invoice",
+              fileLength: 245_000,
+              url: "https://example.invalid/secret",
+              mediaKey: "secret-key",
+            },
+          },
+        }),
+        message({
+          key: { ...message().key, id: "react" },
+          messageTimestamp: { toNumber: () => 1_763_802_880 },
+          message: {
+            reactionMessage: {
+              text: "👍",
+              key: { id: "3EB0A1B2C3D4", remoteJid: "120363012345678901@g.us" },
+            },
+          },
+        }),
+        message({
+          key: { ...message().key, id: "react-clear" },
+          message: {
+            reactionMessage: {
+              text: "",
+              key: { id: "3EB0A1B2C3D4" },
+            },
+          },
+        }),
+        message({
+          key: { ...message().key, id: "react-missing" },
+          message: { reactionMessage: { key: { id: "3EB0A1B2C3D4" } } },
+        }),
+        message({
+          key: { ...message().key, id: "edit" },
+          message: {
+            editedMessage: {
+              message: {
+                protocolMessage: {
+                  type: 14,
+                  key: { id: "3EB0A1B2C3D4" },
+                  editedMessage: { conversation: "corrected" },
+                },
+              },
+            },
+          },
+        }),
+        message({
+          key: { ...message().key, id: "proto" },
+          message: { protocolMessage: { type: 0, key: { id: "3EB0A1B2C3D4" } } },
+        }),
+        message({
+          key: {
+            remoteJid: "status@broadcast",
+            id: "status-1",
+            fromMe: false,
+          },
+          message: { conversation: "status" },
+        }),
+        message({
+          key: {
+            remoteJid: "972501234567@s.whatsapp.net",
+            id: "from-me",
+            fromMe: true,
+          },
+          message: { conversation: "sent by the account" },
+        }),
+        { key: { remoteJid: " ", id: " " }, message: { conversation: "nope" } },
+      ],
+    });
+
+    const iso = new Date(1_763_802_880 * 1000).toISOString();
+    expect(delivered.map((item) => item.id)).toEqual([
+      "3EB0A1B2C3D4",
+      "quoted",
+      "media",
+      "react",
+      "react-clear",
+      "react-missing",
+      "edit",
+      "proto",
+      "status-1",
+      "from-me",
+    ]);
+    expect(delivered[0]).toEqual({
+      id: "3EB0A1B2C3D4",
+      chatId: "120363012345678901@g.us",
+      timestamp: iso,
+      fromMe: false,
+      kind: "message",
+      sender: { id: "1234567890@lid", phone: "+972501234567", name: "Chaya" },
+      text: "Can I swap with Yossi this week?",
+    });
+    expect(delivered[1]?.quoted).toEqual({ id: "3EB0FFEE", fromMe: true, text: "Reminder" });
+    expect(delivered[1]?.mentions).toEqual(["972552597578@s.whatsapp.net"]);
+    expect(delivered[2]?.media).toEqual({
+      kind: "image",
+      mimetype: "image/jpeg",
+      caption: "invoice",
+      sizeBytes: 245_000,
+    });
+    expect(delivered[2]?.text).toBe("invoice");
+    expect(JSON.stringify(delivered[2])).not.toContain("mediaKey");
+    expect(JSON.stringify(delivered[2])).not.toContain("example.invalid");
+    expect(delivered[3]?.reaction).toEqual({ emoji: "👍", targetId: "3EB0A1B2C3D4" });
+    expect(delivered[4]?.reaction).toEqual({ emoji: "", targetId: "3EB0A1B2C3D4" });
+    expect(delivered[5]?.reaction).toEqual({ emoji: "", targetId: "3EB0A1B2C3D4" });
+    expect(delivered[6]).toMatchObject({
+      kind: "edit",
+      text: "corrected",
+      edit: { targetId: "3EB0A1B2C3D4" },
+    });
+    expect(delivered[7]?.kind).toBe("protocol");
+    expect(delivered[8]).toMatchObject({ kind: "status", text: "status", fromMe: false });
+    expect(delivered[9]).toMatchObject({
+      kind: "message",
+      fromMe: true,
+      text: "sent by the account",
+    });
+    expect(delivered[9]?.sender).toBeUndefined();
+  });
+
+  it("sends, sets presence, marks read, and downloads cached media", async () => {
+    const { client, sockets } = await setup({ registered: true });
+    await client.connect();
+    const socket = sockets[0];
+    const bytes = new Uint8Array([9, 8, 7]);
+    const outbound = {
+      chatId: "972501234567@s.whatsapp.net",
+      text: "On my way",
+      replyToId: "3EB0A1B2C3D4",
+      mentions: ["972552597578@s.whatsapp.net"],
+      media: {
+        kind: "image" as const,
+        mimetype: "image/jpeg",
+        data: bytes,
+        filename: "photo.jpg",
+        caption: "gate",
+      },
+    };
+    await expectTransportCode(client.send(outbound), "not_connected");
+    socket?.emitConnection({ connection: "open" });
+    await flush();
+
+    const sent = await client.send(outbound);
+    bytes[0] = 0;
+    outbound.mentions.push("extra");
+    expect(sent).toEqual({ id: "out-1" });
+    expect(socket?.sent).toEqual([
+      {
+        chatId: "972501234567@s.whatsapp.net",
+        text: "On my way",
+        replyToId: "3EB0A1B2C3D4",
+        mentions: ["972552597578@s.whatsapp.net"],
+        media: {
+          kind: "image",
+          mimetype: "image/jpeg",
+          data: new Uint8Array([9, 8, 7]),
+          filename: "photo.jpg",
+          caption: "gate",
+        },
+      },
+    ]);
+
+    await client.setPresence({ scope: "account", presence: "available" });
+    await client.setPresence({
+      scope: "chat",
+      chatId: "972501234567@s.whatsapp.net",
+      presence: "composing",
+    });
+    await client.markRead({ chatId: "972501234567@s.whatsapp.net", messageIds: ["m1"] });
+    expect(socket?.presence).toEqual([
+      { scope: "account", presence: "available" },
+      { scope: "chat", chatId: "972501234567@s.whatsapp.net", presence: "composing" },
+    ]);
+    expect(socket?.reads).toEqual([{ chatId: "972501234567@s.whatsapp.net", messageIds: ["m1"] }]);
+
+    await expectTransportCode(
+      client.downloadMedia({ chatId: "972501234567@s.whatsapp.net", messageId: "missing" }),
+      "media_unavailable",
+    );
+    socket?.emitUpsert({
+      type: "notify",
+      messages: [
+        message({
+          key: { remoteJid: "972501234567@s.whatsapp.net", id: "pic", fromMe: false },
+          message: { imageMessage: { mimetype: "image/jpeg", fileLength: 4 } },
+        }),
+      ],
+    });
+    const downloaded = await client.downloadMedia({
+      chatId: "972501234567@s.whatsapp.net",
+      messageId: "pic",
+    });
+    expect(downloaded).toEqual({
+      kind: "image",
+      mimetype: "image/jpeg",
+      data: new Uint8Array([1, 2, 3, 4]),
+    });
+    if (socket) socket.failDownload = true;
+    await expectTransportCode(
+      client.downloadMedia({ chatId: "972501234567@s.whatsapp.net", messageId: "pic" }),
+      "media_unavailable",
+    );
+  });
+
+  it("returns an 8-character pairing code and rejects a bad one", async () => {
+    const { client, sockets } = await setup();
+    await client.connect();
+    const socket = sockets[0];
+    if (!socket) throw new Error("missing socket");
+    socket.pairingCode = "abcd-2345";
+    await expect(client.requestPairingCode("+972 55-259-7578")).resolves.toBe("ABCD2345");
+    expect(socket.pairingPhones).toEqual(["972552597578"]);
+
+    socket.pairingCode = "ABC";
+    await expectTransportCode(client.requestPairingCode("+972552597578"), "invalid_message");
+    socket.emitConnection({ connection: "open" });
+    await flush();
+    socket.pairingCode = "ABCD2345";
+    await expectTransportCode(client.requestPairingCode("+972552597578"), "not_connected");
+  });
+
+  it("persists multi-file auth with mode 700 and 600 and saves on creds.update", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wab-auth-"));
+    roots.push(root);
+    const authDir = join(root, "auth");
+    const sockets: MockSocket[] = [];
+    const client = new BaileysWhatsAppClient({
+      authDir,
+      qrPngPath: join(root, "qr.png"),
+      socketFactory: () => {
+        const socket = new MockSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    await client.connect();
+    expect(modeOf(authDir)).toBe(0o700);
+    const credsPath = join(authDir, "creds.json");
+    expect(modeOf(credsPath)).toBe(0o600);
+    const creds = JSON.parse(await readFile(credsPath, "utf8")) as { registered?: boolean };
+    expect(creds.registered).toBe(false);
+
+    sockets[0]?.emitCreds();
+    await flush();
+    expect(modeOf(credsPath)).toBe(0o600);
+
+    await client.relink();
+    const again = JSON.parse(await readFile(credsPath, "utf8")) as { registered?: boolean };
+    expect(again.registered).toBe(false);
+    expect(client.getState()).toBe("needs_relink");
+  });
+
+  it("refuses to open a real WhatsApp socket unless that is explicit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wab-refuse-"));
+    roots.push(root);
+    const client = new BaileysWhatsAppClient({
+      authDir: join(root, "auth"),
+      qrPngPath: join(root, "qr.png"),
+    });
+    await expectTransportCode(client.connect(), "not_connected");
+  });
+
+  it("does not dial the network while the mock socket is in use", async () => {
+    const calls: string[] = [];
+    const trap = (name: string) => (): never => {
+      calls.push(name);
+      throw new Error(name);
+    };
+    vi.stubGlobal("fetch", trap("fetch"));
+    const httpRequest = vi.spyOn(http, "request").mockImplementation(trap("http.request"));
+    const httpsRequest = vi.spyOn(https, "request").mockImplementation(trap("https.request"));
+    const netConnect = vi.spyOn(net, "connect").mockImplementation(trap("net.connect"));
+    const tlsConnect = vi.spyOn(tls, "connect").mockImplementation(trap("tls.connect"));
+    try {
+      const { client, sockets } = await setup({ registered: true });
+      await client.connect();
+      sockets[0]?.emitConnection({ connection: "open" });
+      await flush();
+      await client.send({ chatId: "972501234567@s.whatsapp.net", text: "hi" });
+      await client.disconnect();
+      expect(calls).toEqual([]);
+      expect(httpRequest).not.toHaveBeenCalled();
+      expect(httpsRequest).not.toHaveBeenCalled();
+      expect(netConnect).not.toHaveBeenCalled();
+      expect(tlsConnect).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("passes replyFromMe through to the quoted key", async () => {
+    const { client, sockets } = await setup({ registered: true });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    await client.send({
+      chatId: "972501234567@s.whatsapp.net",
+      text: "ours",
+      replyToId: "mine",
+      replyFromMe: true,
+    });
+    await client.send({
+      chatId: "972501234567@s.whatsapp.net",
+      text: "theirs",
+      replyToId: "theirs",
+      replyFromMe: false,
+    });
+    expect(sockets[0]?.sent.map((input) => [input.replyToId, input.replyFromMe])).toEqual([
+      ["mine", true],
+      ["theirs", undefined],
+    ]);
+    await client.disconnect();
+  });
+
+  it("downloads media from disk after the in-memory cache is gone", async () => {
+    const first = await setup({ registered: true });
+    await first.client.connect();
+    first.sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    first.sockets[0]?.emitUpsert({
+      type: "notify",
+      messages: [
+        message({
+          key: { remoteJid: "972501234567@s.whatsapp.net", id: "pic", fromMe: false },
+          message: { imageMessage: { mimetype: "image/jpeg", mediaKey: "keep-me", fileLength: 4 } },
+        }),
+      ],
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const second = new BaileysWhatsAppClient({
+      authDir: first.authDir,
+      qrPngPath: join(first.root, "qr-2.png"),
+      authState: async () => ({ registered: true, saveCreds: async () => undefined }),
+      socketFactory: () => first.sockets[0] ?? new MockSocket(),
+    });
+    await second.connect();
+    first.sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    const downloaded = await second.downloadMedia({
+      chatId: "972501234567@s.whatsapp.net",
+      messageId: "pic",
+    });
+    expect(downloaded.kind).toBe("image");
+    expect(downloaded.data).toEqual(new Uint8Array([1, 2, 3, 4]));
+    await first.client.disconnect();
+    await second.disconnect();
+  });
+
+  it("pins Baileys to the patched rc and keeps the dependency inside the adapter", () => {
+    expect(DisconnectReason.loggedOut).toBe(401);
+    const packageJson = JSON.parse(
+      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
+    ) as {
+      dependencies?: Record<string, string>;
+    };
+    expect(packageJson.dependencies?.baileys).toBe("7.0.0-rc14");
+    expect(packageJson.dependencies?.qrcode).toBe("1.5.4");
+    const lock = JSON.parse(
+      readFileSync(new URL("../../package-lock.json", import.meta.url), "utf8"),
+    ) as {
+      packages: Record<string, { version?: string }>;
+    };
+    expect(lock.packages["node_modules/baileys"]?.version).toBe("7.0.0-rc14");
+
+    const files = walk("src").filter((file) => file.endsWith(".ts"));
+    for (const file of files) {
+      if (file.endsWith(`${join("src", "sessions", "baileys.ts")}`)) continue;
+      const source = readFileSync(file, "utf8");
+      expect(source).not.toContain('from "baileys"');
+      expect(source).not.toContain("from 'baileys'");
+    }
+    const adapter = readFileSync(new URL("../../src/sessions/baileys.ts", import.meta.url), "utf8");
+    expect(adapter).not.toMatch(/export\s+(type\s+)?\{[^}]*\}\s+from\s+["']baileys["']/);
+    expect(adapter).not.toMatch(/import\s*\{[^}]*fetchLatestBaileysVersion/);
+  });
+});
+
+function walk(directory: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) found.push(...walk(path));
+    else found.push(path);
+  }
+  return found;
+}

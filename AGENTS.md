@@ -2,7 +2,7 @@
 
 ## Project overview
 
-whatsapp-bridge is a local Node service for the box. It stays linked to Eliezer's WhatsApp Business account, stores messages, and wakes the right bot through a routine webhook. Eliezer is the only bot that sends. Status: stage 1 transport interface and in-memory fake. There is no WhatsApp connection yet. The approved spec (Gate A) and plan (Gate B) are in `docs/SPEC.md` and `docs/PLAN.md`.
+whatsapp-bridge is a local Node service for the box. It stays linked to Eliezer's WhatsApp Business account, stores messages, and wakes the right bot through a routine webhook. Eliezer is the only bot that sends. Stages 0–7 are implemented. Tests use an in-memory WhatsApp client and a fixed Hebcal feed. CI does not connect to WhatsApp. The approved spec (Gate A) and plan (Gate B) are in `docs/SPEC.md` and `docs/PLAN.md`.
 
 ## Build & test
 
@@ -17,9 +17,9 @@ npm run typecheck
 
 ## Repo layout
 
-- `src/` - application source. The entry point is still a stub. `src/sessions/` holds the `WhatsAppClient` interface and the in-memory fake. Other module folders match the spec and stay empty until their stage: ingest, router, debounce, webhook, outbox, shabbat, media, api, cli.
-- `test/` - vitest tests.
-- `scripts/` - run and deploy helpers. Stays empty until stage 7.
+- `src/` - application source. `src/main.ts` starts the process. `src/sessions/` is the transport (`WhatsAppClient`, the in-memory fake, and the Baileys adapter). Ingest, storage, routing, debounce, webhooks, Shabbat, the outbox, media, the localhost API, and the `wab` CLI live beside it.
+- `test/` - vitest tests. They do not open a WhatsApp socket.
+- `scripts/run.sh` - restart loop used on the box. A lock stops a second copy.
 - `docs/` - approved SPEC and PLAN, copied as approved.
 - `.cursor/skills/` - agent skills copied from `ZeMeny/meny-ai-skills` (`family-visit-rotation` omitted).
 - `config.example.yaml` - committed config shape, no secrets.

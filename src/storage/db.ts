@@ -1,0 +1,556 @@
+import { DatabaseSync } from "node:sqlite";
+import { chmod } from "node:fs/promises";
+import { join } from "node:path";
+import { ensurePrivateDir } from "../permissions.js";
+import type {
+  InboundEdit,
+  InboundKind,
+  InboundMedia,
+  InboundReaction,
+  MessageParticipant,
+  QuotedMessage,
+} from "../sessions/client.js";
+
+export interface StoredMessage {
+  account: string;
+  chatId: string;
+  id: string;
+  timestamp: string;
+  fromMe: boolean;
+  kind: InboundKind;
+  sender?: MessageParticipant;
+  text?: string;
+  quoted?: QuotedMessage;
+  mentions?: readonly string[];
+  media?: InboundMedia & { path?: string; downloaded?: boolean };
+  reaction?: InboundReaction;
+  edit?: InboundEdit;
+  wakes: boolean;
+  held: boolean;
+  delivered: boolean;
+  batchId?: string;
+}
+
+export interface MessageQuery {
+  account: string;
+  chatId: string;
+  limit: number;
+  before?: string;
+  since?: string;
+}
+
+interface MessageRow {
+  account: string;
+  chat_id: string;
+  msg_id: string;
+  timestamp: string;
+  from_me: number;
+  kind: string;
+  sender_json: string | null;
+  text: string | null;
+  quoted_json: string | null;
+  mentions_json: string | null;
+  media_json: string | null;
+  reaction_json: string | null;
+  edit_json: string | null;
+  wakes: number;
+  held: number;
+  delivered: number;
+  batch_id: string | null;
+}
+
+/**
+ * SQLite store for messages, the dedup key, and the outbox.
+ * `node:sqlite` is the synchronous driver (the plan allows an equivalent of better-sqlite3).
+ */
+export class BridgeDb {
+  private readonly db: DatabaseSync;
+
+  constructor(private readonly filePath: string) {
+    this.db = new DatabaseSync(filePath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.migrate();
+    this.ensureColumn("messages", "delivered", "INTEGER NOT NULL DEFAULT 0");
+  }
+
+  static async open(dataDir: string): Promise<BridgeDb> {
+    await ensurePrivateDir(dataDir);
+    const filePath = join(dataDir, "bridge.db");
+    const db = new BridgeDb(filePath);
+    await chmod(filePath, 0o600);
+    return db;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  /** Insert a message and its seen row. A duplicate inserts neither. */
+  insertMessage(message: StoredMessage, seenAt: string): { stored: boolean } {
+    const existing = this.db
+      .prepare("SELECT 1 AS present FROM messages WHERE account = ? AND chat_id = ? AND msg_id = ?")
+      .get(message.account, message.chatId, message.id) as { present: number } | undefined;
+    if (existing) return { stored: false };
+    this.db.exec("BEGIN");
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO messages (
+            account, chat_id, msg_id, timestamp, from_me, kind, sender_json, text,
+            quoted_json, mentions_json, media_json, reaction_json, edit_json, wakes, held, delivered, batch_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          message.account,
+          message.chatId,
+          message.id,
+          message.timestamp,
+          message.fromMe ? 1 : 0,
+          message.kind,
+          json(message.sender),
+          message.text ?? null,
+          json(message.quoted),
+          json(message.mentions),
+          json(message.media),
+          json(message.reaction),
+          json(message.edit),
+          message.wakes ? 1 : 0,
+          message.held ? 1 : 0,
+          message.delivered ? 1 : 0,
+          message.batchId ?? null,
+        );
+      this.db
+        .prepare("INSERT INTO seen (account, chat_id, msg_id, seen_at) VALUES (?, ?, ?, ?)")
+        .run(message.account, message.chatId, message.id, seenAt);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return { stored: true };
+  }
+
+  countMessages(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS count FROM messages").get() as {
+      count: number;
+    };
+    return row.count;
+  }
+
+  countSeen(account: string, chatId: string, id: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM seen WHERE account = ? AND chat_id = ? AND msg_id = ?",
+      )
+      .get(account, chatId, id) as { count: number };
+    return row.count;
+  }
+
+  getMessage(account: string, chatId: string, id: string): StoredMessage | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM messages WHERE account = ? AND chat_id = ? AND msg_id = ?")
+      .get(account, chatId, id) as MessageRow | undefined;
+    return row ? mapRow(row) : undefined;
+  }
+
+  listMessages(query: MessageQuery): StoredMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE account = ? AND chat_id = ?
+           AND (? IS NULL OR timestamp < ?)
+           AND (? IS NULL OR timestamp >= ?)
+         ORDER BY timestamp DESC
+         LIMIT ?`,
+      )
+      .all(
+        query.account,
+        query.chatId,
+        query.before ?? null,
+        query.before ?? null,
+        query.since ?? null,
+        query.since ?? null,
+        query.limit,
+      ) as unknown as MessageRow[];
+    return rows.map(mapRow);
+  }
+
+  /** Up to `limit` stored messages in the chat strictly before `timestamp`, oldest first. */
+  contextBefore(
+    account: string,
+    chatId: string,
+    timestamp: string,
+    limit: number,
+  ): StoredMessage[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE account = ? AND chat_id = ? AND timestamp < ?
+         ORDER BY timestamp DESC
+         LIMIT ?`,
+      )
+      .all(account, chatId, timestamp, limit) as unknown as MessageRow[];
+    return rows.map(mapRow).reverse();
+  }
+
+  /** Record the batch id. Delivery is a separate flag, so a restart can resend the same id. */
+  setBatch(account: string, ids: readonly { chatId: string; id: string }[], batchId: string): void {
+    const statement = this.db.prepare(
+      "UPDATE messages SET batch_id = ? WHERE account = ? AND chat_id = ? AND msg_id = ? AND delivered = 0",
+    );
+    this.db.exec("BEGIN");
+    try {
+      for (const item of ids) statement.run(batchId, account, item.chatId, item.id);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  markDelivered(batchId: string): void {
+    this.db.prepare("UPDATE messages SET delivered = 1, held = 0 WHERE batch_id = ?").run(batchId);
+  }
+
+  holdForDigest(account: string, chatId: string, id: string): void {
+    this.db
+      .prepare(
+        "UPDATE messages SET held = 1 WHERE account = ? AND chat_id = ? AND msg_id = ? AND delivered = 0",
+      )
+      .run(account, chatId, id);
+  }
+
+  /** Waking messages saved during Shabbat that have not been given a batch yet. */
+  heldWakes(account: string): StoredMessage[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE account = ? AND wakes = 1 AND held = 1 AND delivered = 0 ORDER BY timestamp ASC",
+      )
+      .all(account) as unknown as MessageRow[];
+    return rows.map(mapRow);
+  }
+
+  /** Waking messages that were stored while the process was down and never batched. */
+  pendingWakes(account: string): StoredMessage[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE account = ? AND wakes = 1 AND held = 0 AND delivered = 0 AND batch_id IS NULL ORDER BY timestamp ASC",
+      )
+      .all(account) as unknown as MessageRow[];
+    return rows.map(mapRow);
+  }
+
+  /** Batches that were handed to the webhook and have not succeeded yet. */
+  undelivered(account: string): StoredMessage[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE account = ? AND wakes = 1 AND delivered = 0 AND batch_id IS NOT NULL ORDER BY timestamp ASC",
+      )
+      .all(account) as unknown as MessageRow[];
+    return rows.map(mapRow);
+  }
+
+  lastInboundAt(account: string): string | null {
+    const row = this.db
+      .prepare("SELECT MAX(timestamp) AS ts FROM messages WHERE account = ?")
+      .get(account) as { ts: string | null };
+    return row.ts;
+  }
+
+  setMediaPath(account: string, chatId: string, id: string, path: string): void {
+    const current = this.getMessage(account, chatId, id);
+    if (!current?.media) return;
+    const media = { ...current.media, path, downloaded: true };
+    this.db
+      .prepare(
+        "UPDATE messages SET media_json = ? WHERE account = ? AND chat_id = ? AND msg_id = ?",
+      )
+      .run(JSON.stringify(media), account, chatId, id);
+  }
+
+  upsertChat(account: string, chatId: string, name: string | undefined): void {
+    this.db
+      .prepare(
+        `INSERT INTO chats (account, chat_id, name) VALUES (?, ?, ?)
+         ON CONFLICT (account, chat_id) DO UPDATE SET name = COALESCE(excluded.name, chats.name)`,
+      )
+      .run(account, chatId, name ?? null);
+  }
+
+  listChats(account: string, query: string): { chatId: string; name: string | null }[] {
+    const rows = this.db
+      .prepare("SELECT chat_id, name FROM chats WHERE account = ? ORDER BY name, chat_id")
+      .all(account) as { chat_id: string; name: string | null }[];
+    const needle = query.trim().toLowerCase();
+    return rows
+      .filter((row) => needle === "" || (row.name ?? row.chat_id).toLowerCase().includes(needle))
+      .map((row) => ({ chatId: row.chat_id, name: row.name }));
+  }
+
+  insertOutbox(row: OutboxRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO outbox (
+          id, account, chat_id, text, reply_to, mentions_json, media_path, status, created_at, not_before, sent_at, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        row.id,
+        row.account,
+        row.chatId,
+        row.text ?? null,
+        row.replyTo ?? null,
+        json(row.mentions),
+        row.mediaPath ?? null,
+        row.status,
+        row.createdAt,
+        row.notBefore ?? null,
+        row.sentAt ?? null,
+        row.error ?? null,
+      );
+  }
+
+  updateOutbox(
+    id: string,
+    patch: Partial<Pick<OutboxRow, "status" | "notBefore" | "sentAt" | "error">>,
+  ): void {
+    const current = this.getOutbox(id);
+    if (!current) return;
+    const next = { ...current, ...patch };
+    this.db
+      .prepare("UPDATE outbox SET status = ?, not_before = ?, sent_at = ?, error = ? WHERE id = ?")
+      .run(next.status, next.notBefore ?? null, next.sentAt ?? null, next.error ?? null, id);
+  }
+
+  getOutbox(id: string): OutboxRow | undefined {
+    const row = this.db.prepare("SELECT * FROM outbox WHERE id = ?").get(id) as
+      OutboxSql | undefined;
+    return row ? mapOutbox(row) : undefined;
+  }
+
+  listOutbox(status?: string): OutboxRow[] {
+    const rows = (status
+      ? this.db.prepare("SELECT * FROM outbox WHERE status = ? ORDER BY created_at ASC").all(status)
+      : this.db
+          .prepare("SELECT * FROM outbox ORDER BY created_at ASC")
+          .all()) as unknown as OutboxSql[];
+    return rows.map(mapOutbox);
+  }
+
+  countOutbox(status: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM outbox WHERE status = ?")
+      .get(status) as {
+      count: number;
+    };
+    return row.count;
+  }
+
+  lastOutboundAt(): string | null {
+    const row = this.db
+      .prepare("SELECT MAX(sent_at) AS ts FROM outbox WHERE sent_at IS NOT NULL")
+      .get() as { ts: string | null };
+    return row.ts;
+  }
+
+  listWebhookHealth(): WebhookHealthRow[] {
+    const rows = this.db.prepare("SELECT * FROM webhook_health").all() as unknown as {
+      bot: string;
+      failure_started_at: number | null;
+      last_failure_at: number | null;
+      last_success_at: number | null;
+      failures_json: string | null;
+    }[];
+    return rows.map((row) => ({
+      bot: row.bot,
+      failureStartedAt: row.failure_started_at ?? undefined,
+      lastFailureAt: row.last_failure_at ?? undefined,
+      lastSuccessAt: row.last_success_at ?? undefined,
+      failures: row.failures_json ? (JSON.parse(row.failures_json) as number[]) : [],
+    }));
+  }
+
+  saveWebhookHealth(row: WebhookHealthRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO webhook_health (bot, failure_started_at, last_failure_at, last_success_at, failures_json)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (bot) DO UPDATE SET
+           failure_started_at = excluded.failure_started_at,
+           last_failure_at = excluded.last_failure_at,
+           last_success_at = excluded.last_success_at,
+           failures_json = excluded.failures_json`,
+      )
+      .run(
+        row.bot,
+        row.failureStartedAt ?? null,
+        row.lastFailureAt ?? null,
+        row.lastSuccessAt ?? null,
+        JSON.stringify(row.failures),
+      );
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as {
+      name: string;
+    }[];
+    if (columns.some((item) => item.name === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS messages (
+        account TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        from_me INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        sender_json TEXT,
+        text TEXT,
+        quoted_json TEXT,
+        mentions_json TEXT,
+        media_json TEXT,
+        reaction_json TEXT,
+        edit_json TEXT,
+        wakes INTEGER NOT NULL,
+        held INTEGER NOT NULL DEFAULT 0,
+        delivered INTEGER NOT NULL DEFAULT 0,
+        batch_id TEXT,
+        PRIMARY KEY (account, chat_id, msg_id)
+      );
+      CREATE TABLE IF NOT EXISTS seen (
+        account TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        seen_at TEXT NOT NULL,
+        PRIMARY KEY (account, chat_id, msg_id)
+      );
+      CREATE TABLE IF NOT EXISTS chats (
+        account TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        name TEXT,
+        PRIMARY KEY (account, chat_id)
+      );
+      CREATE TABLE IF NOT EXISTS webhook_health (
+        bot TEXT PRIMARY KEY,
+        failure_started_at INTEGER,
+        last_failure_at INTEGER,
+        last_success_at INTEGER,
+        failures_json TEXT
+      );
+      CREATE TABLE IF NOT EXISTS outbox (
+        id TEXT PRIMARY KEY,
+        account TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        text TEXT,
+        reply_to TEXT,
+        mentions_json TEXT,
+        media_path TEXT,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        not_before TEXT,
+        sent_at TEXT,
+        error TEXT
+      );
+    `);
+  }
+}
+
+export interface WebhookHealthRow {
+  bot: string;
+  failureStartedAt?: number;
+  lastFailureAt?: number;
+  lastSuccessAt?: number;
+  failures: number[];
+}
+
+export type OutboxStatus = "queued" | "held_shabbat" | "sending" | "sent" | "failed" | "cancelled";
+
+export interface OutboxRow {
+  id: string;
+  account: string;
+  chatId: string;
+  text?: string;
+  replyTo?: string;
+  mentions?: readonly string[];
+  mediaPath?: string;
+  status: OutboxStatus;
+  createdAt: string;
+  notBefore?: string;
+  sentAt?: string;
+  error?: string;
+}
+
+interface OutboxSql {
+  id: string;
+  account: string;
+  chat_id: string;
+  text: string | null;
+  reply_to: string | null;
+  mentions_json: string | null;
+  media_path: string | null;
+  status: string;
+  created_at: string;
+  not_before: string | null;
+  sent_at: string | null;
+  error: string | null;
+}
+
+function json(value: unknown): string | null {
+  return value === undefined ? null : JSON.stringify(value);
+}
+
+function parseJson<T>(value: string | null): T | undefined {
+  if (value === null) return undefined;
+  return JSON.parse(value) as T;
+}
+
+function mapRow(row: MessageRow): StoredMessage {
+  const message: StoredMessage = {
+    account: row.account,
+    chatId: row.chat_id,
+    id: row.msg_id,
+    timestamp: row.timestamp,
+    fromMe: row.from_me === 1,
+    kind: row.kind as InboundKind,
+    wakes: row.wakes === 1,
+    held: row.held === 1,
+    delivered: row.delivered === 1,
+  };
+  const sender = parseJson<MessageParticipant>(row.sender_json);
+  const quoted = parseJson<QuotedMessage>(row.quoted_json);
+  const mentions = parseJson<string[]>(row.mentions_json);
+  const media = parseJson<StoredMessage["media"]>(row.media_json);
+  const reaction = parseJson<InboundReaction>(row.reaction_json);
+  const edit = parseJson<InboundEdit>(row.edit_json);
+  if (sender) message.sender = sender;
+  if (row.text !== null) message.text = row.text;
+  if (quoted) message.quoted = quoted;
+  if (mentions) message.mentions = mentions;
+  if (media) message.media = media;
+  if (reaction) message.reaction = reaction;
+  if (edit) message.edit = edit;
+  if (row.batch_id) message.batchId = row.batch_id;
+  return message;
+}
+
+function mapOutbox(row: OutboxSql): OutboxRow {
+  const item: OutboxRow = {
+    id: row.id,
+    account: row.account,
+    chatId: row.chat_id,
+    status: row.status as OutboxStatus,
+    createdAt: row.created_at,
+  };
+  if (row.text !== null) item.text = row.text;
+  if (row.reply_to !== null) item.replyTo = row.reply_to;
+  const mentions = parseJson<string[]>(row.mentions_json);
+  if (mentions) item.mentions = mentions;
+  if (row.media_path !== null) item.mediaPath = row.media_path;
+  if (row.not_before !== null) item.notBefore = row.not_before;
+  if (row.sent_at !== null) item.sentAt = row.sent_at;
+  if (row.error !== null) item.error = row.error;
+  return item;
+}

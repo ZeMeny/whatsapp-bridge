@@ -56,6 +56,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   readonly downloads: DownloadMediaInput[] = [];
 
   private state: ConnectionState = "disconnected";
+  private chats: { id: string; name: string }[] = [];
+  private jids: string[] = [];
   private nextId = 0;
   private readonly media = new Map<string, DownloadedMedia>();
   private readonly listeners: ListenerMap = {
@@ -116,6 +118,36 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     }
     this.downloads.push(copy(input));
     return copy(media);
+  }
+
+  async listChats(): Promise<readonly { id: string; name: string }[]> {
+    if (this.state !== "connected") return [];
+    return this.chats.map((chat) => ({ ...chat }));
+  }
+
+  /** Names the bridge can resolve without a hand-written directory file. */
+  setChats(chats: readonly { id: string; name: string }[]): void {
+    this.chats = chats.map((chat) => ({ ...chat }));
+  }
+
+  accountJids(): readonly string[] {
+    return [...this.jids];
+  }
+
+  /** JIDs and LIDs that count as this account for mentions and quotes. */
+  setAccountJids(jids: readonly string[]): void {
+    this.jids = [...jids];
+  }
+
+  async requestPairingCode(phone: string): Promise<string> {
+    const digits = phone.replace(/\D/g, "");
+    if (digits.length < 8) {
+      throw new TransportError("invalid_message", "Pairing phone number is invalid");
+    }
+    if (this.state !== "needs_relink") {
+      throw new TransportError("not_connected", `WhatsApp client is ${this.state}`);
+    }
+    return "ABCD2345";
   }
 
   on<K extends keyof WhatsAppClientEvents>(

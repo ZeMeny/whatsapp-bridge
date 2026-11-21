@@ -40,6 +40,18 @@ async function expectTransportCode(
 }
 
 describe("FakeWhatsAppClient", () => {
+  it("hides the group list until the client is connected", async () => {
+    const client = new FakeWhatsAppClient();
+    client.setChats([{ id: "120363012345678901@g.us", name: "דלוין עד 120" }]);
+    expect(await client.listChats()).toEqual([]);
+    await client.connect();
+    expect(await client.listChats()).toEqual([
+      { id: "120363012345678901@g.us", name: "דלוין עד 120" },
+    ]);
+    await client.disconnect();
+    expect(await client.listChats()).toEqual([]);
+  });
+
   it("implements the WhatsAppClient transport", () => {
     const client: WhatsAppClient = new FakeWhatsAppClient();
     expect(client.getState()).toBe("disconnected");
@@ -427,24 +439,7 @@ describe("FakeWhatsAppClient", () => {
     }
   });
 
-  it("does not depend on Baileys or import a network client", () => {
-    const packageJson = JSON.parse(
-      readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
-    ) as {
-      dependencies?: Record<string, string>;
-      devDependencies?: Record<string, string>;
-    };
-    const dependencyNames = [
-      ...Object.keys(packageJson.dependencies ?? {}),
-      ...Object.keys(packageJson.devDependencies ?? {}),
-    ];
-    expect(dependencyNames).not.toContain("baileys");
-    expect(dependencyNames).not.toContain("@whiskeysockets/baileys");
-
-    const lockfile = readFileSync(new URL("../../package-lock.json", import.meta.url), "utf8");
-    expect(lockfile).not.toContain("node_modules/baileys");
-    expect(lockfile).not.toContain("node_modules/@whiskeysockets/baileys");
-
+  it("does not import Baileys or a network client from the interface or the fake", () => {
     const sources = ["client.ts", "fake.ts"].map((name) =>
       readFileSync(new URL(`../../src/sessions/${name}`, import.meta.url), "utf8"),
     );
