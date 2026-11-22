@@ -15,6 +15,11 @@ const client = new BaileysWhatsAppClient({
   authDir: join(dataDir, "accounts", "eliezer", "auth"),
   qrPngPath: join(dataDir, "accounts", "eliezer", "qr.png"),
   allowRealSocket,
+  logger: {
+    info(obj) {
+      logger.info(obj);
+    },
+  },
 });
 const bridge = await Bridge.start({
   dataDir,

@@ -119,7 +119,11 @@ class MockSocket implements AdapterSocket {
   }
 }
 
-async function setup(options?: { registered?: boolean; meId?: string }): Promise<{
+async function setup(options?: {
+  registered?: boolean;
+  meId?: string;
+  logger?: { info: (obj: Record<string, unknown>) => void };
+}): Promise<{
   client: BaileysWhatsAppClient;
   sockets: MockSocket[];
   purposes: LinkPurpose[];
@@ -139,6 +143,7 @@ async function setup(options?: { registered?: boolean; meId?: string }): Promise
     authDir,
     qrPngPath: qrPath,
     reconnectDelayMs: (attempt) => 1_000 * 2 ** attempt,
+    ...(options?.logger ? { logger: options.logger } : {}),
     authState: async (): Promise<AuthLoaderResult> => ({
       registered: options?.registered ?? false,
       meId: options?.meId,
@@ -380,6 +385,50 @@ describe("BaileysWhatsAppClient", () => {
     });
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sockets).toHaveLength(1);
+  });
+
+  it("logs every connection close with its status code", async () => {
+    useFakeTime();
+    const closes: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          closes.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.timedOut } } },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    sockets[1]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { statusCode: DisconnectReason.loggedOut } },
+    });
+    await flush();
+    sockets[2]?.emitConnection({ connection: "close" });
+    await flush();
+    await client.disconnect();
+    sockets[2]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionClosed } } },
+    });
+    await flush();
+
+    expect(closes).toEqual([
+      { event: "connection_close", statusCode: 408 },
+      { event: "connection_close", statusCode: 401 },
+      { event: "connection_close", statusCode: null },
+      { event: "connection_close", statusCode: 428 },
+    ]);
+    expect(sockets).toHaveLength(3);
   });
 
   it("drops append and prepend and maps notify messages", async () => {
@@ -777,6 +826,104 @@ describe("BaileysWhatsAppClient", () => {
     expect(notices).toContainEqual({ type: "account.logged_out" });
     await flush();
     expect(sockets).toHaveLength(count);
+  });
+
+  it("opens one new socket with the saved creds after pair-success closes 515", async () => {
+    useFakeTime();
+    const pairedMe = {
+      id: "972552597578:1@s.whatsapp.net",
+      lid: "1234567890@lid",
+      name: "Eliezer",
+    };
+    const saved: AuthCredsSnapshot & { registered: boolean } = { registered: false };
+    let live: (AuthCredsSnapshot & { registered: boolean }) | undefined;
+    const opened: Array<{
+      purpose: LinkPurpose;
+      registered: boolean;
+      me?: AuthCredsSnapshot["me"];
+    }> = [];
+    const closes: Array<Record<string, unknown>> = [];
+    const root = await mkdtemp(join(tmpdir(), "wab-pair-515-"));
+    roots.push(root);
+    const sockets: MockSocket[] = [];
+    const client = new BaileysWhatsAppClient({
+      authDir: join(root, "auth"),
+      qrPngPath: join(root, "qr.png"),
+      reconnectDelayMs: (attempt) => 1_000 * 2 ** attempt,
+      logger: {
+        info(obj) {
+          closes.push(obj);
+        },
+      },
+      authState: async () => {
+        const creds = {
+          registered: saved.registered,
+          me: saved.me ? { ...saved.me } : undefined,
+          pairingCode: saved.pairingCode,
+        };
+        live = creds;
+        return {
+          registered: creds.registered,
+          meId: creds.me?.id,
+          meLid: creds.me?.lid,
+          creds,
+          saveCreds: async () => {
+            saved.registered = creds.registered;
+            saved.me = creds.me ? { ...creds.me } : undefined;
+            saved.pairingCode = creds.pairingCode;
+          },
+        };
+      },
+      socketFactory: (purpose) => {
+        opened.push({
+          purpose,
+          registered: live?.registered === true,
+          me: live?.me ? { ...live.me } : undefined,
+        });
+        const socket = new MockSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+
+    await client.connect();
+    const pending = client.requestPairingCode("+972552597578");
+    await flush();
+    const socket = sockets.at(-1);
+    if (!socket || !live) throw new Error("missing pairing socket");
+    socket.emitConnection({ qr: "qr-pair" });
+    await expect(pending).resolves.toBe("ABCD2345");
+    const count = sockets.length;
+
+    live.registered = true;
+    live.me = { ...pairedMe };
+    live.pairingCode = undefined;
+    socket.emitCreds();
+    socket.emitConnection({
+      connection: "close",
+      lastDisconnect: {
+        error: { output: { statusCode: DisconnectReason.restartRequired } },
+      },
+    });
+    await flush();
+
+    expect(DisconnectReason.restartRequired).toBe(515);
+    expect(closes).toContainEqual({ event: "connection_close", statusCode: 515 });
+    expect(sockets).toHaveLength(count + 1);
+    expect(opened.at(-1)).toEqual({ purpose: "qr", registered: true, me: pairedMe });
+    expect(saved.registered).toBe(true);
+    expect(saved.me).toEqual(pairedMe);
+    expect(client.getState()).toBe("connecting");
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    await flush();
+    expect(sockets).toHaveLength(count + 1);
+
+    sockets.at(-1)?.emitConnection({ connection: "open" });
+    await flush();
+    expect(client.getState()).toBe("connected");
+    expect(saved.me).toEqual(pairedMe);
+    expect(saved.registered).toBe(true);
   });
 
   it("reloads the me requestPairingCode saved and still opens a registration socket", async () => {
