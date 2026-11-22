@@ -223,6 +223,8 @@ export interface BaileysClientOptions {
    * Ignored when `socketFactory` is set.
    */
   allowRealSocket?: boolean;
+  /** Structured logs. Every connection close is written with its status code. */
+  logger?: { info: (obj: Record<string, unknown>) => void };
 }
 
 type ListenerMap = {
@@ -633,7 +635,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private requirePairing = false;
   private loggedOutRestartUsed = false;
   private linkPurpose: LinkPurpose = "qr";
-  /** A pairing code has been handed out. Do not close or replace this socket. */
+  /**
+   * A pairing code has been handed out.
+   * Keep this socket on 408 and 401. Pair-success then closes it with 515.
+   */
   private holdPairingSocket = false;
   /** Socket that has already received a QR, so the link handshake is open. */
   private qrReady: AdapterSocket | undefined;
@@ -1011,6 +1016,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private attach(socket: AdapterSocket, auth: AuthLoaderResult): void {
     this.socket = socket;
     socket.onConnection((update) => {
+      if (update.connection === "close") this.logClose(update);
       if (this.socket !== socket) return;
       this.onConnection(update);
     });
@@ -1089,14 +1095,27 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     await deleteQrPng(this.options.qrPngPath);
   }
 
+  private logClose(update: AdapterConnectionUpdate): void {
+    const statusCode = disconnectCode(update.lastDisconnect?.error);
+    this.options.logger?.info({ event: "connection_close", statusCode: statusCode ?? null });
+  }
+
   private handleClose(update: AdapterConnectionUpdate): void {
+    const statusCode = disconnectCode(update.lastDisconnect?.error);
     this.socket = undefined;
     if (this.intentionalDisconnect) return;
-    // A code already handed out belongs to this socket. Do not replace it here.
-    // The next open loads auth again. When `registered` is still false,
-    // prepareAuth drops the `me` this code saved, so that socket registers.
+    // socket.js: after pair-success, the server asks to restart the connection.
+    // The handler emits creds.update from configureSuccessfulPairing. The
+    // pairing-code path has already set registered (messages-recv.js). The
+    // server then closes with DisconnectReason.restartRequired (515). The
+    // Baileys README opens a new socket with the saved creds on that close.
+    // 408 and 401 still belong to the code that was handed out.
+    if (this.holdPairingSocket && statusCode === DisconnectReason.restartRequired) {
+      this.restartAfterPairing();
+      return;
+    }
     if (this.holdPairingSocket) {
-      const loggedOut = disconnectCode(update.lastDisconnect?.error) === DisconnectReason.loggedOut;
+      const loggedOut = statusCode === DisconnectReason.loggedOut;
       this.holdPairingSocket = false;
       this.linkPurpose = "qr";
       this.qrReady = undefined;
@@ -1108,7 +1127,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       );
       return;
     }
-    if (disconnectCode(update.lastDisconnect?.error) === DisconnectReason.loggedOut) {
+    if (statusCode === DisconnectReason.loggedOut) {
       this.clearTimers();
       this.requirePairing = true;
       this.qr.loggedOut();
@@ -1124,6 +1143,23 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       return;
     }
     this.scheduleReconnect();
+  }
+
+  /**
+   * Finish pair-success. One new socket loads the creds just saved.
+   * prepareAuth keeps `me` when `registered` is true and drops it otherwise.
+   */
+  private restartAfterPairing(): void {
+    this.holdPairingSocket = false;
+    this.requirePairing = false;
+    this.pairingStopped = false;
+    this.linkPurpose = "qr";
+    this.qrReady = undefined;
+    this.failQrWaiters();
+    this.clearTimers();
+    this.qr.stop();
+    void deleteQrPng(this.options.qrPngPath);
+    void this.openSocket();
   }
 
   private scheduleReconnect(): void {
