@@ -56,6 +56,41 @@ import { QR_WINDOW_MS, QrWindow, deleteQrPng, type AccountNotice } from "./qr.js
 export type { AccountNotice } from "./qr.js";
 export { QR_WINDOW_MS } from "./qr.js";
 
+/**
+ * Browser tuple sent on every socket.
+ *
+ * Pairing registration maps the second element through `getCompanionWebClientType`
+ * (`lib/Utils/companion-reg-client-utils.js`). Chrome, Edge, Firefox, IE, Opera,
+ * Safari, and Desktop become a real companion. Any other name, including
+ * "WhatsApp Bridge", becomes OTHER_WEB_CLIENT (9). The phone then rejects the
+ * code. QR linking uses `getPlatformType`, which falls back to CHROME, so the
+ * same custom name does not break a QR scan.
+ */
+export const BAILEYS_BROWSER = Browsers.ubuntu("Chrome");
+
+/**
+ * How long each QR ref lives after `wab pair`.
+ * Baileys defaults are 60s for the first ref and 20s after that
+ * (`lib/Socket/socket.js`). When the refs run out the socket closes. A later
+ * socket sees `creds.me`, which `requestPairingCode` set, and logs in instead
+ * of registering, so WhatsApp answers `logged_out`. Normal QR linking leaves
+ * the timeout unset and keeps the ~20s refresh.
+ */
+export const PAIRING_QR_TIMEOUT_MS = QR_WINDOW_MS;
+
+export type LinkPurpose = "qr" | "pairing";
+
+/** Socket identity for a QR link or for a phone-number pairing code. */
+export function linkSocketConfig(purpose: LinkPurpose): {
+  browser: [string, string, string];
+  qrTimeout?: number;
+} {
+  if (purpose === "pairing") {
+    return { browser: BAILEYS_BROWSER, qrTimeout: PAIRING_QR_TIMEOUT_MS };
+  }
+  return { browser: BAILEYS_BROWSER };
+}
+
 /** Auth directory on the box. Tests pass their own directory. */
 export const DEFAULT_AUTH_DIR = "/home/box/.whatsapp-bridge/accounts/eliezer/auth";
 /** QR PNG on the box. Deleted after a successful scan. */
@@ -145,6 +180,15 @@ export interface AdapterSocket {
   onCreds(listener: () => void): void;
 }
 
+/**
+ * Creds fields a pairing attempt writes before it finishes.
+ * `requestPairingCode` sets `me` and `pairingCode` while `registered` is still false.
+ */
+export interface AuthCredsSnapshot {
+  me?: { id?: string; lid?: string; name?: string };
+  pairingCode?: string;
+}
+
 export interface AuthLoaderResult {
   registered: boolean;
   /** Our own JID, when auth knows it, so a quote can set `fromMe`. */
@@ -152,6 +196,11 @@ export interface AuthLoaderResult {
   /** Account LID, when auth knows it. Mentions often use this instead of the phone. */
   meLid?: string;
   saveCreds: () => Promise<void>;
+  /**
+   * Mutable creds this loader owns. Production passes the multi-file object.
+   * Tests pass the object their `creds.update` handler persists.
+   */
+  creds?: AuthCredsSnapshot;
 }
 
 export interface BaileysClientOptions {
@@ -160,8 +209,13 @@ export interface BaileysClientOptions {
   qrWindowMs?: number;
   /** Delay before reconnect attempt `attempt` (0-based). Default: 1s, 2s, 4s, … capped at 30s. */
   reconnectDelayMs?: (attempt: number) => number;
-  /** Test seam. When set, the real Baileys socket is not created. */
-  socketFactory?: () => AdapterSocket | Promise<AdapterSocket>;
+  /**
+   * Test seam. When set, the real Baileys socket is not created.
+   * `purpose` is `pairing` for the socket that will serve a phone-number code.
+   */
+  socketFactory?: (purpose: LinkPurpose) => AdapterSocket | Promise<AdapterSocket>;
+  /** How long to wait for the first QR before giving up on a pairing code. */
+  pairingReadyTimeoutMs?: number;
   /** Test seam for auth. Production uses Baileys multi-file auth in `authDir`. */
   authState?: () => Promise<AuthLoaderResult>;
   /**
@@ -463,13 +517,15 @@ function toBaileysContent(input: AdapterSendInput): AnyMessageContent {
  * Build the real socket. Not called unless `allowRealSocket` is set.
  * History sync is off. The library default would pull full history and mark us online.
  */
-function openBaileysSocket(auth: AuthenticationState): AdapterSocket {
+function openBaileysSocket(auth: AuthenticationState, purpose: LinkPurpose): AdapterSocket {
   const logger = silentLogger();
+  const link = linkSocketConfig(purpose);
   const sock = makeWASocket({
     auth,
     logger,
-    browser: Browsers.ubuntu("WhatsApp Bridge"),
+    browser: link.browser,
     printQRInTerminal: false,
+    ...(link.qrTimeout !== undefined ? { qrTimeout: link.qrTimeout } : {}),
     syncFullHistory: false,
     shouldSyncHistoryMessage: () => false,
     markOnlineOnConnect: false,
@@ -576,6 +632,14 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private pairingStopped = false;
   private requirePairing = false;
   private loggedOutRestartUsed = false;
+  private linkPurpose: LinkPurpose = "qr";
+  /** A pairing code has been handed out. Do not close or replace this socket. */
+  private holdPairingSocket = false;
+  /** Socket that has already received a QR, so the link handshake is open. */
+  private qrReady: AdapterSocket | undefined;
+  private readonly qrWaiters = new Set<(socket: AdapterSocket | undefined) => void>();
+  /** In-flight `creds.update` saves. The next auth load waits so it sees `me`. */
+  private credsSaved: Promise<void> = Promise.resolve();
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mediaCache = new Map<string, AdapterMessage>();
@@ -622,6 +686,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.intentionalDisconnect = true;
     this.session += 1;
     this.opening = false;
+    this.releasePairingHold();
     this.clearTimers();
     const socket = this.socket;
     this.socket = undefined;
@@ -638,6 +703,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.pairingStopped = false;
     this.requirePairing = true;
     this.loggedOutRestartUsed = false;
+    this.releasePairingHold();
     this.attempt = 0;
     this.session += 1;
     this.opening = false;
@@ -651,24 +717,45 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     await this.openSocket();
   }
 
-  /** Eight-character pairing code for the account phone. Only while `needs_relink`. */
+  /**
+   * Eight-character pairing code for the account phone.
+   * Baileys sends the code only on an open registration socket (`sendRawMessage`
+   * throws while the socket is closed) and the README gates the call on
+   * `registered === false`. The first QR is the signal that pair-device has
+   * started. A registered session has to `relink` before a code will work.
+   */
   async requestPairingCode(phone: string): Promise<string> {
     const digits = phone.replace(/\D/g, "");
     if (digits.length < 8 || digits.length > 15) {
       throw new TransportError("invalid_message", "Pairing phone number is invalid");
     }
-    if (this.state !== "needs_relink" || !this.socket) {
+    if (this.state === "disconnected") await this.connect();
+    if (this.registered || this.state === "connected" || this.state === "disconnected") {
       throw new TransportError("not_connected", `WhatsApp client is ${this.state}`);
     }
+    if (!this.socket || this.linkPurpose !== "pairing" || this.qrReady !== this.socket) {
+      await this.reopenForPairing();
+    }
+    const socket = this.socket;
+    if (!socket || this.registered || this.getState() === "connected") {
+      throw new TransportError("not_connected", `WhatsApp client is ${this.getState()}`);
+    }
+    await this.waitForQr(socket);
+    if (this.socket !== socket || this.registered || this.getState() === "connected") {
+      throw new TransportError("not_connected", `WhatsApp client is ${this.getState()}`);
+    }
+    this.holdPairingSocket = true;
     let raw: string;
     try {
-      raw = await this.socket.requestPairingCode(digits);
+      raw = await socket.requestPairingCode(digits);
     } catch (error) {
+      this.holdPairingSocket = false;
       if (error instanceof TransportError) throw error;
       throw new TransportError("invalid_message", "WhatsApp did not return a pairing code");
     }
     const code = raw.replace(/[^0-9a-z]/gi, "").toUpperCase();
     if (!/^[0-9A-Z]{8}$/.test(code)) {
+      this.holdPairingSocket = false;
       throw new TransportError("invalid_message", "Pairing code was not 8 characters");
     }
     return code;
@@ -808,7 +895,14 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private async prepareAuth(): Promise<AuthLoaderResult> {
-    if (this.options.authState) return this.options.authState();
+    await this.credsSaved;
+    const auth = this.options.authState
+      ? await this.options.authState()
+      : await this.loadFileAuth();
+    return this.dropUnfinishedPairing(auth);
+  }
+
+  private async loadFileAuth(): Promise<AuthLoaderResult> {
     await ensurePrivateDir(this.options.authDir);
     const { state, saveCreds } = await useMultiFileAuthState(this.options.authDir);
     this.baileysAuth = state;
@@ -822,15 +916,96 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       meId: state.creds.me?.id,
       meLid: state.creds.me?.lid,
       saveCreds: persist,
+      creds: state.creds,
     };
   }
 
+  /**
+   * `requestPairingCode` sets `creds.me` before the account is registered
+   * (`lib/Socket/socket.js`). The next socket would then send a login node
+   * (`validateConnection`) and never get `pair-device`. Drop that identity
+   * before `makeWASocket` when `registered` is still false. A registered
+   * account keeps `me`.
+   */
+  private async dropUnfinishedPairing(auth: AuthLoaderResult): Promise<AuthLoaderResult> {
+    if (auth.registered || !auth.creds) return auth;
+    if (auth.creds.me === undefined && auth.creds.pairingCode === undefined) return auth;
+    auth.creds.me = undefined;
+    auth.creds.pairingCode = undefined;
+    await auth.saveCreds();
+    return { ...auth, registered: false, meId: undefined, meLid: undefined };
+  }
+
+  private noteCredsSave(save: Promise<void>): void {
+    const tracked = save.catch(() => undefined);
+    this.credsSaved = this.credsSaved.then(() => tracked);
+  }
+
   private async createSocket(): Promise<AdapterSocket> {
-    if (this.options.socketFactory) return this.options.socketFactory();
+    if (this.options.socketFactory) return this.options.socketFactory(this.linkPurpose);
     if (!this.options.allowRealSocket || !this.baileysAuth) {
       throw new TransportError("not_connected", "Refusing to open a WhatsApp socket");
     }
-    return openBaileysSocket(this.baileysAuth);
+    return openBaileysSocket(this.baileysAuth, this.linkPurpose);
+  }
+
+  /**
+   * The socket opened for QR refresh uses Baileys' short ref timeout. A pairing
+   * code has to be requested on a new socket created with the long timeout,
+   * before any code has been handed out.
+   */
+  private async reopenForPairing(): Promise<void> {
+    this.linkPurpose = "pairing";
+    this.holdPairingSocket = false;
+    this.qrReady = undefined;
+    this.failQrWaiters();
+    this.pairingStopped = false;
+    this.session += 1;
+    this.opening = false;
+    this.clearTimers();
+    const previous = this.socket;
+    this.socket = undefined;
+    previous?.end();
+    this.qr.reset();
+    await this.openSocket();
+  }
+
+  private waitForQr(socket: AdapterSocket): Promise<void> {
+    if (this.qrReady === socket) return Promise.resolve();
+    const timeoutMs = this.options.pairingReadyTimeoutMs ?? 20_000;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.qrWaiters.delete(onReady);
+        reject(new TransportError("not_connected", "WhatsApp has not started pairing"));
+      }, timeoutMs);
+      const onReady = (ready: AdapterSocket | undefined): void => {
+        clearTimeout(timer);
+        if (ready === socket) resolve();
+        else reject(new TransportError("not_connected", "WhatsApp has not started pairing"));
+      };
+      this.qrWaiters.add(onReady);
+    });
+  }
+
+  private markQrReady(socket: AdapterSocket): void {
+    if (this.socket !== socket) return;
+    this.qrReady = socket;
+    const waiters = [...this.qrWaiters];
+    this.qrWaiters.clear();
+    for (const waiter of waiters) waiter(socket);
+  }
+
+  private failQrWaiters(): void {
+    const waiters = [...this.qrWaiters];
+    this.qrWaiters.clear();
+    for (const waiter of waiters) waiter(undefined);
+  }
+
+  private releasePairingHold(): void {
+    this.holdPairingSocket = false;
+    this.linkPurpose = "qr";
+    this.qrReady = undefined;
+    this.failQrWaiters();
   }
 
   private attach(socket: AdapterSocket, auth: AuthLoaderResult): void {
@@ -845,7 +1020,9 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     });
     socket.onCreds(() => {
       if (this.socket !== socket) return;
-      void auth.saveCreds();
+      // Relink removes the auth directory. A save already in flight must not
+      // surface as an unhandled rejection when the files are gone.
+      this.noteCredsSave(auth.saveCreds());
     });
   }
 
@@ -869,11 +1046,17 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
 
   private async handleQr(qr: string): Promise<void> {
     if (this.pairingStopped) return;
+    const socket = this.socket;
+    if (!socket) return;
     const decision = this.qr.begin(Date.now());
     if (!decision) {
       this.stopPairing();
       return;
     }
+    // The QR event is the first point at which Baileys has an open socket and
+    // has received pair-device. requestPairingCode before that throws
+    // "Connection Closed" or sends the code before the server is pairing.
+    this.markQrReady(socket);
     if (decision.arm) this.armQrTimer(decision.delayMs);
     this.requirePairing = true;
     this.setState({ state: "needs_relink" });
@@ -895,6 +1078,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.loggedOutRestartUsed = false;
     this.requirePairing = false;
     this.pairingStopped = false;
+    this.releasePairingHold();
     this.clearTimers();
     this.qr.stop();
     this.setState({ state: "connected" });
@@ -908,6 +1092,22 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private handleClose(update: AdapterConnectionUpdate): void {
     this.socket = undefined;
     if (this.intentionalDisconnect) return;
+    // A code already handed out belongs to this socket. Do not replace it here.
+    // The next open loads auth again. When `registered` is still false,
+    // prepareAuth drops the `me` this code saved, so that socket registers.
+    if (this.holdPairingSocket) {
+      const loggedOut = disconnectCode(update.lastDisconnect?.error) === DisconnectReason.loggedOut;
+      this.holdPairingSocket = false;
+      this.linkPurpose = "qr";
+      this.qrReady = undefined;
+      this.clearTimers();
+      this.qr.stop();
+      if (loggedOut) this.qr.loggedOut();
+      this.setState(
+        loggedOut ? { state: "needs_relink", reason: "logged_out" } : { state: "needs_relink" },
+      );
+      return;
+    }
     if (disconnectCode(update.lastDisconnect?.error) === DisconnectReason.loggedOut) {
       this.clearTimers();
       this.requirePairing = true;
@@ -947,6 +1147,17 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private stopPairing(): void {
+    // The five-minute QR window must not end a socket that still owns a code.
+    // Stop publishing QR codes, and leave that socket up so the code stays valid.
+    if (this.holdPairingSocket) {
+      this.qr.stop();
+      if (this.qrTimer) {
+        clearTimeout(this.qrTimer);
+        this.qrTimer = undefined;
+      }
+      void deleteQrPng(this.options.qrPngPath);
+      return;
+    }
     if (this.pairingStopped) return;
     this.pairingStopped = true;
     this.qr.stop();
