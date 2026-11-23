@@ -50,8 +50,10 @@ describe("personal identifier denylist", () => {
   const patterns = loadPatterns(readFileSync(DENYLIST, "utf8"));
 
   it("fails a line that contains a denylisted word", () => {
-    const hits = findHits("hello eliezer there", patterns);
-    expect(hits).toEqual(["1:eliezer"]);
+    const sample = patterns[0];
+    if (!sample) throw new Error("denylist is empty");
+    const hits = findHits(`hello ${sample.id} there`, patterns);
+    expect(hits).toEqual([`1:${sample.id}`]);
   });
 
   it("finds no denylisted identifier in the tracked tree", () => {
