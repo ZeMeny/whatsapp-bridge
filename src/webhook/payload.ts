@@ -46,11 +46,13 @@ interface PayloadInput {
   replyHintTemplate?: string;
 }
 
-const DEFAULT_REPLY_HINT = 'wab send --chat {chat} --reply-to {reply_to} --text "..."';
+const DEFAULT_REPLY_HINT = 'wab send --chat {chat} --reply-to {id} --text "..."';
 
+/** `{chat}` and `{id}` are the spec names. `{reply_to}` is the same id. */
 export function replyHint(template: string | undefined, chatId: string, replyTo: string): string {
   return (template ?? DEFAULT_REPLY_HINT)
     .replaceAll("{chat}", chatId)
+    .replaceAll("{id}", replyTo)
     .replaceAll("{reply_to}", replyTo);
 }
 

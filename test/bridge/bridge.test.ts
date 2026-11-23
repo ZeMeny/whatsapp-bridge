@@ -1,4 +1,4 @@
-import { chmod, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bridge } from "../../src/bridge.js";
@@ -99,13 +99,13 @@ describe("routing, debounce, and webhooks", () => {
 
   it("uses webhook.reply_hint with the chat and reply ids", async () => {
     const { bridge, client, posts, clock } = await start({
-      replyHint: "send {chat} reply {reply_to}",
+      replyHint: "send {chat} reply {id} also {reply_to}",
     });
     client.injectInbound(inbound({ id: "hint-1" }));
     clock.advance(20_000);
     await settle();
     const payload = messagesPayloadSchema.parse(bodies(posts, "/eliezer")[0]);
-    expect(payload.reply_hint).toBe(`send ${inbound().chatId} reply hint-1`);
+    expect(payload.reply_hint).toBe(`send ${inbound().chatId} reply hint-1 also hint-1`);
     await bridge.close();
   });
 
@@ -435,6 +435,42 @@ describe("localhost API and CLI", () => {
         logger: { info() {} },
       }),
     ).rejects.toThrow(/mode 600/);
+  });
+
+  it("reports a bad config.yaml separately from a missing secrets file", async () => {
+    const { runCli } = await import("../../src/cli/wab.js");
+    const badConfig = await tempDir();
+    await writeFile(join(badConfig, "config.yaml"), "api: [\n");
+    await writeFile(join(badConfig, "secrets.json"), "{}\n");
+    await chmod(join(badConfig, "secrets.json"), 0o600);
+    const configErrors: string[] = [];
+    const configCode = await runCli(
+      ["status"],
+      { WAB_DATA_DIR: badConfig },
+      {
+        stdout: () => undefined,
+        stderr: (text) => configErrors.push(text),
+      },
+    );
+    expect(configCode).not.toBe(0);
+    expect(configErrors.join("")).toContain("Cannot read config.yaml");
+    expect(configErrors.join("")).not.toContain("Cannot read secrets.json");
+
+    const missingSecrets = await tempDir();
+    await writeBridgeFiles(missingSecrets);
+    await rm(join(missingSecrets, "secrets.json"));
+    const secretErrors: string[] = [];
+    const secretCode = await runCli(
+      ["status"],
+      { WAB_DATA_DIR: missingSecrets },
+      {
+        stdout: () => undefined,
+        stderr: (text) => secretErrors.push(text),
+      },
+    );
+    expect(secretCode).not.toBe(0);
+    expect(secretErrors.join("")).toContain("Cannot read secrets.json");
+    expect(secretErrors.join("")).not.toContain("Cannot read config.yaml");
   });
 
   it("exits when WAB_DATA_DIR is unset", async () => {

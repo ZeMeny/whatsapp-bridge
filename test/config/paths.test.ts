@@ -1,5 +1,7 @@
+import { spawn, spawnSync } from "node:child_process";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bridge } from "../../src/bridge.js";
 import { parseConfig, runtimePaths } from "../../src/config/load.js";
@@ -45,5 +47,29 @@ describe("runtime paths", () => {
     expect(await readFile(join(auth, "marker"), "utf8")).toBe("keep");
     expect(await readdir(join(dir, "accounts"))).toEqual(["kept"]);
     await bridge.close();
+  });
+
+  it("starts main without WAB_DATA_DIR and exits before opening a socket", async () => {
+    const root = fileURLToPath(new URL("../..", import.meta.url));
+    const built = spawnSync(
+      process.execPath,
+      ["node_modules/typescript/lib/tsc.js", "-p", "tsconfig.build.json"],
+      { cwd: root, encoding: "utf8" },
+    );
+    expect(built.status, `${built.stdout}\n${built.stderr}`).toBe(0);
+    const env = { ...process.env };
+    delete env.WAB_DATA_DIR;
+    delete env.WAB_ALLOW_REAL_SOCKET;
+    const child = spawn(process.execPath, ["dist/main.js"], { cwd: root, env });
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("exit", resolve);
+    });
+    expect(code).toBe(1);
+    expect(stderr).toContain("WAB_DATA_DIR is required");
   });
 });

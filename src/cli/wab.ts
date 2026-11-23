@@ -1,6 +1,12 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfig, loadSecrets, resolveApiToken } from "../config/load.js";
+import {
+  loadConfig,
+  loadSecrets,
+  resolveApiToken,
+  type AppConfig,
+  type Secrets,
+} from "../config/load.js";
 
 interface Io {
   stdout: (text: string) => void;
@@ -36,21 +42,31 @@ export async function runCli(
     return 1;
   }
   const base = env.WAB_API ?? "http://127.0.0.1:8787";
-  let token: string;
+  let config: AppConfig;
+  try {
+    config = loadConfig(dataDir);
+  } catch {
+    io.stderr("Cannot read config.yaml\n");
+    return 1;
+  }
+  let secrets: Secrets;
   try {
     const secretsPath = join(dataDir, "secrets.json");
     if ((statSync(secretsPath).mode & 0o777) !== 0o600) {
       io.stderr("secrets.json must be mode 600\n");
       return 1;
     }
-    token = resolveApiToken(loadConfig(dataDir), loadSecrets(dataDir));
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "";
-    if (message.startsWith("api_tokens") || message.startsWith("api.token_key")) {
-      io.stderr(`${message}\n`);
-      return 1;
-    }
+    secrets = loadSecrets(dataDir);
+  } catch {
     io.stderr("Cannot read secrets.json\n");
+    return 1;
+  }
+  let token: string;
+  try {
+    token = resolveApiToken(config, secrets);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Cannot read secrets.json";
+    io.stderr(`${message}\n`);
     return 1;
   }
   try {

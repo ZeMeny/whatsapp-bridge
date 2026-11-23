@@ -35,7 +35,7 @@ Account name, webhook names, the API token key, the data directory, the auth dir
 | Timezone in the example | `UTC` |
 | Example chat / alias | omitted (empty list and empty map) |
 
-`WAB_DATA_DIR` is required. `src/main.ts`, `scripts/run.sh`, and `wab` exit with an error when it is unset. They do not fall back to `/home/box/.whatsapp-bridge`, and `run.sh` does not `mkdir` an account auth path. The box keeps passing the existing data directory, which the current `run.sh`, deploy note, and watchdog note already do when started as documented.
+`WAB_DATA_DIR` is required. `src/main.ts`, `scripts/run.sh`, and `wab` exit with `WAB_DATA_DIR is required` when it is unset. They do not fall back to `/home/box/.whatsapp-bridge`, and `run.sh` does not `mkdir` an account auth path. The service start command exports the variable. A separate `wab` process does not inherit it from `run.sh`. The process that runs `wab`, including a shell wrapper, exports the same value. The deploy runbook names that wrapper.
 
 A Hebcal `User-Agent` identifies the program (`whatsapp-bridge/<version>`) and does not include the GitHub login.
 
@@ -50,7 +50,7 @@ Verified against the tree on 2026-11-23. The HTTP server already takes the path 
 1. **HTTP paths.** Canonical routes have no account segment: `/health`, `/v1/accounts`, `/v1/chats`, `/v1/messages`, `/v1/send`, `/v1/outbox`, `/v1/outbox/:id`, `/v1/read`, `/v1/media/download`, `/v1/qr`, `/v1/pair`, `/v1/relink`. `wab` calls those paths. For this release the server also serves the same handlers at `/v1/<config.account.name>/...`, so a caller still using the old path keeps working while the live account name is unchanged. The alias reads the name from config. The code contains no `eliezer` path.
 2. **API token.** `api_tokens` is a map of names to strings. The process uses `api.token_key` when that config field is set. When the field is absent and the map has exactly one entry, it uses that entry. The live `secrets.json` has one entry, so it does not need an edit. The example key is `assistant`. Startup fails with a clear error when the map is empty, when the selected key is missing, or when more than one key exists and `api.token_key` is absent.
 3. **Auth and QR.** The socket, QR file, and `relink` all use `account.session_dir`. The QR file is `qr.png` next to the auth directory (`accounts/eliezer/qr.png` on the box for as long as `session_dir` stays `accounts/eliezer/auth`). `account.name` is a label in the database and in payloads. Changing it is not part of this upgrade.
-4. **`reply_hint`.** The default text is the command only: `wab send --chat {chat} --reply-to {id} --text "..."`. An optional config string `webhook.reply_hint` may replace it, with those two placeholders. A personal sentence, if still wanted, is set in the deploy repo's config.
+4. **`reply_hint`.** The default text is the command only: `wab send --chat {chat} --reply-to {id} --text "..."`. An optional config string `webhook.reply_hint` may replace it. The placeholders are `{chat}` and `{id}`. `{reply_to}` is replaced with the same id. A personal sentence, if still wanted, is set in the deploy repo's config.
 5. **Ingest.** The stored account id is the config account name passed by the caller. The function has no default account name.
 6. **Data directory.** Required `WAB_DATA_DIR`, as above. `run.sh` still takes the lock, writes the pid file, and restarts the process.
 

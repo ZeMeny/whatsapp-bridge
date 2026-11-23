@@ -62,7 +62,7 @@ New dependencies: none.
 
 **Files.** `src/config/load.ts`, `src/webhook/payload.ts`, `src/ingest/ingest.ts`, `src/pipeline.ts` (already passes the account; confirm the call), `src/shabbat/hebcal.ts`, `test/bridge/bridge.test.ts`, `test/ingest/ingest.test.ts`, `test/shabbat/window.test.ts`.
 
-**Tests.** A messages payload's `reply_hint` equals the default command for that chat and id. A config `webhook.reply_hint` of `send {chat} reply {reply_to}` is copied through with the ids substituted. `ingestMessage` stores the account it is given. `HEBCAL_USER_AGENT` is `whatsapp-bridge/0.1`. The existing window test still expects that constant on the outbound request.
+**Tests.** A messages payload's `reply_hint` equals the default command for that chat and id. A config `webhook.reply_hint` of `send {chat} reply {id} also {reply_to}` is copied through with both id names substituted. `ingestMessage` stores the account it is given. `HEBCAL_USER_AGENT` is `whatsapp-bridge/0.1`. The existing window test still expects that constant on the outbound request.
 
 **Owner verifies.** The payload assertion in `test/bridge/bridge.test.ts`. No box change.
 
@@ -124,7 +124,7 @@ Step 7 has already cleared code, examples, tests, and the product docs. This ste
 **Scope.** After the implementation PR is merged and the deploy repo has step 6. The live caller is shaliach, via `wab`. One restart. The linked session stays where it is.
 
 1. On the box, leave `config.yaml` and `secrets.json` in place. Do not copy `config.example.yaml` or `secrets.example.json` over them.
-2. Confirm `account.session_dir` is the auth directory the process already has open, and confirm the tmux command and the watchdog command export `WAB_DATA_DIR` to that same data directory.
+2. Confirm `account.session_dir` is the auth directory the process already has open, and confirm the tmux command and the watchdog command export `WAB_DATA_DIR` to that same data directory. Confirm `/home/box/.local/bin/wab` exports that same `WAB_DATA_DIR` before it runs the CLI. shaliach uses that wrapper. `run.sh` does not pass the variable to a separate `wab` process. If the variable is unset, `wab` exits 1 with `WAB_DATA_DIR is required` and does not open a socket.
 3. Count keys in `secrets.json` `api_tokens`. One key: leave it, and leave `api.token_key` unset. More than one key: stop, and set `api.token_key` in the on-box config to the key shaliach's `wab` should present. Do not print the token values into the deploy repo or into chat logs.
 4. In the code checkout: `git pull`, `npm ci`, `npm run build`. Restart with the same command that sets `WAB_DATA_DIR`. Do not run `wab relink`, `wab qr`, or `wab pair`.
 5. shaliach runs `wab status` and `curl -sS --max-time 10 http://127.0.0.1:8787/health`. Status is connected and health is HTTP 200. The auth directory is the same path and its credential files are still there.
