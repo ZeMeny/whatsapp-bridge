@@ -32,11 +32,11 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
       send(res, 200, { account: bridge.accountName(), state: bridge.clientState() });
       return;
     }
-    if (parts[0] !== "v1" || parts[1] !== bridge.accountName()) {
+    if (parts[0] !== "v1") {
       send(res, 404, { error: "not found" });
       return;
     }
-    const rest = parts.slice(2);
+    const rest = accountRest(parts.slice(1), bridge.accountName());
     if (req.method === "GET" && rest[0] === "chats") {
       send(res, 200, { chats: bridge.listChats(url.searchParams.get("q") ?? "") });
       return;
@@ -167,6 +167,24 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
   } catch {
     send(res, 500, { error: "request failed" });
   }
+}
+
+const ROUTE_HEADS = new Set([
+  "chats",
+  "messages",
+  "send",
+  "outbox",
+  "read",
+  "media",
+  "pair",
+  "qr",
+  "relink",
+]);
+
+/** `/v1/<account>/...` is the compatibility alias. A route name is never stripped. */
+function accountRest(parts: string[], accountName: string): string[] {
+  if (parts[0] === accountName && !ROUTE_HEADS.has(accountName)) return parts.slice(1);
+  return parts;
 }
 
 function authorize(req: IncomingMessage, expected: string): "ok" | "missing" | "forbidden" {

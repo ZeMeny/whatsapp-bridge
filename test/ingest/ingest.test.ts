@@ -13,8 +13,8 @@ describe("ingest and retention", () => {
     const dir = await tempDir();
     const db = await BridgeDb.open(dir);
     const seenAt = "2026-11-23T07:00:01.000Z";
-    const first = ingestMessage(db, inbound(), seenAt);
-    const second = ingestMessage(db, inbound(), seenAt);
+    const first = ingestMessage(db, inbound(), seenAt, "eliezer");
+    const second = ingestMessage(db, inbound(), seenAt, "eliezer");
     expect(first.stored).toBe(true);
     expect(first.wakes).toBe(true);
     expect(second).toEqual({ stored: false, wakes: false });
@@ -29,7 +29,9 @@ describe("ingest and retention", () => {
     const dir = await tempDir();
     const db = await BridgeDb.open(dir);
     const seenAt = "2026-11-23T07:00:01.000Z";
-    expect(ingestMessage(db, inbound({ id: "me", fromMe: true }), seenAt).wakes).toBe(false);
+    expect(ingestMessage(db, inbound({ id: "me", fromMe: true }), seenAt, "eliezer").wakes).toBe(
+      false,
+    );
     expect(
       ingestMessage(
         db,
@@ -40,6 +42,7 @@ describe("ingest and retention", () => {
           reaction: { emoji: "", targetId: "3EB0A1B2C3D4" },
         }),
         seenAt,
+        "eliezer",
       ).wakes,
     ).toBe(false);
     expect(
@@ -52,12 +55,15 @@ describe("ingest and retention", () => {
           edit: { targetId: "3EB0A1B2C3D4" },
         }),
         seenAt,
+        "eliezer",
       ).wakes,
     ).toBe(false);
-    expect(ingestMessage(db, inbound({ id: "status", kind: "status" }), seenAt).stored).toBe(false);
-    expect(ingestMessage(db, inbound({ id: "proto", kind: "protocol" }), seenAt).stored).toBe(
-      false,
-    );
+    expect(
+      ingestMessage(db, inbound({ id: "status", kind: "status" }), seenAt, "eliezer").stored,
+    ).toBe(false);
+    expect(
+      ingestMessage(db, inbound({ id: "proto", kind: "protocol" }), seenAt, "eliezer").stored,
+    ).toBe(false);
     expect(db.getMessage("eliezer", inbound().chatId, "me")?.fromMe).toBe(true);
     expect(db.getMessage("eliezer", inbound().chatId, "react")?.reaction?.emoji).toBe("");
     expect(db.getMessage("eliezer", inbound().chatId, "status")).toBeUndefined();
@@ -65,11 +71,26 @@ describe("ingest and retention", () => {
     db.close();
   });
 
+  it("stores the account it is given", async () => {
+    const dir = await tempDir();
+    const db = await BridgeDb.open(dir);
+    const seenAt = "2026-11-23T07:00:01.000Z";
+    ingestMessage(db, inbound({ id: "kept-id" }), seenAt, "kept");
+    expect(db.getMessage("kept", inbound().chatId, "kept-id")?.account).toBe("kept");
+    expect(db.getMessage("eliezer", inbound().chatId, "kept-id")).toBeUndefined();
+    db.close();
+  });
+
   it("keeps text older than 90 days and deletes only old media files", async () => {
     const dir = await tempDir();
     const db = await BridgeDb.open(dir);
     const old = new Date(Date.now() - 100 * 24 * 60 * 60 * 1000).toISOString();
-    ingestMessage(db, inbound({ id: "old-text", timestamp: old, text: "still here" }), old);
+    ingestMessage(
+      db,
+      inbound({ id: "old-text", timestamp: old, text: "still here" }),
+      old,
+      "eliezer",
+    );
     const mediaDir = join(dir, "media");
     const { mkdir, writeFile, utimes } = await import("node:fs/promises");
     await mkdir(mediaDir, { recursive: true });

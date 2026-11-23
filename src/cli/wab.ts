@@ -1,6 +1,12 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { loadSecrets } from "../config/load.js";
+import {
+  loadConfig,
+  loadSecrets,
+  resolveApiToken,
+  type AppConfig,
+  type Secrets,
+} from "../config/load.js";
 
 interface Io {
   stdout: (text: string) => void;
@@ -30,18 +36,37 @@ export async function runCli(
       return 1;
     }
   }
-  const dataDir = env.WAB_DATA_DIR ?? "/home/box/.whatsapp-bridge";
+  const dataDir = env.WAB_DATA_DIR;
+  if (!dataDir) {
+    io.stderr("WAB_DATA_DIR is required\n");
+    return 1;
+  }
   const base = env.WAB_API ?? "http://127.0.0.1:8787";
-  let token: string;
+  let config: AppConfig;
+  try {
+    config = loadConfig(dataDir);
+  } catch {
+    io.stderr("Cannot read config.yaml\n");
+    return 1;
+  }
+  let secrets: Secrets;
   try {
     const secretsPath = join(dataDir, "secrets.json");
     if ((statSync(secretsPath).mode & 0o777) !== 0o600) {
       io.stderr("secrets.json must be mode 600\n");
       return 1;
     }
-    token = loadSecrets(dataDir).api_tokens.eliezer;
+    secrets = loadSecrets(dataDir);
   } catch {
     io.stderr("Cannot read secrets.json\n");
+    return 1;
+  }
+  let token: string;
+  try {
+    token = resolveApiToken(config, secrets);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Cannot read secrets.json";
+    io.stderr(`${message}\n`);
     return 1;
   }
   try {
@@ -62,7 +87,7 @@ async function dispatch(
   if (command === "status") return print(io, await api(base, token, "GET", "/v1/accounts"));
   if (command === "chats") {
     const q = flags.get("q")?.[0] ?? "";
-    return print(io, await api(base, token, "GET", `/v1/eliezer/chats?q=${encodeURIComponent(q)}`));
+    return print(io, await api(base, token, "GET", `/v1/chats?q=${encodeURIComponent(q)}`));
   }
   if (command === "history") {
     const chat = required(flags, "chat");
@@ -70,7 +95,7 @@ async function dispatch(
     const since = flags.get("since")?.[0];
     const query = new URLSearchParams({ chat, limit });
     if (since) query.set("since", since);
-    return print(io, await api(base, token, "GET", `/v1/eliezer/messages?${query}`));
+    return print(io, await api(base, token, "GET", `/v1/messages?${query}`));
   }
   if (command === "send") {
     const body: Record<string, unknown> = {
@@ -81,7 +106,7 @@ async function dispatch(
       media_path: flags.get("file")?.[0],
       no_hold: flags.has("no-hold"),
     };
-    const response = await api(base, token, "POST", "/v1/eliezer/send", body);
+    const response = await api(base, token, "POST", "/v1/send", body);
     print(io, response);
     return response.status === 202 ? 0 : 1;
   }
@@ -90,21 +115,21 @@ async function dispatch(
     if (cancel)
       return print(
         io,
-        await api(base, token, "DELETE", `/v1/eliezer/outbox/${encodeURIComponent(cancel)}`),
+        await api(base, token, "DELETE", `/v1/outbox/${encodeURIComponent(cancel)}`),
       );
-    return print(io, await api(base, token, "GET", "/v1/eliezer/outbox"));
+    return print(io, await api(base, token, "GET", "/v1/outbox"));
   }
   if (command === "media") {
-    const response = await api(base, token, "POST", "/v1/eliezer/media/download", {
+    const response = await api(base, token, "POST", "/v1/media/download", {
       chat: required(flags, "chat"),
       id: required(flags, "id"),
     });
     print(io, response);
     return response.status === 200 ? 0 : 1;
   }
-  if (command === "qr") return print(io, await api(base, token, "GET", "/v1/eliezer/qr"));
+  if (command === "qr") return print(io, await api(base, token, "GET", "/v1/qr"));
   if (command === "pair") {
-    const response = await api(base, token, "POST", "/v1/eliezer/pair");
+    const response = await api(base, token, "POST", "/v1/pair");
     print(io, response);
     return response.status === 200 ? 0 : 1;
   }
@@ -113,7 +138,7 @@ async function dispatch(
       io.stderr("wab relink requires --confirm\n");
       return 1;
     }
-    return print(io, await api(base, token, "POST", "/v1/eliezer/relink", { confirm: true }));
+    return print(io, await api(base, token, "POST", "/v1/relink", { confirm: true }));
   }
   io.stderr(`Unknown command ${command}\n`);
   return 1;

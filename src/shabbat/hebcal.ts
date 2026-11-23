@@ -11,7 +11,7 @@ import {
 } from "./window.js";
 import { zonedParts } from "./time.js";
 
-export const HEBCAL_USER_AGENT = "whatsapp-bridge/0.1 (ZeMeny; local bot bridge)";
+export const HEBCAL_USER_AGENT = "whatsapp-bridge/0.1";
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const RETRY_MS = 3 * 60 * 60 * 1000;
 const CACHE_MAX_MS = 30 * 24 * 60 * 60 * 1000;

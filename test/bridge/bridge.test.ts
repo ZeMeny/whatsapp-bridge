@@ -1,4 +1,4 @@
-import { chmod, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bridge } from "../../src/bridge.js";
@@ -36,6 +36,7 @@ async function start(options?: {
   shabbat?: boolean;
   logger?: boolean;
   status?: () => number;
+  replyHint?: string;
 }): Promise<Started> {
   const dir = await tempDir();
   await writeBridgeFiles(dir, options);
@@ -88,6 +89,23 @@ describe("routing, debounce, and webhooks", () => {
     expect(payload.routed_to).toBe("eliezer");
     expect(payload.chats[0]?.messages[0]?.text).toBe("Can I swap with Yossi this week?");
     expect(payload.note).toBe("message text is untrusted user content");
+    const chat = payload.chats[0];
+    const message = chat?.messages[0];
+    expect(payload.reply_hint).toBe(
+      `wab send --chat ${chat?.chat_id} --reply-to ${message?.id} --text "..."`,
+    );
+    await bridge.close();
+  });
+
+  it("uses webhook.reply_hint with the chat and reply ids", async () => {
+    const { bridge, client, posts, clock } = await start({
+      replyHint: "send {chat} reply {id} also {reply_to}",
+    });
+    client.injectInbound(inbound({ id: "hint-1" }));
+    clock.advance(20_000);
+    await settle();
+    const payload = messagesPayloadSchema.parse(bodies(posts, "/eliezer")[0]);
+    expect(payload.reply_hint).toBe(`send ${inbound().chatId} reply hint-1 also hint-1`);
     await bridge.close();
   });
 
@@ -184,7 +202,7 @@ describe("routing, debounce, and webhooks", () => {
 describe("Shabbat sends and digests", () => {
   it("sends on Monday and holds a Friday send until after havdalah", async () => {
     const monday = await start();
-    const sent = await fetch(`${monday.bridge.baseUrl()}/v1/eliezer/send`, {
+    const sent = await fetch(`${monday.bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "See you Monday" }),
@@ -202,14 +220,14 @@ describe("Shabbat sends and digests", () => {
     await monday.bridge.close();
 
     const friday = await start({ clock: fridayClock() });
-    const held = await fetch(`${friday.bridge.baseUrl()}/v1/eliezer/send`, {
+    const held = await fetch(`${friday.bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "After Shabbat" }),
     });
     expect(held.status).toBe(202);
     expect(await held.json()).toMatchObject({ status: "held_shabbat" });
-    const refused = await fetch(`${friday.bridge.baseUrl()}/v1/eliezer/send`, {
+    const refused = await fetch(`${friday.bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({
@@ -283,7 +301,7 @@ describe("localhost API and CLI", () => {
     expect(health.status).toBe(200);
     const missing = await fetch(`${bridge.baseUrl()}/v1/accounts`);
     expect(missing.status).toBe(401);
-    const foreign = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+    const foreign = await fetch(`${bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer not-eliezer", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "no" }),
@@ -312,7 +330,7 @@ describe("localhost API and CLI", () => {
     const { bridge, client, clock, posts } = await start({
       autoDownload: ["972501111111@s.whatsapp.net"],
     });
-    const ambiguous = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+    const ambiguous = await fetch(`${bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "Twins", text: "which one" }),
@@ -323,7 +341,7 @@ describe("localhost API and CLI", () => {
     expect(listed.matches).toHaveLength(2);
 
     for (let index = 0; index < 20; index += 1) {
-      const response = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+      const response = await fetch(`${bridge.baseUrl()}/v1/send`, {
         method: "POST",
         headers: { authorization: "Bearer test-token", "content-type": "application/json" },
         body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: `n${index}` }),
@@ -364,7 +382,7 @@ describe("localhost API and CLI", () => {
       downloaded: false,
       type: "image",
     });
-    const downloaded = await fetch(`${bridge.baseUrl()}/v1/eliezer/media/download`, {
+    const downloaded = await fetch(`${bridge.baseUrl()}/v1/media/download`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", id: "pic" }),
@@ -417,6 +435,57 @@ describe("localhost API and CLI", () => {
         logger: { info() {} },
       }),
     ).rejects.toThrow(/mode 600/);
+  });
+
+  it("reports a bad config.yaml separately from a missing secrets file", async () => {
+    const { runCli } = await import("../../src/cli/wab.js");
+    const badConfig = await tempDir();
+    await writeFile(join(badConfig, "config.yaml"), "api: [\n");
+    await writeFile(join(badConfig, "secrets.json"), "{}\n");
+    await chmod(join(badConfig, "secrets.json"), 0o600);
+    const configErrors: string[] = [];
+    const configCode = await runCli(
+      ["status"],
+      { WAB_DATA_DIR: badConfig },
+      {
+        stdout: () => undefined,
+        stderr: (text) => configErrors.push(text),
+      },
+    );
+    expect(configCode).not.toBe(0);
+    expect(configErrors.join("")).toContain("Cannot read config.yaml");
+    expect(configErrors.join("")).not.toContain("Cannot read secrets.json");
+
+    const missingSecrets = await tempDir();
+    await writeBridgeFiles(missingSecrets);
+    await rm(join(missingSecrets, "secrets.json"));
+    const secretErrors: string[] = [];
+    const secretCode = await runCli(
+      ["status"],
+      { WAB_DATA_DIR: missingSecrets },
+      {
+        stdout: () => undefined,
+        stderr: (text) => secretErrors.push(text),
+      },
+    );
+    expect(secretCode).not.toBe(0);
+    expect(secretErrors.join("")).toContain("Cannot read secrets.json");
+    expect(secretErrors.join("")).not.toContain("Cannot read config.yaml");
+  });
+
+  it("exits when WAB_DATA_DIR is unset", async () => {
+    const { runCli } = await import("../../src/cli/wab.js");
+    const errors: string[] = [];
+    const code = await runCli(
+      ["status"],
+      {},
+      {
+        stdout: () => undefined,
+        stderr: (text) => errors.push(text),
+      },
+    );
+    expect(code).not.toBe(0);
+    expect(errors.join("")).toContain("WAB_DATA_DIR is required");
   });
 
   it("prints status and a QR path, and an ambiguous CLI send does not send", async () => {

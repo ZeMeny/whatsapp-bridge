@@ -12,8 +12,9 @@ import {
   isLoopbackHost,
   loadConfig,
   loadSecrets,
+  resolveApiToken,
+  runtimePaths,
   type AppConfig,
-  type Secrets,
 } from "./config/load.js";
 import { createBridgeLogger } from "./log.js";
 import { saveMediaFile } from "./media/files.js";
@@ -55,7 +56,6 @@ export class Bridge {
 
   private constructor(
     private readonly config: AppConfig,
-    private readonly secrets: Secrets,
     private readonly db: BridgeDb,
     private readonly directory: ChatDirectory,
     private readonly calendar: HebcalCalendar,
@@ -67,9 +67,10 @@ export class Bridge {
     private readonly dataDir: string,
     private readonly version: string,
     private readonly log: { info: (obj: Record<string, unknown>) => void },
+    private readonly apiToken: string,
   ) {
     this.startedAt = clock.now();
-    this.qrPath = join(dataDir, "accounts", config.account.name, "qr.png");
+    this.qrPath = runtimePaths(dataDir, config.account.session_dir).qrPngPath;
     this.qr = new QrWindow(this.qrPath, QR_WINDOW_MS, (notice) => {
       this.dispatcher.deliver(config.routing.default, accountBody(config.account.name, notice));
     });
@@ -92,6 +93,7 @@ export class Bridge {
       throw new Error("The API host must be a loopback address");
     }
     const secrets = loadSecrets(options.dataDir);
+    const apiToken = resolveApiToken(config, secrets);
     const db = await BridgeDb.open(options.dataDir);
     const directory = await ChatDirectory.load(join(options.dataDir, "chat-directory.json"));
     const calendar = new HebcalCalendar({
@@ -147,7 +149,6 @@ export class Bridge {
       options.logger ?? (await createBridgeLogger(join(options.dataDir, "logs"), clock.now()));
     const bridge = new Bridge(
       config,
-      secrets,
       db,
       directory,
       calendar,
@@ -159,6 +160,7 @@ export class Bridge {
       options.dataDir,
       options.version ?? "0.1.0",
       log,
+      apiToken,
     );
     bridge.bindClient();
     bridge.server = createApiServer(bridge);
@@ -204,7 +206,7 @@ export class Bridge {
   }
 
   token(): string {
-    return this.secrets.api_tokens.eliezer;
+    return this.apiToken;
   }
 
   accountName(): string {
@@ -304,7 +306,7 @@ export class Bridge {
   }
 
   async relink(): Promise<void> {
-    const authDir = join(this.dataDir, this.config.account.session_dir);
+    const authDir = runtimePaths(this.dataDir, this.config.account.session_dir).authDir;
     await rm(authDir, { recursive: true, force: true });
     await deleteQrPng(this.qrPath);
     this.qr.reset();

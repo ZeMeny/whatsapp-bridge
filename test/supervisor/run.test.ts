@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, writeFile, readFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +8,19 @@ import { cleanupDirs, tempDir } from "../helpers.js";
 afterEach(cleanupDirs);
 
 describe("run.sh", () => {
+  it("exits when WAB_DATA_DIR is unset and creates no data directory", async () => {
+    const root = fileURLToPath(new URL("../..", import.meta.url));
+    const before = new Set(await readdir(root));
+    const env = { ...process.env };
+    delete env.WAB_DATA_DIR;
+    const child = spawn("sh", ["scripts/run.sh"], { cwd: root, env });
+    const output = await collect(child);
+    expect(child.exitCode).not.toBe(0);
+    expect(output).toContain("WAB_DATA_DIR is required");
+    const created = (await readdir(root)).filter((name) => !before.has(name));
+    expect(created).toEqual([]);
+  });
+
   it("keeps a single instance and restarts a killed child without touching auth", async () => {
     const dir = await tempDir();
     const auth = join(dir, "accounts", "eliezer", "auth");

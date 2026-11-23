@@ -181,6 +181,7 @@ export class InboundPipeline {
       sentAt,
       batchId,
       quiet,
+      replyHintTemplate: this.options.config.webhook?.reply_hint,
     };
     const built = kind === "messages" ? buildMessagesPayload(input) : buildDigestPayload(input);
     this.options.db.setBatch(account, built.includedIds, batchId);

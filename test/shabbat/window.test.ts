@@ -115,6 +115,7 @@ describe("Shabbat and Yom Tov windows", () => {
       }) as typeof fetch,
     });
     await calendar.load();
+    expect(HEBCAL_USER_AGENT).toBe("whatsapp-bridge/0.1");
     expect(calls[0]?.agent).toBe(HEBCAL_USER_AGENT);
     expect(calls[0]?.url).toContain("geonameid=293788");
     expect(calendar.stateAt(Date.parse("2026-11-20T12:01:00+02:00")).active).toBe(true);
