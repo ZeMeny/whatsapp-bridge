@@ -635,6 +635,11 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
    * Keep this socket on 408 and 401. Pair-success then closes it with 515.
    */
   private holdPairingSocket = false;
+  /**
+   * The 515 login socket is still opening. It reports `connecting` because the
+   * saved creds are registered. The open still finishes this link.
+   */
+  private pairRestartPending = false;
   /** Socket that has already received a QR, so the link handshake is open. */
   private qrReady: AdapterSocket | undefined;
   private readonly qrWaiters = new Set<(socket: AdapterSocket | undefined) => void>();
@@ -684,6 +689,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
 
   async disconnect(): Promise<void> {
     this.intentionalDisconnect = true;
+    this.pairRestartPending = false;
     this.session += 1;
     this.opening = false;
     this.releasePairingHold();
@@ -702,6 +708,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.intentionalDisconnect = false;
     this.pairingStopped = false;
     this.requirePairing = true;
+    this.pairRestartPending = false;
     this.loggedOutRestartUsed = false;
     this.releasePairingHold();
     this.attempt = 0;
@@ -1074,7 +1081,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private async handleOpen(): Promise<void> {
-    const paired = this.state === "needs_relink";
+    const paired = this.state === "needs_relink" || this.pairRestartPending;
+    this.pairRestartPending = false;
     this.attempt = 0;
     this.loggedOutRestartUsed = false;
     this.requirePairing = false;
@@ -1124,6 +1132,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     }
     if (statusCode === DisconnectReason.loggedOut) {
       this.clearTimers();
+      this.pairRestartPending = false;
       this.requirePairing = true;
       this.qr.loggedOut();
       this.pairingStopped = false;
@@ -1146,6 +1155,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
    */
   private restartAfterPairing(): void {
     this.holdPairingSocket = false;
+    this.pairRestartPending = true;
     this.requirePairing = false;
     this.pairingStopped = false;
     this.linkPurpose = "qr";

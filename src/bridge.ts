@@ -343,7 +343,9 @@ export class Bridge {
     this.unsubscribers.push(
       this.client.on("connection", (update) => {
         const previous = this.previousState;
-        this.previousState = update.state;
+        // A 515 restart reports `connecting` while the login socket opens.
+        // That hop still belongs to the link that was `needs_relink`.
+        if (update.state !== "connecting") this.previousState = update.state;
         this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
         if (update.state === "connected") {
           this.nameAttempt = 0;

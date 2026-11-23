@@ -5,7 +5,11 @@ import { Bridge } from "../../src/bridge.js";
 import { parseConfig } from "../../src/config/load.js";
 import { readFileSync } from "node:fs";
 import { FakeWhatsAppClient } from "../../src/sessions/fake.js";
-import { messagesJsonSchema, messagesPayloadSchema } from "../../src/webhook/schema.js";
+import {
+  accountPayloadSchema,
+  messagesJsonSchema,
+  messagesPayloadSchema,
+} from "../../src/webhook/schema.js";
 import type { ManualClock } from "../../src/clock.js";
 import {
   cleanupDirs,
@@ -569,5 +573,35 @@ describe("health and logs", () => {
     expect(text).not.toContain("https://example.invalid");
     expect(text).toContain("logged");
     await started.bridge.close();
+  });
+
+  it("sends account.connected once when a link opens through connecting", async () => {
+    const { bridge, client, posts } = await start();
+    const connected = () =>
+      posts
+        .map((post) => accountPayloadSchema.safeParse(JSON.parse(post.body)))
+        .filter((parsed) => parsed.success && parsed.data.type === "account.connected")
+        .map((parsed) => parsed.data);
+    expect(connected()).toEqual([]);
+
+    client.emitConnection({ state: "needs_relink" });
+    client.emitConnection({ state: "connecting" });
+    client.emitConnection({ state: "connected" });
+    await settle();
+    expect(connected()).toEqual([{ type: "account.connected", account: "main" }]);
+
+    client.emitConnection({ state: "connecting" });
+    client.emitConnection({ state: "connected" });
+    await settle();
+    expect(connected()).toEqual([{ type: "account.connected", account: "main" }]);
+
+    client.emitConnection({ state: "needs_relink" });
+    client.emitConnection({ state: "connected" });
+    await settle();
+    expect(connected()).toEqual([
+      { type: "account.connected", account: "main" },
+      { type: "account.connected", account: "main" },
+    ]);
+    await bridge.close();
   });
 });
