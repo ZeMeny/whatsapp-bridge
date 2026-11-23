@@ -40,7 +40,7 @@ Deployment-specific notes live in a separate private repo.
 1. **Session.** One Baileys socket. Auth state is `useMultiFileAuthState` under `account.session_dir`. Reconnect with backoff. `loggedOut` moves to `needs_relink` and emits `account.logged_out` on the default webhook.
 2. **Ingest.** `messages.upsert` of type `notify` only. The stored account id is the config account name passed by the caller. Media bytes are not downloaded unless configured or requested.
 3. **Router.** Config table. The default webhook receives chats that are not listed. A listed chat goes only to the bot named for it. `ignore_chats` are stored and do not wake.
-4. **Dedup.** UNIQUE on `(account, chat_id, msg_id)`. `fromMe`, status, and protocol messages are ignored. Reactions and edits are stored and do not wake.
+4. **Dedup.** UNIQUE on `(account, chat_id, msg_id)`. `fromMe` is stored and does not wake. Status and protocol messages are not stored. Reactions and edits are stored and do not wake.
 5. **Debouncer.** One wake per destination bot.
 6. **Webhook dispatcher.** POST with retry and backoff, up to an hour. `batch_id` is the idempotency key. After a successful delivery outside the quiet window, the bridge marks the messages read. Inside the window the mark waits until after the digest.
 7. **Outbox.** Shabbat check, rate limit, typing, then send. Statuses: `queued | held_shabbat | sending | sent | failed | cancelled`.

@@ -64,7 +64,7 @@ export function forbiddenPath(path: string): string | undefined {
 function matchesLine(line: string, pattern: Pattern): boolean {
   if (pattern.kind === "word") return wordSpans(line, pattern.id).length > 0;
   if (pattern.kind === "phone") return phoneMatches(line, pattern.id);
-  return line.includes(pattern.id);
+  return line.toLowerCase().includes(pattern.id.toLowerCase());
 }
 
 function wordSpans(line: string, word: string): { start: number; end: number }[] {
@@ -175,5 +175,14 @@ describe("personal identifiers", () => {
     ]);
     expect(forbiddenPath("accounts/main/auth/creds.json")).toBe("creds.json");
     expect(forbiddenPath("secrets.example.json")).toBeUndefined();
+  });
+
+  it("matches a Latin substring pattern without regard to case", () => {
+    const pattern = patterns.find((item) => item.kind === "substring" && /[A-Za-z]/.test(item.id));
+    expect(pattern).toBeDefined();
+    if (!pattern) return;
+    expect(scanContent("memory.txt", pattern.id.toUpperCase(), patterns)).toEqual([
+      { path: "memory.txt", line: 1, patternId: pattern.id },
+    ]);
   });
 });

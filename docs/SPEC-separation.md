@@ -4,7 +4,7 @@
 > Written: 2026-11-23.
 > Updated: 2026-11-23 — the owner approved this spec (Gate A) and decided git history stays as it is.
 > Updated: 2026-11-23 — the identifier strings were removed from this document. The denylist file is the only copy.
-> The approved product spec remains [SPEC.md](SPEC.md) (Gate A and Gate B, 2026-11-21) until this change is implemented.
+> The product spec is [SPEC.md](SPEC.md).
 
 ## Goal
 
@@ -74,11 +74,11 @@ A start that omits `WAB_DATA_DIR` exits before opening a socket. That is a faile
 
 - Personal `config.yaml` with secrets removed: account name, phone, `session_dir`, geoname id, timezone, routing table, chat aliases, and, if used, `webhook.reply_hint` and `api.token_key`. Webhook URLs and header values stay out.
 - The routing in force, including the 2026-11-23 decision that one webhook receives every inbound chat, and the bot key for that webhook.
-- The box runbook now in `docs/DEPLOY.md` (paths, tmux, update, link steps), edited so the upgrade step preserves the auth directory.
-- The watchdog note now in `docs/WATCHDOG.md`.
+- The box runbook lives in `ZeMeny/whatsapp-bridge-deploy` as `docs/DEPLOY.md` (paths, tmux, update, link steps). The upgrade step there preserves the auth directory.
+- The watchdog note lives in that repo as `docs/WATCHDOG.md`.
 - A decisions log: the 2026-11-21 product decisions and the later routing change. The current `docs/SPEC.md` and `docs/PLAN.md` are the source to copy from. The Hebrew originals named in those files are not in this tree.
 
-This repo then keeps a generic `docs/SPEC.md` and a short `docs/PLAN.md`: product behavior with the placeholders above, and a note that stages 0–7 have shipped. `docs/DEPLOY.md` and `docs/WATCHDOG.md` are removed here once their contents live in the private repo. The README and `AGENTS.md` describe the generic program. `AGENTS.md` says the owner merges.
+This repo keeps a generic `docs/SPEC.md` and a short `docs/PLAN.md`: product behavior with the placeholders above, and a note that stages 0–7 have shipped. The runbook and the watchdog note are not in this repo; they live in `ZeMeny/whatsapp-bridge-deploy`. The README and `AGENTS.md` describe the generic program. `AGENTS.md` says the owner merges.
 
 Never committed, in either repo: `secrets.json`, API tokens, webhook URLs and sender keys, Baileys auth and creds, QR images, `bridge.db`, downloaded media, logs, and the Hebcal cache. Both repos keep ignoring them.
 
@@ -117,7 +117,7 @@ A vitest test, run by the existing `npm test` CI job, reads [`test/personal-iden
 - A letters-only entry matches case-insensitively, as a whole word. It does not match a longer token.
 - A hit on the repository login is ignored when the matched characters sit inside `ZeMeny` or `meny-ai-skills`.
 - The phone entry, marked in the file, matches its digits with only spaces, hyphens, or one leading `+` between them.
-- Every other entry matches as a substring.
+- Every other entry matches as a substring. Latin letters in those entries are case-insensitive.
 - A hit fails the test and is reported with the path, line, and pattern id.
 - The same test fails if a tracked path is `secrets.json`, `creds.json`, or anything under `accounts/`.
 
