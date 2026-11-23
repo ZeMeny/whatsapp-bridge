@@ -367,6 +367,7 @@ describe("BaileysWhatsAppClient", () => {
     sockets[2]?.emitConnection({ connection: "open" });
     await flush();
     expect(client.getState()).toBe("connected");
+    expect(notices).toEqual([]);
     sockets[2]?.emitConnection({
       connection: "close",
       lastDisconnect: { error: { output: { statusCode: 408 } } },
@@ -834,6 +835,7 @@ describe("BaileysWhatsAppClient", () => {
   });
 
   it("opens one new socket with the saved creds after pair-success closes 515", async () => {
+    const realSetTimeout = globalThis.setTimeout;
     useFakeTime();
     const pairedMe = {
       id: "972500000000:1@s.whatsapp.net",
@@ -890,6 +892,10 @@ describe("BaileysWhatsAppClient", () => {
         return socket;
       },
     });
+    const notices: AccountNotice[] = [];
+    const states: string[] = [];
+    client.onAccount((notice) => notices.push(notice));
+    client.on("connection", (update) => states.push(update.state));
 
     await client.connect();
     const pending = client.requestPairingCode("+972500000000");
@@ -927,8 +933,26 @@ describe("BaileysWhatsAppClient", () => {
     sockets.at(-1)?.emitConnection({ connection: "open" });
     await flush();
     expect(client.getState()).toBe("connected");
+    expect(states.slice(-2)).toEqual(["connecting", "connected"]);
+    const connectedNotices = () => notices.filter((notice) => notice.type === "account.connected");
+    await vi.waitFor(() => expect(connectedNotices()).toEqual([{ type: "account.connected" }]));
     expect(saved.me).toEqual(pairedMe);
     expect(saved.registered).toBe(true);
+
+    sockets.at(-1)?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.timedOut } } },
+    });
+    expect(client.getState()).toBe("connecting");
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    expect(sockets).toHaveLength(count + 2);
+    sockets.at(-1)?.emitConnection({ connection: "open" });
+    await flush();
+    expect(client.getState()).toBe("connected");
+    // The notice is emitted after the PNG delete. Fake timers return before that.
+    await new Promise((resolve) => realSetTimeout(resolve, 100));
+    expect(connectedNotices()).toEqual([{ type: "account.connected" }]);
   });
 
   it("reloads the me requestPairingCode saved and still opens a registration socket", async () => {
