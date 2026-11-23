@@ -1,0 +1,24 @@
+# Forbidden in this repo except this file.
+# Latin words match case-insensitively as whole words.
+# A meny hit inside ZeMeny or meny-ai-skills is ignored.
+# A digit entry of 9 or more digits matches with spaces, hyphens, or one leading +.
+# Every other entry matches as a substring.
+eliezer
+dama
+shaliach
+hamehandes
+meny
+netina
+hagadol
+family-visit-rotation
+אליעזר
+דמא
+דלוין
+המהנדס
+חיה
+יוסי
+552597578
+293788
+281184
+Ramat Gan
+/home/box

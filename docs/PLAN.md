@@ -11,7 +11,7 @@ The separation of a personal deployment is [PLAN-separation.md](PLAN-separation.
 - [x] Stages 0–7 of the original bridge.
 - [x] Separation steps 1–6 (generic token, auth path, unscoped API, alias, reply hint, private deploy repo).
 - [x] Separation step 7 — scrub examples, docs, and tests.
-- [ ] Separation step 8 — denylist check, with the identifier list only in the denylist file.
+- [x] Separation step 8 — denylist check, with the identifier list only in the denylist file.
 - [ ] Separation step 9 — owner restart. Not done in this repository.
 
 ## Decisions
