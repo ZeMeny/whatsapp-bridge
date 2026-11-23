@@ -165,7 +165,7 @@ async function setup(options?: {
 async function beginPairing(
   client: BaileysWhatsAppClient,
   sockets: MockSocket[],
-  phone = "+972552597578",
+  phone = "+972500000000",
 ): Promise<{ socket: MockSocket; code: Promise<string> }> {
   const code = client.requestPairingCode(phone);
   await flush();
@@ -432,7 +432,7 @@ describe("BaileysWhatsAppClient", () => {
   });
 
   it("drops append and prepend and maps notify messages", async () => {
-    const meId = "972552597578:1@s.whatsapp.net";
+    const meId = "972500000000:1@s.whatsapp.net";
     const { client, sockets } = await setup({ registered: true, meId });
     const delivered: InboundMessage[] = [];
     client.on("message", (inbound) => delivered.push(inbound));
@@ -461,9 +461,9 @@ describe("BaileysWhatsAppClient", () => {
               text: "Can I swap with Yossi this week?",
               contextInfo: {
                 stanzaId: "3EB0FFEE",
-                participant: "972552597578@s.whatsapp.net",
+                participant: "972500000000@s.whatsapp.net",
                 quotedMessage: { conversation: "Reminder" },
-                mentionedJid: ["972552597578@s.whatsapp.net"],
+                mentionedJid: ["972500000000@s.whatsapp.net"],
               },
             },
           },
@@ -564,7 +564,7 @@ describe("BaileysWhatsAppClient", () => {
       text: "Can I swap with Yossi this week?",
     });
     expect(delivered[1]?.quoted).toEqual({ id: "3EB0FFEE", fromMe: true, text: "Reminder" });
-    expect(delivered[1]?.mentions).toEqual(["972552597578@s.whatsapp.net"]);
+    expect(delivered[1]?.mentions).toEqual(["972500000000@s.whatsapp.net"]);
     expect(delivered[2]?.media).toEqual({
       kind: "image",
       mimetype: "image/jpeg",
@@ -601,7 +601,7 @@ describe("BaileysWhatsAppClient", () => {
       chatId: "972501234567@s.whatsapp.net",
       text: "On my way",
       replyToId: "3EB0A1B2C3D4",
-      mentions: ["972552597578@s.whatsapp.net"],
+      mentions: ["972500000000@s.whatsapp.net"],
       media: {
         kind: "image" as const,
         mimetype: "image/jpeg",
@@ -623,7 +623,7 @@ describe("BaileysWhatsAppClient", () => {
         chatId: "972501234567@s.whatsapp.net",
         text: "On my way",
         replyToId: "3EB0A1B2C3D4",
-        mentions: ["972552597578@s.whatsapp.net"],
+        mentions: ["972500000000@s.whatsapp.net"],
         media: {
           kind: "image",
           mimetype: "image/jpeg",
@@ -679,7 +679,7 @@ describe("BaileysWhatsAppClient", () => {
   it("returns an 8-character pairing code and rejects a bad one", async () => {
     const { client, sockets } = await setup();
     await client.connect();
-    const pending = client.requestPairingCode("+972 55-259-7578");
+    const pending = client.requestPairingCode("+972 50-000-0000");
     await flush();
     expect(sockets[0]?.pairingPhones).toEqual([]);
     const socket = sockets.at(-1);
@@ -687,14 +687,14 @@ describe("BaileysWhatsAppClient", () => {
     socket.pairingCode = "abcd-2345";
     socket.emitConnection({ qr: "qr-pair" });
     await expect(pending).resolves.toBe("ABCD2345");
-    expect(socket.pairingPhones).toEqual(["972552597578"]);
+    expect(socket.pairingPhones).toEqual(["972500000000"]);
 
     socket.pairingCode = "ABC";
-    await expectTransportCode(client.requestPairingCode("+972552597578"), "invalid_message");
+    await expectTransportCode(client.requestPairingCode("+972500000000"), "invalid_message");
     socket.emitConnection({ connection: "open" });
     await flush();
     socket.pairingCode = "ABCD2345";
-    await expectTransportCode(client.requestPairingCode("+972552597578"), "not_connected");
+    await expectTransportCode(client.requestPairingCode("+972500000000"), "not_connected");
   });
 
   it("uses a browser name Baileys maps to a real companion, not OTHER_WEB_CLIENT", () => {
@@ -713,7 +713,7 @@ describe("BaileysWhatsAppClient", () => {
     const { client, sockets, purposes } = await setup();
     await client.connect();
     expect(purposes).toEqual(["qr"]);
-    const pending = client.requestPairingCode("+972 55-259-7578");
+    const pending = client.requestPairingCode("+972 50-000-0000");
     await flush();
     expect(sockets.every((socket) => socket.pairingPhones.length === 0)).toBe(true);
     expect(purposes).toEqual(["qr", "pairing"]);
@@ -726,7 +726,7 @@ describe("BaileysWhatsAppClient", () => {
     expect(socket.pairingPhones).toEqual([]);
     socket.emitConnection({ qr: "qr-pair" });
     await expect(pending).resolves.toBe("ABCD2345");
-    expect(socket.pairingPhones).toEqual(["972552597578"]);
+    expect(socket.pairingPhones).toEqual(["972500000000"]);
   });
 
   it("does not request a pairing code when the account is already registered", async () => {
@@ -735,7 +735,7 @@ describe("BaileysWhatsAppClient", () => {
     const socket = sockets[0];
     socket?.emitConnection({ qr: "qr-registered" });
     await flush();
-    await expectTransportCode(client.requestPairingCode("+972552597578"), "not_connected");
+    await expectTransportCode(client.requestPairingCode("+972500000000"), "not_connected");
     expect(socket?.pairingPhones).toEqual([]);
     expect(socket?.ended).toBe(false);
     expect(purposes).toEqual(["qr"]);
@@ -752,7 +752,7 @@ describe("BaileysWhatsAppClient", () => {
     socket.emitConnection({ qr: "qr-next" });
     await vi.waitFor(() => expect(qrs).toContain("qr-next"));
     expect(socket.ended).toBe(false);
-    expect(socket.pairingPhones).toEqual(["972552597578"]);
+    expect(socket.pairingPhones).toEqual(["972500000000"]);
     expect(sockets).toHaveLength(count);
   });
 
@@ -776,7 +776,7 @@ describe("BaileysWhatsAppClient", () => {
     });
     socket.emitConnection({ qr: "qr-after-window" });
     await flush();
-    expect(socket.pairingPhones).toEqual(["972552597578"]);
+    expect(socket.pairingPhones).toEqual(["972500000000"]);
     await expect(stat(qrPath)).rejects.toThrow();
   });
 
@@ -797,7 +797,7 @@ describe("BaileysWhatsAppClient", () => {
     expect(sockets).toHaveLength(count);
     expect(client.getState()).toBe("needs_relink");
 
-    const again = client.requestPairingCode("+972552597578");
+    const again = client.requestPairingCode("+972500000000");
     await flush();
     const restarted = sockets.at(-1);
     if (!restarted) throw new Error("missing socket");
@@ -831,9 +831,9 @@ describe("BaileysWhatsAppClient", () => {
   it("opens one new socket with the saved creds after pair-success closes 515", async () => {
     useFakeTime();
     const pairedMe = {
-      id: "972552597578:1@s.whatsapp.net",
+      id: "972500000000:1@s.whatsapp.net",
       lid: "1234567890@lid",
-      name: "Eliezer",
+      name: "Main",
     };
     const saved: AuthCredsSnapshot & { registered: boolean } = { registered: false };
     let live: (AuthCredsSnapshot & { registered: boolean }) | undefined;
@@ -887,7 +887,7 @@ describe("BaileysWhatsAppClient", () => {
     });
 
     await client.connect();
-    const pending = client.requestPairingCode("+972552597578");
+    const pending = client.requestPairingCode("+972500000000");
     await flush();
     const socket = sockets.at(-1);
     if (!socket || !live) throw new Error("missing pairing socket");
@@ -974,7 +974,7 @@ describe("BaileysWhatsAppClient", () => {
     });
 
     await client.connect();
-    const pending = client.requestPairingCode("+972552597578");
+    const pending = client.requestPairingCode("+972500000000");
     await flush();
     const socket = sockets.at(-1);
     if (!socket) throw new Error("missing socket");
@@ -982,7 +982,7 @@ describe("BaileysWhatsAppClient", () => {
     await expect(pending).resolves.toBe("ABCD2345");
     await flush();
     expect(saved.registered).toBe(false);
-    expect(saved.me).toEqual({ id: "972552597578@s.whatsapp.net", name: "~" });
+    expect(saved.me).toEqual({ id: "972500000000@s.whatsapp.net", name: "~" });
     expect(saved.pairingCode).toBe("ABCD2345");
 
     socket.emitConnection({
@@ -991,7 +991,7 @@ describe("BaileysWhatsAppClient", () => {
     });
     await flush();
 
-    const again = client.requestPairingCode("+972552597578");
+    const again = client.requestPairingCode("+972500000000");
     await flush();
     expect(opened.at(-1)).toEqual({ purpose: "pairing", meId: undefined, pairingCode: undefined });
     expect(saved.me).toBeUndefined();
@@ -1004,7 +1004,7 @@ describe("BaileysWhatsAppClient", () => {
   it("keeps me when the reloaded account is registered", async () => {
     const saved: AuthCredsSnapshot & { registered: boolean } = {
       registered: true,
-      me: { id: "972552597578:1@s.whatsapp.net", name: "Eliezer" },
+      me: { id: "972500000000:1@s.whatsapp.net", name: "Main" },
     };
     let live: (AuthCredsSnapshot & { registered: boolean }) | undefined;
     const opened: Array<{ meId?: string }> = [];
@@ -1037,15 +1037,15 @@ describe("BaileysWhatsAppClient", () => {
       },
     });
     await client.connect();
-    expect(opened).toEqual([{ meId: "972552597578:1@s.whatsapp.net" }]);
-    expect(saved.me?.id).toBe("972552597578:1@s.whatsapp.net");
+    expect(opened).toEqual([{ meId: "972500000000:1@s.whatsapp.net" }]);
+    expect(saved.me?.id).toBe("972500000000:1@s.whatsapp.net");
     expect(client.getState()).toBe("connecting");
   });
 
   it("clears a leftover me before a logged-out restart of an unregistered account", async () => {
     const saved: AuthCredsSnapshot & { registered: boolean } = {
       registered: false,
-      me: { id: "972552597578@s.whatsapp.net", name: "~" },
+      me: { id: "972500000000@s.whatsapp.net", name: "~" },
       pairingCode: "ABCD2345",
     };
     let live: (AuthCredsSnapshot & { registered: boolean }) | undefined;
@@ -1120,7 +1120,7 @@ describe("BaileysWhatsAppClient", () => {
       noiseKey?: unknown;
     };
     const noiseKey = creds.noiseKey;
-    creds.me = { id: "972552597578@s.whatsapp.net", name: "~" };
+    creds.me = { id: "972500000000@s.whatsapp.net", name: "~" };
     creds.pairingCode = "ABCD2345";
     creds.registered = false;
     await writeFile(credsPath, JSON.stringify(creds, BufferJSON.replacer), { mode: 0o600 });

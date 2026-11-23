@@ -1,6 +1,6 @@
 {
-  "title": "Hebcal Ramat Gan November 2026",
-  "location": { "title": "Ramat Gan, Israel", "tzid": "Asia/Jerusalem", "geonameid": 293788 },
+  "title": "Hebcal Example City November 2026",
+  "location": { "title": "Example City", "tzid": "Asia/Jerusalem", "geonameid": 1 },
   "items": [
     { "title": "הַדְלָקַת נֵרוֹת", "date": "2026-11-20T16:18:00+02:00", "category": "candles" },
     { "title": "הַבְדָּלָה", "date": "2026-11-21T17:17:00+02:00", "category": "havdalah" }

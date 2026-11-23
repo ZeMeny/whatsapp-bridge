@@ -21,7 +21,7 @@ async function start(): Promise<{ bridge: Bridge; token: string }> {
   await writeBridgeFiles(dir, { shabbat: false });
   const configPath = join(dir, "config.yaml");
   const yaml = await readFile(configPath, "utf8");
-  await writeFile(configPath, yaml.replace("account:\n  name: eliezer", "account:\n  name: main"));
+  await writeFile(configPath, yaml.replace("account:\n  name: main", "account:\n  name: main"));
   const bridge = await Bridge.start({
     dataDir: dir,
     client: new FakeWhatsAppClient(),

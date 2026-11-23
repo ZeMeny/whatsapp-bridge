@@ -31,15 +31,15 @@ export async function writeBridgeFiles(
 api: { host: 127.0.0.1, port: ${options?.port ?? 0} }
 timezone: Asia/Jerusalem
 account:
-  name: eliezer
-  phone: "+972552597578"
-  session_dir: accounts/eliezer/auth
+  name: main
+  phone: "+972500000000"
+  session_dir: accounts/main/auth
 shabbat:
   enabled: ${options?.shabbat === false ? "false" : "true"}
   source:
     provider: hebcal
     calendar_url: "https://www.hebcal.com/hebcal"
-    geonameid: 293788
+    geonameid: 1
     israel: true
     havdalah: tzeit
   start_time: "12:00"
@@ -48,10 +48,10 @@ shabbat:
   refresh: weekly
   inbound_wake: hold
 routing:
-  default: eliezer
+  default: assistant
   chats:
-    - name: "דלוין עד 120"
-      bot: dama
+    - name: "Example group"
+      bot: notes
       mode: all
   ignore_chats: [${(options?.ignore ?? []).map((chat) => JSON.stringify(chat)).join(", ")}]
 media:
@@ -62,20 +62,23 @@ retention:
   text: forever
 debounce: { quiet_sec: 20, max_wait_sec: 90 }
 rate_limit: { per_minute: 6, min_gap_sec: 4, typing: true }
-chat_aliases: { family: "דלוין עד 120" }
+chat_aliases: { team: "Example group" }
 ${options?.replyHint ? `webhook:\n  reply_hint: ${JSON.stringify(options.replyHint)}\n` : ""}`;
   await writeFile(join(dir, "config.yaml"), yaml);
   await writeFile(
     join(dir, "secrets.json"),
     JSON.stringify({
       webhooks: {
-        eliezer: {
-          url: "https://hooks.example/eliezer",
-          headers: { Authorization: "secret-eliezer" },
+        assistant: {
+          url: "https://example.invalid/webhook/assistant",
+          headers: { Authorization: "secret-assistant" },
         },
-        dama: { url: "https://hooks.example/dama", headers: { Authorization: "secret-dama" } },
+        notes: {
+          url: "https://example.invalid/webhook/notes",
+          headers: { Authorization: "secret-notes" },
+        },
       },
-      api_tokens: { eliezer: "test-token" },
+      api_tokens: { assistant: "test-token" },
     }),
   );
   await chmod(join(dir, "secrets.json"), 0o600);
@@ -84,7 +87,7 @@ ${options?.replyHint ? `webhook:\n  reply_hint: ${JSON.stringify(options.replyHi
     join(dir, "chat-directory.json"),
     JSON.stringify(
       {
-        "120363012345678901@g.us": "דלוין עד 120",
+        "120363012345678901@g.us": "Example group",
         "972501234567@s.whatsapp.net": "Chaya",
         "111@s.whatsapp.net": "Twins",
         "222@s.whatsapp.net": "Twins",
