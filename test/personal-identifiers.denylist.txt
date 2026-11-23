@@ -1,0 +1,21 @@
+# One pattern per line. A letters-only entry is a case-insensitive whole word.
+# The phone entry is marked below. Every other entry is a substring.
+eliezer
+dama
+shaliach
+hamehandes
+meny
+netina
+hagadol
+family-visit-rotation
+אליעזר
+דמא
+דלוין
+המהנדס
+חיה
+יוסי
+552597578 # phone
+293788
+281184
+Ramat Gan
+/home/box

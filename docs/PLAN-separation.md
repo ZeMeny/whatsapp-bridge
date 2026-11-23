@@ -1,6 +1,6 @@
 # PLAN: Separate the generic bridge from the personal deployment
 
-Spec: [SPEC-separation.md](SPEC-separation.md) (Gate A approved 2026-11-23, PR #10) | Branch: `cursor/generic-steps-1-5-84bc` | Status: **Gate B approved 2026-11-23.** Steps 1–5 are implemented. Steps 6–9 wait for Meny.
+Spec: [SPEC-separation.md](SPEC-separation.md) (Gate A approved 2026-11-23, PR #10) | Status: **Gate B approved 2026-11-23.** Steps 1–5 landed in PR #11. Step 6 is in `ZeMeny/whatsapp-bridge-deploy` (owner confirmed, merge `9aabe62`). Steps 7–8 are this change. Step 9 waits for the owner after merge. Patterns: `test/personal-identifiers.denylist.txt`. The restart steps live in the deploy repo.
 
 No production code in the PR that adds this plan. After Gate B, implement the steps in order. Steps 1–5, 7, and 8 are one commit each on that implementation PR, so each step can be reviewed on its own. Step 6 is the first commit of `ZeMeny/whatsapp-bridge-deploy` and is reviewed there before step 7 deletes anything here. Step 9 is the owner's restart on the box after this repo's PR is merged. Do not merge this plan PR as if it were the implementation.
 
@@ -38,7 +38,7 @@ New dependencies: none.
 
 **Files.** `src/api/server.ts`, `src/cli/wab.ts`, `test/bridge/bridge.test.ts`, `test/bridge/review.test.ts`.
 
-**Tests.** Replace `/v1/eliezer/...` calls in those two test files with `/v1/...`. `wab status`, `wab send`, and `wab qr` hit the unscoped paths. `npm test` green.
+**Tests.** Replace the account-scoped `/v1/...` calls in those two test files with `/v1/...`. `wab status`, `wab send`, and `wab qr` hit the unscoped paths. `npm test` green.
 
 **Owner verifies.** A grep of `src/cli/wab.ts` shows no account segment. Tests still use the old fixture names until step 7; that is expected.
 
@@ -68,16 +68,16 @@ New dependencies: none.
 
 **Acceptance.** Spec: default hint, configured hint, and a user-agent that does not name the GitHub login.
 
-### Step 6 — Private deploy repo
+### [x] Step 6 — Private deploy repo
 
 **Scope.** The owner creates the empty private repository `ZeMeny/whatsapp-bridge-deploy` and grants the implementer push access. The implementer pushes one initial commit. Do not delete `docs/DEPLOY.md`, `docs/WATCHDOG.md`, or the personal product spec from this repo until the owner has said that commit is present. This repo's implementation PR links the deploy-repo commit URL.
 
 **Files there.**
 
-- `config.yaml`, secrets removed. Start from this repo's current `config.example.yaml`, then set routing to the live rule: `routing.default: shaliach`, `routing.chats: []`, no `eliezer` or `dama` webhook. Keep the account name, phone, `session_dir`, timezone, and geoname id from that example so they still match SQLite and the linked session. Copy `chat_aliases` only when the owner confirms the on-box file still has them. Do not set `api.token_key` or `webhook.reply_hint` unless the owner supplies them.
+- `config.yaml`, secrets removed. Started from this repo's example config as it was before the scrub, then set routing to the live rule recorded in the deploy repo: one default webhook and an empty chat list. The account name, phone, `session_dir`, timezone, and geoname id were kept so they still match SQLite and the linked session. `chat_aliases` were copied only where the on-box file still had them. `api.token_key` and `webhook.reply_hint` were left unset unless the owner supplied them.
 - `docs/DEPLOY.md`, from this repo's deploy note, with the step 9 restart written in. It tells the operator not to copy the generic examples over the box files and not to run `wab relink`.
-- `docs/WATCHDOG.md`, from this repo's watchdog note. Notifications go to the owner through shaliach, who is the bot that runs `wab`.
-- `docs/DECISIONS.md`: the 2026-11-21 product decisions copied from `docs/SPEC.md` and `docs/PLAN.md`, the 2026-11-23 routing change (every inbound chat to the `shaliach` webhook; shaliach is the live `wab` caller), and the 2026-11-23 choice to leave git history as it is. The Hebrew files named in the old spec are not in this tree; the log says so.
+- `docs/WATCHDOG.md`, from this repo's watchdog note. Notifications go to the owner through the bot that runs `wab`.
+- `docs/DECISIONS.md`: the 2026-11-21 product decisions copied from `docs/SPEC.md` and `docs/PLAN.md`, the 2026-11-23 routing change (every inbound chat to the one live webhook; that bot is the live `wab` caller), and the 2026-11-23 choice to leave git history as it is. The Hebrew files named in the old spec are not in this tree; the log says so.
 - `README.md`: this repo is the box deployment of `ZeMeny/whatsapp-bridge`. It names the code repo and points at the three docs.
 - `.gitignore`: the same ignore rules as the code repo.
 
@@ -89,7 +89,7 @@ New dependencies: none.
 
 **Acceptance.** Spec: personal config, routing, runbook, watchdog note, and decisions log live in the private repo, and secrets never do.
 
-### Step 7 — Scrub this repo
+### [x] Step 7 — Scrub this repo
 
 **Scope.** After the step 6 confirmation, remove personal identifiers from the current tree. Placeholders, from the spec: account `main`, phone `+972500000000`, `session_dir: accounts/main/auth`, webhook and token key `assistant`, URL `https://example.invalid/webhook/assistant`, geoname id `0` with a comment to set a city, timezone `UTC`, empty chats and empty aliases. Tests that need a second webhook use `notes`. Hebcal fixtures use `Example City` and a made-up geoname id; candle and havdalah timestamps stay so the window tests still assert the same instants. `Asia/Jerusalem` may remain only inside a test that passes that zone in on purpose.
 
@@ -105,9 +105,9 @@ Rewrite `docs/SPEC.md` and `docs/PLAN.md` as the generic product (one session, c
 
 **Acceptance.** Spec: example config and secrets use the placeholders; `docs/DEPLOY.md` and `docs/WATCHDOG.md` are absent; the generic spec, plan, README, and `AGENTS.md` describe the product without a denylist hit.
 
-### Step 8 — Denylist check
+### [x] Step 8 — Denylist check
 
-**Scope.** Add the check from the spec. It runs inside the existing `npm test` CI job. Patterns are the approved list in `docs/SPEC-separation.md` before redaction (`eliezer`, `dama`, `shaliach`, `hamehandes`, `meny`, `netina`, `hagadol`, `family-visit-rotation`, `אליעזר`, `דמא`, `דלוין`, `המהנדס`, `חיה`, `יוסי`, `552597578`, `293788`, `281184`, `Ramat Gan`, `/home/box`). Latin entries are case-insensitive whole words. A `meny` hit inside `ZeMeny` or `meny-ai-skills` is ignored. The phone matches those digits with only spaces, hyphens, or one leading `+` between them. The other entries are substrings. The scan is `git ls-files` except `test/personal-identifiers.denylist.txt`. A tracked `secrets.json`, `creds.json`, or path under `accounts/` fails the test. A hit reports path, line, and pattern id.
+**Scope.** Add the check from the spec. It runs inside the existing `npm test` CI job. Patterns are `test/personal-identifiers.denylist.txt`, copied from the approved list before this redaction. Letters-only entries are case-insensitive whole words. A hit on the repository login inside `ZeMeny` or `meny-ai-skills` is ignored. The phone entry matches its digits with only spaces, hyphens, or one leading `+` between them. The other entries are substrings. The scan is `git ls-files` except that denylist file. A tracked `secrets.json`, `creds.json`, or path under `accounts/` fails the test. A hit reports path, line, and pattern id.
 
 Step 7 has already cleared code, examples, tests, and the product docs. This step copies the approved list into the denylist file and removes every denylist string from `docs/SPEC-separation.md` and from this plan, including the live bot key in steps 6 and 9. Both documents then point at the denylist file for the patterns and at the deploy repo for the restart. One commit contains the file, the test, and that redaction, so the scan is green in the same commit that installs it.
 
@@ -121,19 +121,19 @@ Step 7 has already cleared code, examples, tests, and the product docs. This ste
 
 ### Step 9 — On-box restart
 
-**Scope.** After the implementation PR is merged and the deploy repo has step 6. The live caller is shaliach, via `wab`. One restart. The linked session stays where it is.
+**Scope.** After the implementation PR is merged and the deploy repo has step 6. The live caller runs `wab`. One restart. The linked session stays where it is. The concrete commands are in the deploy repo's runbook.
 
 1. On the box, leave `config.yaml` and `secrets.json` in place. Do not copy `config.example.yaml` or `secrets.example.json` over them.
-2. Confirm `account.session_dir` is the auth directory the process already has open, and confirm the tmux command and the watchdog command export `WAB_DATA_DIR` to that same data directory. Confirm `/home/box/.local/bin/wab` exports that same `WAB_DATA_DIR` before it runs the CLI. shaliach uses that wrapper. `run.sh` does not pass the variable to a separate `wab` process. If the variable is unset, `wab` exits 1 with `WAB_DATA_DIR is required` and does not open a socket.
-3. Count keys in `secrets.json` `api_tokens`. One key: leave it, and leave `api.token_key` unset. More than one key: stop, and set `api.token_key` in the on-box config to the key shaliach's `wab` should present. Do not print the token values into the deploy repo or into chat logs.
+2. Confirm `account.session_dir` is the auth directory the process already has open, and confirm the tmux command and the watchdog command export `WAB_DATA_DIR` to that same data directory. Confirm the `wab` wrapper on the box exports that same `WAB_DATA_DIR` before it runs the CLI. The live caller uses that wrapper. `run.sh` does not pass the variable to a separate `wab` process. If the variable is unset, `wab` exits 1 with `WAB_DATA_DIR is required` and does not open a socket.
+3. Count keys in `secrets.json` `api_tokens`. One key: leave it, and leave `api.token_key` unset. More than one key: stop, and set `api.token_key` in the on-box config to the key the live caller's `wab` should present. Do not print the token values into the deploy repo or into chat logs.
 4. In the code checkout: `git pull`, `npm ci`, `npm run build`. Restart with the same command that sets `WAB_DATA_DIR`. Do not run `wab relink`, `wab qr`, or `wab pair`.
-5. shaliach runs `wab status` and `curl -sS --max-time 10 http://127.0.0.1:8787/health`. Status is connected and health is HTTP 200. The auth directory is the same path and its credential files are still there.
+5. The live caller runs `wab status` and `curl -sS --max-time 10 http://127.0.0.1:8787/health`. Status is connected and health is HTTP 200. The auth directory is the same path and its credential files are still there.
 
 A start that forgot `WAB_DATA_DIR` exits before opening a socket. Fix the command and start again. That exit is not a new link.
 
 **Tests.** None on the box. The rehearsal is steps 2 and 4's tests (marker file, unset data dir, unscoped `wab`, alias).
 
-**Owner verifies.** Health 200, `wab status` connected, auth directory unchanged, no QR file left behind. shaliach is the one who runs `wab`.
+**Owner verifies.** Health 200, `wab status` connected, auth directory unchanged, no QR file left behind. The live caller is the one who runs `wab`.
 
 **Acceptance.** Spec live migration: one restart, no re-link, existing auth directory still used.
 
@@ -148,7 +148,7 @@ A start that forgot `WAB_DATA_DIR` exits before opening a socket. Fix the comman
 | One token works; two tokens without `api.token_key` refuse to start | 1 | `test/config/token.test.ts` |
 | Personal deploy docs gone here; generic spec, plan, README, `AGENTS.md` | 6, 7 | Owner confirms the deploy commit; `examples.test.ts`; denylist scan |
 | Denylist fails the build on a reappearance | 8 | `test/no-personal-identifiers.test.ts` |
-| Live restart without a re-link; shaliach uses `wab` | 9 | Owner: `/health` 200 and `wab status` connected |
+| Live restart without a re-link; the live caller uses `wab` | 9 | Owner: `/health` 200 and `wab status` connected |
 
 ## Risks
 
@@ -167,13 +167,12 @@ Before the box pull: revert is dropping the implementation PR. After the box is 
 
 ## Decisions
 
-- 2026-11-23 — Meny approved the separation spec (Gate A, PR #10).
+- 2026-11-23 — The owner approved the separation spec (Gate A, PR #10).
 - 2026-11-23 — Git history stays as it is. No rewrite and no fresh code repository.
 - 2026-11-23 — One implementation PR in this repo, one commit per step, matching the earlier decision that a multi-stage change lands on one branch. The deploy repo is a separate review because it is a separate repository.
-- 2026-11-23 — The live `wab` caller is shaliach. The upgrade does not rename the on-box account id or the single API token key.
+- 2026-11-23 — The live `wab` caller is the bot recorded in the deploy repo. The upgrade does not rename the on-box account id or the single API token key.
 
 ## Notes / next session
 
-- Stop here for Gate B. The next session implements only after Meny approves this plan.
-- First action after approval: steps 1–5 on one branch. Open the implementation PR when those tests are green, and wait for the owner to create `ZeMeny/whatsapp-bridge-deploy` before step 7.
+- Steps 1–8 are done. Step 9 is the owner's restart, after this PR is merged, using the runbook in the deploy repo.
 - Do not deploy, do not restart the box, and do not link WhatsApp from CI.

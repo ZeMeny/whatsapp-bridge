@@ -1,8 +1,9 @@
 # SPEC: Separate the generic bridge from the personal deployment
 
-> Status: **Approved at Gate A on 2026-11-23 (PR #10).** Plan: [PLAN-separation.md](PLAN-separation.md), awaiting Gate B. No code until that plan is approved.
+> Status: **Approved at Gate A on 2026-11-23 (PR #10).** Plan: [PLAN-separation.md](PLAN-separation.md), approved at Gate B the same day. The identifier list now lives in `test/personal-identifiers.denylist.txt`.
 > Written: 2026-11-23.
-> Updated: 2026-11-23 — Meny approved this spec (Gate A) and decided git history stays as it is.
+> Updated: 2026-11-23 — the owner approved this spec (Gate A) and decided git history stays as it is.
+> Updated: 2026-11-23 — the identifier strings were removed from this document. The denylist file is the only copy.
 > The approved product spec remains [SPEC.md](SPEC.md) (Gate A and Gate B, 2026-11-21) until this change is implemented.
 
 ## Goal
@@ -14,10 +15,10 @@ The owner's live deployment moves to a new private repo, `ZeMeny/whatsapp-bridge
 ## Constraints
 
 - Behavior already approved on 2026-11-21 stays: one session, Baileys behind `WhatsAppClient`, localhost only, one API token, routing and Shabbat location taken from config, secrets outside git, no message text or secrets in logs.
-- The live auth directory must stay the directory the process opens. In this repo, `main.ts`, `scripts/run.sh`, `src/sessions/baileys.ts`, and `config.example.yaml` all use `accounts/eliezer/auth` under the data dir. `relink` already deletes `account.session_dir`. The socket must use that same config field. The box copy of the config started from the example; the operator confirms, before restart, that on-box `session_dir` is still the linked session.
+- The live auth directory must stay the directory the process opens. Before this change, `main.ts`, `scripts/run.sh`, `src/sessions/baileys.ts`, and `config.example.yaml` all derived the auth path from the historical account name under the data dir. `relink` already deletes `account.session_dir`. The socket must use that same config field. The box copy of the config started from the example; the operator confirms, before restart, that on-box `session_dir` is still the linked session.
 - The upgrade must not copy `config.example.yaml` or `secrets.example.json` over the files on the box, and must not create a second account directory.
 - Personal documents are removed from this repo only after the owner confirms the private repo has them. This change does not create that repo.
-- Git history stays as it is. Meny decided that on 2026-11-23 (Gate A, PR #10): no rewrite and no fresh repository. Cleaning the current tree does not depend on rewriting old commits.
+- Git history stays as it is. The owner decided that on 2026-11-23 (Gate A, PR #10): no rewrite and no fresh repository. Cleaning the current tree does not depend on rewriting old commits.
 - The production routing change of 2026-11-23 (every inbound chat delivered to one webhook) is a deployment fact. It is recorded in the private repo. It is not a behavior of this codebase.
 
 ## What generic means
@@ -35,11 +36,11 @@ Account name, webhook names, the API token key, the data directory, the auth dir
 | Timezone in the example | `UTC` |
 | Example chat / alias | omitted (empty list and empty map) |
 
-`WAB_DATA_DIR` is required. `src/main.ts`, `scripts/run.sh`, and `wab` exit with `WAB_DATA_DIR is required` when it is unset. They do not fall back to `/home/box/.whatsapp-bridge`, and `run.sh` does not `mkdir` an account auth path. The service start command exports the variable. A separate `wab` process does not inherit it from `run.sh`. The process that runs `wab`, including a shell wrapper, exports the same value. The deploy runbook names that wrapper.
+`WAB_DATA_DIR` is required. `src/main.ts`, `scripts/run.sh`, and `wab` exit with `WAB_DATA_DIR is required` when it is unset. They do not fall back to a personal home-directory path, and `run.sh` does not `mkdir` an account auth path. The service start command exports the variable. A separate `wab` process does not inherit it from `run.sh`. The process that runs `wab`, including a shell wrapper, exports the same value. The deploy runbook names that wrapper.
 
 A Hebcal `User-Agent` identifies the program (`whatsapp-bridge/<version>`) and does not include the GitHub login.
 
-The forbidden strings are the denylist in the acceptance criteria. They do not appear in code, examples, docs, tests, or fixtures except in that list, and later only in the denylist file. `ZeMeny` and `meny-ai-skills` may appear as the names of this GitHub user and the skills repo.
+The forbidden strings are the patterns in `test/personal-identifiers.denylist.txt`. They do not appear in code, examples, docs, tests, or fixtures except in that file. `ZeMeny` and `meny-ai-skills` may appear as the names of this GitHub user and the skills repo.
 
 Tests that need two webhook keys use `assistant` and `notes`. Shabbat tests keep using a fixed feed; fixture locations are synthetic (`Example City`, a made-up geoname id). `Asia/Jerusalem` may appear in a test that asserts timezone behavior. It is not a default in the example config.
 
@@ -47,9 +48,9 @@ Tests that need two webhook keys use `assistant` and `notes`. Shabbat tests keep
 
 Verified against the tree on 2026-11-23. The HTTP server already takes the path account from `config.account.name`. The CLI, the token schema, the socket path, and `reply_hint` do not.
 
-1. **HTTP paths.** Canonical routes have no account segment: `/health`, `/v1/accounts`, `/v1/chats`, `/v1/messages`, `/v1/send`, `/v1/outbox`, `/v1/outbox/:id`, `/v1/read`, `/v1/media/download`, `/v1/qr`, `/v1/pair`, `/v1/relink`. `wab` calls those paths. For this release the server also serves the same handlers at `/v1/<config.account.name>/...`, so a caller still using the old path keeps working while the live account name is unchanged. The alias reads the name from config. The code contains no `eliezer` path.
+1. **HTTP paths.** Canonical routes have no account segment: `/health`, `/v1/accounts`, `/v1/chats`, `/v1/messages`, `/v1/send`, `/v1/outbox`, `/v1/outbox/:id`, `/v1/read`, `/v1/media/download`, `/v1/qr`, `/v1/pair`, `/v1/relink`. `wab` calls those paths. For this release the server also serves the same handlers at `/v1/<config.account.name>/...`, so a caller still using the old path keeps working while the live account name is unchanged. The alias reads the name from config. The code contains no historical account name in a path.
 2. **API token.** `api_tokens` is a map of names to strings. The process uses `api.token_key` when that config field is set. When the field is absent and the map has exactly one entry, it uses that entry. The live `secrets.json` has one entry, so it does not need an edit. The example key is `assistant`. Startup fails with a clear error when the map is empty, when the selected key is missing, or when more than one key exists and `api.token_key` is absent.
-3. **Auth and QR.** The socket, QR file, and `relink` all use `account.session_dir`. The QR file is `qr.png` next to the auth directory (`accounts/eliezer/qr.png` on the box for as long as `session_dir` stays `accounts/eliezer/auth`). `account.name` is a label in the database and in payloads. Changing it is not part of this upgrade.
+3. **Auth and QR.** The socket, QR file, and `relink` all use `account.session_dir`. The QR file is `qr.png` next to the auth directory. On the box that stays the directory the process already has open, for as long as `session_dir` is left unchanged. `account.name` is a label in the database and in payloads. Changing it is not part of this upgrade.
 4. **`reply_hint`.** The default text is the command only: `wab send --chat {chat} --reply-to {id} --text "..."`. An optional config string `webhook.reply_hint` may replace it. The placeholders are `{chat}` and `{id}`. `{reply_to}` is replaced with the same id. A personal sentence, if still wanted, is set in the deploy repo's config.
 5. **Ingest.** The stored account id is the config account name passed by the caller. The function has no default account name.
 6. **Data directory.** Required `WAB_DATA_DIR`, as above. `run.sh` still takes the lock, writes the pid file, and restarts the process.
@@ -85,7 +86,7 @@ Never committed, in either repo: `secrets.json`, API tokens, webhook URLs and se
 
 Commits already on `main` contain the personal names, the phone number, the group name, and the city. New commits are clean.
 
-**Decided by Meny on 2026-11-23 (Gate A, PR #10): leave history as is.** No `git filter-repo`, no force-push, no fresh repository. Old blobs stay reachable from current history. This repo is already private.
+**Decided by the owner on 2026-11-23 (Gate A, PR #10): leave history as is.** No `git filter-repo`, no force-push, no fresh repository. Old blobs stay reachable from current history. This repo is already private.
 
 The options that were declined:
 
@@ -111,40 +112,16 @@ The options that were declined:
 
 ### Personal-identifier check
 
-A vitest test, run by the existing `npm test` CI job, reads `test/personal-identifiers.denylist.txt` and scans every path from `git ls-files` except that file.
+A vitest test, run by the existing `npm test` CI job, reads [`test/personal-identifiers.denylist.txt`](../test/personal-identifiers.denylist.txt) and scans every path from `git ls-files` except that file. That file is the only copy of the patterns. This document does not repeat them.
 
-- Latin entries match case-insensitively, as whole words (`eliezer` does not match a longer token).
-- A `meny` hit is ignored when the matched characters are inside `ZeMeny` or `meny-ai-skills`.
-- The phone entry matches the digits `552597578` with only spaces, hyphens, or one leading `+` between them.
-- Hebrew entries and `/home/box`, `Ramat Gan`, `293788`, `281184`, and `family-visit-rotation` match as substrings.
+- A letters-only entry matches case-insensitively, as a whole word. It does not match a longer token.
+- A hit on the repository login is ignored when the matched characters sit inside `ZeMeny` or `meny-ai-skills`.
+- The phone entry, marked in the file, matches its digits with only spaces, hyphens, or one leading `+` between them.
+- Every other entry matches as a substring.
 - A hit fails the test and is reported with the path, line, and pattern id.
 - The same test fails if a tracked path is `secrets.json`, `creds.json`, or anything under `accounts/`.
 
-The approved list, one pattern per line, with `#` comments allowed in the file:
-
-```
-eliezer
-dama
-shaliach
-hamehandes
-meny
-netina
-hagadol
-family-visit-rotation
-אליעזר
-דמא
-דלוין
-המהנדס
-חיה
-יוסי
-552597578
-293788
-281184
-Ramat Gan
-/home/box
-```
-
-When the check is added, this list is copied into the denylist file. Every denylist string is then removed from this document (the fenced list, the path examples, and the migration notes) and from the rest of the tree. This document keeps a pointer to the file. After that, a scan finds these strings only in the denylist file. Adding a pattern later means editing that file. The redaction is part of meeting the check, and it does not change the decisions above.
+Adding a pattern later means editing that file. Removing the strings from this document and from the plan is part of meeting the check, and it does not change the decisions above.
 
 Places checked on 2026-11-23 that the implementation has to clean, beyond the files named in the request: `scripts/run.sh` (default data dir and `mkdir` of the personal auth path), `package.json` description, `src/shabbat/hebcal.ts` user-agent, `src/bridge.ts` (token lookup and QR path built from the account name), and the Hebcal fixtures `test/fixtures/hebcal/november-2026.json`, `pesach-5787.json`, and `rosh-hashana-5788.json`.
 
@@ -160,4 +137,4 @@ Places checked on 2026-11-23 that the implementation has to clean, beyond the fi
 
 ## Open questions
 
-None. Git history was the only open question; Meny closed it on 2026-11-23 by leaving history as it is.
+None. Git history was the only open question; the owner closed it on 2026-11-23 by leaving history as it is.
