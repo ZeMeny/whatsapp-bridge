@@ -6,7 +6,7 @@
 > Updated: 2026-11-21, 20:54 — Meny approved the SPEC (Gate A), including the 30-minute watchdog.
 > Updated: 2026-11-21, 21:03 — Meny approved the PLAN (Gate B). Documents translated to English; Hebrew originals kept as `SPEC.he.md` and `PLAN.he.md`.
 >
-> **Awaiting Gate A (2026-11-23):** [Generic repository / personal deployment split](SPEC-separation.md). The product spec below stays as approved on 2026-11-21 until that change is approved and implemented.
+> **Gate A approved 2026-11-23. Awaiting Gate B:** [spec](SPEC-separation.md), [plan](PLAN-separation.md). The product spec below stays as approved on 2026-11-21 until that change is implemented.
 
 ## Goal
 Today the bots rely on WhatsApp Web in a browser and on screen scanning. That is expensive in tokens, slow, and does not allow a fluid conversation.

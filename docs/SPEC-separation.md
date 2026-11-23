@@ -1,8 +1,9 @@
 # SPEC: Separate the generic bridge from the personal deployment
 
-> Status: **Awaiting Gate A.** No plan and no code until the owner approves this document. Do not merge the PR that adds it.
+> Status: **Approved at Gate A on 2026-11-23 (PR #10).** Plan: [PLAN-separation.md](PLAN-separation.md), awaiting Gate B. No code until that plan is approved.
 > Written: 2026-11-23.
-> The approved product spec remains [SPEC.md](SPEC.md) (Gate A and Gate B, 2026-11-21) until this change is approved and implemented.
+> Updated: 2026-11-23 — Meny approved this spec (Gate A) and decided git history stays as it is.
+> The approved product spec remains [SPEC.md](SPEC.md) (Gate A and Gate B, 2026-11-21) until this change is implemented.
 
 ## Goal
 
@@ -16,7 +17,7 @@ The owner's live deployment moves to a new private repo, `ZeMeny/whatsapp-bridge
 - The live auth directory must stay the directory the process opens. In this repo, `main.ts`, `scripts/run.sh`, `src/sessions/baileys.ts`, and `config.example.yaml` all use `accounts/eliezer/auth` under the data dir. `relink` already deletes `account.session_dir`. The socket must use that same config field. The box copy of the config started from the example; the operator confirms, before restart, that on-box `session_dir` is still the linked session.
 - The upgrade must not copy `config.example.yaml` or `secrets.example.json` over the files on the box, and must not create a second account directory.
 - Personal documents are removed from this repo only after the owner confirms the private repo has them. This change does not create that repo.
-- Git history is untouched until the owner answers the open question below. Cleaning the current tree does not depend on that answer.
+- Git history stays as it is. Meny decided that on 2026-11-23 (Gate A, PR #10): no rewrite and no fresh repository. Cleaning the current tree does not depend on rewriting old commits.
 - The production routing change of 2026-11-23 (every inbound chat delivered to one webhook) is a deployment fact. It is recorded in the private repo. It is not a behavior of this codebase.
 
 ## What generic means
@@ -82,11 +83,14 @@ Never committed, in either repo: `secrets.json`, API tokens, webhook URLs and se
 
 ## Git history
 
-Commits already on `main` contain the personal names, the phone number, the group name, and the city. This change does not rewrite or filter them. The owner chooses later:
+Commits already on `main` contain the personal names, the phone number, the group name, and the city. New commits are clean.
 
-- **Leave as is.** This repo is already private. Old commits stay, so the personal details remain in history. New commits are clean. No force-push.
-- **Rewrite history.** Filter the branch (for example `git filter-repo`) and force-push `main`. Existing clones, open PRs, and any pinned SHAs break. The objects remain on GitHub until garbage collection and any fork or mirror is gone.
-- **Fresh repo.** Create a new repository with one clean commit of the generic tree. Archive or delete this one. Links to old PRs and SHAs stop working.
+**Decided by Meny on 2026-11-23 (Gate A, PR #10): leave history as is.** No `git filter-repo`, no force-push, no fresh repository. Old blobs stay reachable from current history. This repo is already private.
+
+The options that were declined:
+
+- **Rewrite history.** Filtering `main` and force-pushing it would break existing clones, open PRs, and pinned SHAs. The objects would remain on GitHub until garbage collection, and on any fork or mirror.
+- **Fresh repo.** A new repository with one clean commit would drop links to old PRs and SHAs.
 
 ## Options considered
 
@@ -146,7 +150,7 @@ Places checked on 2026-11-23 that the implementation has to clean, beyond the fi
 
 ## Out of scope
 
-- A plan, code, tests, or the denylist check in the PR that adds this spec.
+- Code, tests, and the denylist check, until the Gate B plan is approved. The plan itself is [PLAN-separation.md](PLAN-separation.md).
 - Creating the private GitHub repo, deploying to the box, or restarting the live process.
 - Rewriting or filtering git history.
 - A second WhatsApp account, a new auth format, or a re-link.
@@ -156,4 +160,4 @@ Places checked on 2026-11-23 that the implementation has to clean, beyond the fi
 
 ## Open questions
 
-- Git history: leave it as is, rewrite it, or start a fresh repository? No option is chosen here.
+None. Git history was the only open question; Meny closed it on 2026-11-23 by leaving history as it is.

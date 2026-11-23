@@ -1,5 +1,7 @@
 # PLAN: WhatsApp Bridge
 
+> **Awaiting Gate B (2026-11-23):** [Generic repository / personal deployment split](PLAN-separation.md). The product plan below stays as approved on 2026-11-21.
+
 Spec: `SPEC.md` | Branch: the `ZeMeny/whatsapp-bridge` repo has not been created yet; after it is created, each stage on a `feat/0N-…` branch and a separate PR | Status: **Approved at Gate B on 2026-11-21, 21:03 (Israel time).**
 
 No code before Gate B approval. After approval, code will be written by Cursor cloud agents in the private repo, one PR per stage, an independent review for each PR, and Meny merges. Do not merge without Meny's approval, and do not skip a stage.
