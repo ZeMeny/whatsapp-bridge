@@ -890,6 +890,10 @@ describe("BaileysWhatsAppClient", () => {
         return socket;
       },
     });
+    const notices: AccountNotice[] = [];
+    const states: string[] = [];
+    client.onAccount((notice) => notices.push(notice));
+    client.on("connection", (update) => states.push(update.state));
 
     await client.connect();
     const pending = client.requestPairingCode("+972500000000");
@@ -927,6 +931,10 @@ describe("BaileysWhatsAppClient", () => {
     sockets.at(-1)?.emitConnection({ connection: "open" });
     await flush();
     expect(client.getState()).toBe("connected");
+    expect(states.slice(-2)).toEqual(["connecting", "connected"]);
+    expect(notices.filter((notice) => notice.type === "account.connected")).toEqual([
+      { type: "account.connected" },
+    ]);
     expect(saved.me).toEqual(pairedMe);
     expect(saved.registered).toBe(true);
   });
