@@ -2,12 +2,15 @@
 # Restart loop for the box. There is no systemd. Run this inside tmux session "wab".
 # A second start exits without launching another process. The lock is released when this shell exits.
 set -eu
+if [ -z "${WAB_DATA_DIR:-}" ]; then
+  echo "WAB_DATA_DIR is required" >&2
+  exit 1
+fi
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
-DATA_DIR=${WAB_DATA_DIR:-/home/box/.whatsapp-bridge}
+DATA_DIR=$WAB_DATA_DIR
 mkdir -p "$DATA_DIR"
-mkdir -p "$DATA_DIR/accounts/eliezer/auth"
-chmod 700 "$DATA_DIR" "$DATA_DIR/accounts" "$DATA_DIR/accounts/eliezer" "$DATA_DIR/accounts/eliezer/auth" 2>/dev/null || true
+chmod 700 "$DATA_DIR" 2>/dev/null || true
 LOCK="$DATA_DIR/bridge.lock"
 PIDFILE="$DATA_DIR/bridge.pid"
 DELAY=${WAB_RESTART_DELAY:-5}

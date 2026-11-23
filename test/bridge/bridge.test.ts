@@ -419,6 +419,21 @@ describe("localhost API and CLI", () => {
     ).rejects.toThrow(/mode 600/);
   });
 
+  it("exits when WAB_DATA_DIR is unset", async () => {
+    const { runCli } = await import("../../src/cli/wab.js");
+    const errors: string[] = [];
+    const code = await runCli(
+      ["status"],
+      {},
+      {
+        stdout: () => undefined,
+        stderr: (text) => errors.push(text),
+      },
+    );
+    expect(code).not.toBe(0);
+    expect(errors.join("")).toContain("WAB_DATA_DIR is required");
+  });
+
   it("prints status and a QR path, and an ambiguous CLI send does not send", async () => {
     const { bridge, client, clock, dir } = await start();
     const { runCli } = await import("../../src/cli/wab.js");

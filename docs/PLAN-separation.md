@@ -20,7 +20,7 @@ New dependencies: none.
 
 **Acceptance.** Spec: a single `api_tokens` entry with no `api.token_key` authenticates; two entries without `api.token_key` refuse to start.
 
-### Step 2 — Auth path and required data directory
+### [x] Step 2 — Auth path and required data directory
 
 **Scope.** Load `config.yaml` before opening the socket. The socket, the QR file, and `relink` use `account.session_dir`. The QR file is `qr.png` beside that auth directory. Delete the personal default paths in `src/sessions/baileys.ts`. `src/main.ts`, `scripts/run.sh`, and `wab` exit non-zero when `WAB_DATA_DIR` is unset, and they do not create a data directory or an account auth directory. `run.sh` still takes the lock, writes the pid file, and restarts the child.
 

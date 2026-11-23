@@ -91,11 +91,6 @@ export function linkSocketConfig(purpose: LinkPurpose): {
   return { browser: BAILEYS_BROWSER };
 }
 
-/** Auth directory on the box. Tests pass their own directory. */
-export const DEFAULT_AUTH_DIR = "/home/box/.whatsapp-bridge/accounts/eliezer/auth";
-/** QR PNG on the box. Deleted after a successful scan. */
-export const DEFAULT_QR_PNG_PATH = "/home/box/.whatsapp-bridge/accounts/eliezer/qr.png";
-
 const MEDIA_CACHE_LIMIT = 500;
 const WRAPPERS = [
   "ephemeralMessage",

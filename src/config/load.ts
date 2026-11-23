@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 
@@ -84,6 +84,15 @@ export function loadConfig(dataDir: string): AppConfig {
 
 export function parseConfig(source: string): AppConfig {
   return configSchema.parse(parse(source));
+}
+
+/** Auth directory from config, and the QR file beside it. Does not create either path. */
+export function runtimePaths(
+  dataDir: string,
+  sessionDir: string,
+): { authDir: string; qrPngPath: string } {
+  const authDir = resolve(dataDir, sessionDir);
+  return { authDir, qrPngPath: join(dirname(authDir), "qr.png") };
 }
 
 export function loadSecrets(dataDir: string): Secrets {

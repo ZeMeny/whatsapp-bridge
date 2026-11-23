@@ -13,6 +13,7 @@ import {
   loadConfig,
   loadSecrets,
   resolveApiToken,
+  runtimePaths,
   type AppConfig,
 } from "./config/load.js";
 import { createBridgeLogger } from "./log.js";
@@ -69,7 +70,7 @@ export class Bridge {
     private readonly apiToken: string,
   ) {
     this.startedAt = clock.now();
-    this.qrPath = join(dataDir, "accounts", config.account.name, "qr.png");
+    this.qrPath = runtimePaths(dataDir, config.account.session_dir).qrPngPath;
     this.qr = new QrWindow(this.qrPath, QR_WINDOW_MS, (notice) => {
       this.dispatcher.deliver(config.routing.default, accountBody(config.account.name, notice));
     });
@@ -305,7 +306,7 @@ export class Bridge {
   }
 
   async relink(): Promise<void> {
-    const authDir = join(this.dataDir, this.config.account.session_dir);
+    const authDir = runtimePaths(this.dataDir, this.config.account.session_dir).authDir;
     await rm(authDir, { recursive: true, force: true });
     await deleteQrPng(this.qrPath);
     this.qr.reset();

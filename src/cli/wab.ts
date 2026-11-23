@@ -30,7 +30,11 @@ export async function runCli(
       return 1;
     }
   }
-  const dataDir = env.WAB_DATA_DIR ?? "/home/box/.whatsapp-bridge";
+  const dataDir = env.WAB_DATA_DIR;
+  if (!dataDir) {
+    io.stderr("WAB_DATA_DIR is required\n");
+    return 1;
+  }
   const base = env.WAB_API ?? "http://127.0.0.1:8787";
   let token: string;
   try {
