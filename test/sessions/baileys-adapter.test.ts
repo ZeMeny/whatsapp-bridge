@@ -288,7 +288,12 @@ describe("BaileysWhatsAppClient", () => {
     await vi.waitFor(async () => {
       await expect(stat(qrPath)).rejects.toThrow();
     });
-    expect(notices.map((notice) => notice.type)).toEqual(["account.qr_ready", "account.connected"]);
+    await vi.waitFor(() =>
+      expect(notices.map((notice) => notice.type)).toEqual([
+        "account.qr_ready",
+        "account.connected",
+      ]),
+    );
   });
 
   it("maps loggedOut to needs_relink and does not keep reconnecting on a second logout", async () => {

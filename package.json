@@ -2,7 +2,7 @@
   "name": "whatsapp-bridge",
   "version": "0.1.0",
   "private": true,
-  "description": "Local WhatsApp bridge: one session, config-driven webhooks, and a localhost API.",
+  "description": "Local WhatsApp bridge that stores messages and wakes a configured webhook.",
   "type": "module",
   "engines": {
     "node": ">=24"

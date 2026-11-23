@@ -2,8 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parseConfig, parseSecrets } from "../../src/config/load.js";
 
-describe("example files", () => {
-  it("parses the placeholder account, phone, webhook, and city id", () => {
+describe("committed examples", () => {
+  it("uses placeholder account, phone, webhook, and city id", () => {
     const config = parseConfig(
       readFileSync(new URL("../../config.example.yaml", import.meta.url), "utf8"),
     );
@@ -20,6 +20,6 @@ describe("example files", () => {
     expect(config.chat_aliases).toEqual({});
     expect(Object.keys(secrets.webhooks)).toEqual(["assistant"]);
     expect(secrets.webhooks.assistant?.url).toBe("https://example.invalid/webhook/assistant");
-    expect(Object.keys(secrets.api_tokens)).toEqual(["assistant"]);
+    expect(secrets.api_tokens.assistant).toBe("replace-me");
   });
 });

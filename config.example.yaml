@@ -1,6 +1,6 @@
-# Example config. Copy to the data directory and set real values there.
+# Example config. Copy it to the data directory and edit it. No secrets.
 # Set shabbat.source.geonameid to a real city id before use.
-# Secrets live in secrets.json, mode 600, outside git.
+# Webhook URLs and the API token stay in secrets.json, mode 600, outside git.
 api: { host: 127.0.0.1, port: 8787 }
 timezone: UTC
 account:

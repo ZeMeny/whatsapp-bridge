@@ -1,14 +1,21 @@
 # whatsapp-bridge
 
-Local WhatsApp bridge. One linked session, SQLite, config-driven webhooks, a Shabbat and Yom Tov hold, and a localhost HTTP API with the `wab` CLI.
+Local WhatsApp bridge. It links one WhatsApp account, stores messages in SQLite, and wakes a configured webhook. Sends wait out Shabbat and Yom Tov, then go out on their own. The HTTP API and the `wab` command listen on `127.0.0.1` only.
 
-The service stores messages and wakes the webhook named in config. Sends wait out the quiet window, then go out on their own. The HTTP API and `wab` listen on `127.0.0.1` only.
+Set `WAB_DATA_DIR` to the data directory before starting the process or `wab`. If it is unset, both exit and do not create a directory. Copy [config.example.yaml](config.example.yaml) and [secrets.example.json](secrets.example.json) into that directory and replace the placeholders. The real `secrets.json` stays out of git and must be mode `600`.
 
 Tests use an in-memory client and a fixed Hebcal feed. CI does not connect to WhatsApp.
 
-`WAB_DATA_DIR` is required. The example account is `main`, the example phone is `+972500000000`, and the example webhook key is `assistant`. `wab qr` and `wab pair` link a device. `wab relink --confirm` starts pairing over.
+The example account is `main`, the example phone is `+972500000000`, and the example webhook key is `assistant`.
 
-Deployment-specific notes live in a separate private repo.
+## Pairing
+
+1. `wab qr` prints the PNG path. The file sits beside the auth directory named by `account.session_dir`, refreshes about every 20 seconds, and is removed when the session connects.
+2. On the phone: WhatsApp, Settings, Linked devices, Link a device. Scan the PNG.
+3. If a QR is awkward, run `wab pair` and enter the 8-character code on the phone: Link a device, then link with a phone number.
+4. A code that is not scanned within 5 minutes stops until `wab relink --confirm`.
+
+Do not run a live link from CI. Deployment-specific notes live in a separate private repo.
 
 ## Verify
 
@@ -22,4 +29,4 @@ npm run typecheck
 npm run build
 ```
 
-Approved spec and plan: [docs/SPEC.md](docs/SPEC.md), [docs/PLAN.md](docs/PLAN.md).
+Product spec and plan: [docs/SPEC.md](docs/SPEC.md), [docs/PLAN.md](docs/PLAN.md). The separation from a personal deployment is [docs/SPEC-separation.md](docs/SPEC-separation.md) and [docs/PLAN-separation.md](docs/PLAN-separation.md).

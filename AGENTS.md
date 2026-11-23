@@ -2,7 +2,7 @@
 
 ## Project overview
 
-whatsapp-bridge is a local Node service. It links one WhatsApp account, stores messages, and wakes a webhook named in config. One API token can send. Stages 0–7 are implemented. Tests use an in-memory WhatsApp client and a fixed Hebcal feed. CI does not connect to WhatsApp. The approved spec and plan are in `docs/SPEC.md` and `docs/PLAN.md`. Deployment-specific notes live in a separate private repo.
+whatsapp-bridge is a local Node service. It links one WhatsApp account, stores messages, and wakes the webhook named in config. One API token can send. Stages 0–7 are implemented. Tests use an in-memory WhatsApp client and a fixed Hebcal feed. CI does not connect to WhatsApp. The product spec and plan are in `docs/SPEC.md` and `docs/PLAN.md`. The separation from a personal deployment is in `docs/SPEC-separation.md` and `docs/PLAN-separation.md`. Deployment-specific notes live in a separate private repo.
 
 ## Build & test
 
@@ -48,6 +48,6 @@ npm run typecheck
 
 - Commit secrets, tokens, session or auth state, the database, or media
 - Add dependencies without noting why in the PR
-- Connect to WhatsApp from CI, or commit secrets, a session, or a live deployment runbook in this repo
+- Connect to WhatsApp from CI, deploy from this repo, or commit a session or a live deployment runbook here
 - Skip a plan stage, or merge without the owner's approval
 - Log message text or secrets
