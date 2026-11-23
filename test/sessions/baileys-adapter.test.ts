@@ -185,8 +185,8 @@ function message(overrides: Partial<AdapterMessage> = {}): AdapterMessage {
       participantAlt: "972501234567@s.whatsapp.net",
     },
     messageTimestamp: 1_763_802_880,
-    pushName: "Chaya",
-    message: { conversation: "Can I swap with Yossi this week?" },
+    pushName: "Ada",
+    message: { conversation: "Can I swap with Sam this week?" },
     ...overrides,
   };
 }
@@ -463,7 +463,7 @@ describe("BaileysWhatsAppClient", () => {
           key: { ...message().key, id: "quoted" },
           message: {
             extendedTextMessage: {
-              text: "Can I swap with Yossi this week?",
+              text: "Can I swap with Sam this week?",
               contextInfo: {
                 stanzaId: "3EB0FFEE",
                 participant: "972500000000@s.whatsapp.net",
@@ -565,8 +565,8 @@ describe("BaileysWhatsAppClient", () => {
       timestamp: iso,
       fromMe: false,
       kind: "message",
-      sender: { id: "1234567890@lid", phone: "+972501234567", name: "Chaya" },
-      text: "Can I swap with Yossi this week?",
+      sender: { id: "1234567890@lid", phone: "+972501234567", name: "Ada" },
+      text: "Can I swap with Sam this week?",
     });
     expect(delivered[1]?.quoted).toEqual({ id: "3EB0FFEE", fromMe: true, text: "Reminder" });
     expect(delivered[1]?.mentions).toEqual(["972500000000@s.whatsapp.net"]);

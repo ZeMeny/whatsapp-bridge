@@ -1,4 +1,5 @@
 # Example config. Copy it to the data directory and edit it. No secrets.
+# Set shabbat.source.geonameid to a real city id before use.
 # Webhook URLs and the API token stay in secrets.json, mode 600, outside git.
 api: { host: 127.0.0.1, port: 8787 }
 timezone: UTC
@@ -11,7 +12,7 @@ shabbat:
   source:
     provider: hebcal
     calendar_url: "https://www.hebcal.com/hebcal"
-    geonameid: 0 # replace with your city's geonameid
+    geonameid: 0 # set a real city id
     israel: true # i=on, one-day yom tov (except Rosh Hashanah)
     havdalah: tzeit # M=on, nightfall
   start_time: "12:00" # Friday, and erev yom tov

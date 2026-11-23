@@ -24,7 +24,7 @@ import {
 afterEach(cleanupDirs);
 
 const GROUP = "120363012345678901@g.us";
-const GROUP_NAME = "Example group";
+const GROUP_NAME = "Example Group";
 
 class LateGroupsSocket implements AdapterSocket {
   readonly sent: AdapterSendInput[] = [];
@@ -105,7 +105,7 @@ function groupMessage(id: string): AdapterMessage {
       participantAlt: "972501234567@s.whatsapp.net",
     },
     messageTimestamp: 1_763_802_880,
-    pushName: "Chaya",
+    pushName: "Ada",
     message: { conversation: id },
   };
 }
@@ -114,7 +114,7 @@ function privateMessage(id: string): AdapterMessage {
   return {
     key: { remoteJid: "972501234567@s.whatsapp.net", fromMe: false, id },
     messageTimestamp: 1_763_802_880,
-    pushName: "Chaya",
+    pushName: "Ada",
     message: { conversation: id },
   };
 }
@@ -145,7 +145,7 @@ async function start(socket: LateGroupsSocket, existingDir?: string) {
 }
 
 describe("group names after the socket opens", () => {
-  it("writes the directory and wakes the routed bot only once the socket is open", async () => {
+  it("writes the directory and wakes the routed webhook only once the socket is open", async () => {
     const socket = new LateGroupsSocket();
     const { dir, bridge, clock, posts, client } = await start(socket);
     const directoryPath = join(dir, "chat-directory.json");
@@ -161,9 +161,9 @@ describe("group names after the socket opens", () => {
     socket.emitUpsert({ type: "notify", messages: [groupMessage("group-after-open")] });
     clock.advance(20_000);
     await settle();
-    const routed = posts.filter((post) => post.url.includes("/notes"));
-    expect(routed).toHaveLength(1);
-    const payload = messagesPayloadSchema.parse(JSON.parse(routed[0]?.body ?? "{}"));
+    const notesPosts = posts.filter((post) => post.url.includes("/notes"));
+    expect(notesPosts).toHaveLength(1);
+    const payload = messagesPayloadSchema.parse(JSON.parse(notesPosts[0]?.body ?? "{}"));
     expect(payload.routed_to).toBe("notes");
     expect(payload.chats[0]?.chat_name).toBe(GROUP_NAME);
     await bridge.close();
@@ -186,15 +186,15 @@ describe("group names after the socket opens", () => {
     socket.emitUpsert({ type: "notify", messages: [groupMessage("group-after-retry")] });
     clock.advance(20_000);
     await settle();
-    const routed = posts.filter((post) => post.url.includes("/notes"));
-    expect(routed).toHaveLength(1);
-    expect(messagesPayloadSchema.parse(JSON.parse(routed[0]?.body ?? "{}")).routed_to).toBe(
+    const notesPosts = posts.filter((post) => post.url.includes("/notes"));
+    expect(notesPosts).toHaveLength(1);
+    expect(messagesPayloadSchema.parse(JSON.parse(notesPosts[0]?.body ?? "{}")).routed_to).toBe(
       "notes",
     );
     await bridge.close();
   });
 
-  it("routes a group notify that arrives while listGroups is still in flight to the routed bot", async () => {
+  it("routes a group notify that arrives while listGroups is still in flight to the routed webhook", async () => {
     const socket = new LateGroupsSocket();
     socket.holdList = true;
     const { bridge, clock, posts } = await start(socket);
@@ -227,7 +227,7 @@ describe("group names after the socket opens", () => {
     await bridge.close();
   });
 
-  it("catches up a pending group message as the routed bot once the restarted socket resolves the name", async () => {
+  it("catches up a pending group message on the routed webhook once the restarted socket resolves the name", async () => {
     const firstSocket = new LateGroupsSocket();
     const first = await start(firstSocket);
     firstSocket.emitUpsert({ type: "notify", messages: [groupMessage("group-before-directory")] });

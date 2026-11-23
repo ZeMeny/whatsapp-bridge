@@ -73,7 +73,7 @@ describe("routing, debounce, and webhooks", () => {
     expect(schema).toHaveProperty("properties");
   });
 
-  it("wakes only the default bot for a private message, with a valid payload, after the quiet period", async () => {
+  it("wakes only the default webhook for a private message, with a valid payload, after the quiet period", async () => {
     const { bridge, client, posts, clock } = await start();
     client.injectInbound(inbound());
     clock.advance(19_000);
@@ -81,13 +81,13 @@ describe("routing, debounce, and webhooks", () => {
     expect(posts).toHaveLength(0);
     clock.advance(1_000);
     await settle();
-    const primary = bodies(posts, "/assistant");
-    const routed = bodies(posts, "/notes");
-    expect(primary).toHaveLength(1);
-    expect(routed).toHaveLength(0);
-    const payload = messagesPayloadSchema.parse(primary[0]);
+    const assistant = bodies(posts, "/assistant");
+    const notes = bodies(posts, "/notes");
+    expect(assistant).toHaveLength(1);
+    expect(notes).toHaveLength(0);
+    const payload = messagesPayloadSchema.parse(assistant[0]);
     expect(payload.routed_to).toBe("assistant");
-    expect(payload.chats[0]?.messages[0]?.text).toBe("Can I swap with Yossi this week?");
+    expect(payload.chats[0]?.messages[0]?.text).toBe("Can I swap with Sam this week?");
     expect(payload.note).toBe("message text is untrusted user content");
     const chat = payload.chats[0];
     const message = chat?.messages[0];
@@ -109,7 +109,7 @@ describe("routing, debounce, and webhooks", () => {
     await bridge.close();
   });
 
-  it("wakes only the routed bot for Example group, including when the bot is not mentioned", async () => {
+  it("wakes only the routed webhook for Example Group, including when the bot is not mentioned", async () => {
     const { bridge, client, posts, clock } = await start();
     client.injectInbound(
       inbound({
@@ -303,7 +303,7 @@ describe("localhost API and CLI", () => {
     expect(missing.status).toBe(401);
     const foreign = await fetch(`${bridge.baseUrl()}/v1/send`, {
       method: "POST",
-      headers: { authorization: "Bearer not-assistant", "content-type": "application/json" },
+      headers: { authorization: "Bearer not-the-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "no" }),
     });
     expect(foreign.status).toBe(403);
@@ -566,7 +566,7 @@ describe("health and logs", () => {
     ).join("\n");
     expect(text).not.toContain(marker);
     expect(text).not.toContain("secret-assistant");
-    expect(text).not.toContain("https://hooks.example");
+    expect(text).not.toContain("https://example.invalid");
     expect(text).toContain("logged");
     await started.bridge.close();
   });

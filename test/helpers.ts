@@ -29,7 +29,7 @@ export async function writeBridgeFiles(
 ): Promise<void> {
   const yaml = `
 api: { host: 127.0.0.1, port: ${options?.port ?? 0} }
-timezone: Asia/Jerusalem
+timezone: Asia/Jerusalem # window tests pass this zone in on purpose
 account:
   name: main
   phone: "+972500000000"
@@ -39,7 +39,7 @@ shabbat:
   source:
     provider: hebcal
     calendar_url: "https://www.hebcal.com/hebcal"
-    geonameid: 1
+    geonameid: 900000001
     israel: true
     havdalah: tzeit
   start_time: "12:00"
@@ -50,7 +50,7 @@ shabbat:
 routing:
   default: assistant
   chats:
-    - name: "Example group"
+    - name: "Example Group"
       bot: notes
       mode: all
   ignore_chats: [${(options?.ignore ?? []).map((chat) => JSON.stringify(chat)).join(", ")}]
@@ -62,7 +62,7 @@ retention:
   text: forever
 debounce: { quiet_sec: 20, max_wait_sec: 90 }
 rate_limit: { per_minute: 6, min_gap_sec: 4, typing: true }
-chat_aliases: { team: "Example group" }
+chat_aliases: { group: "Example Group" }
 ${options?.replyHint ? `webhook:\n  reply_hint: ${JSON.stringify(options.replyHint)}\n` : ""}`;
   await writeFile(join(dir, "config.yaml"), yaml);
   await writeFile(
@@ -87,8 +87,8 @@ ${options?.replyHint ? `webhook:\n  reply_hint: ${JSON.stringify(options.replyHi
     join(dir, "chat-directory.json"),
     JSON.stringify(
       {
-        "120363012345678901@g.us": "Example group",
-        "972501234567@s.whatsapp.net": "Chaya",
+        "120363012345678901@g.us": "Example Group",
+        "972501234567@s.whatsapp.net": "Ada",
         "111@s.whatsapp.net": "Twins",
         "222@s.whatsapp.net": "Twins",
       },
@@ -119,8 +119,8 @@ export function inbound(overrides: Partial<InboundMessage> = {}): InboundMessage
     timestamp: "2026-11-23T07:00:00.000Z",
     fromMe: false,
     kind: "message",
-    sender: { id: "972501234567@s.whatsapp.net", phone: "+972501234567", name: "Chaya" },
-    text: "Can I swap with Yossi this week?",
+    sender: { id: "972501234567@s.whatsapp.net", phone: "+972501234567", name: "Ada" },
+    text: "Can I swap with Sam this week?",
     ...overrides,
   };
 }

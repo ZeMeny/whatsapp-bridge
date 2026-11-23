@@ -1,8 +1,5 @@
-# Forbidden in this repo except this file.
-# Latin words match case-insensitively as whole words.
-# A meny hit inside ZeMeny or meny-ai-skills is ignored.
-# A digit entry of 9 or more digits matches with spaces, hyphens, or one leading +.
-# Every other entry matches as a substring.
+# One pattern per line. A letters-only entry is a case-insensitive whole word.
+# The phone entry is marked below. Every other entry is a substring.
 eliezer
 dama
 shaliach
@@ -17,7 +14,7 @@ family-visit-rotation
 המהנדס
 חיה
 יוסי
-552597578
+552597578 # phone
 293788
 281184
 Ramat Gan

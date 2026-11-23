@@ -28,7 +28,7 @@ Default `reply_hint` is `wab send --chat {chat} --reply-to {id} --text "..."`. `
 
 ### [x] Step 6 — Private deploy repo
 
-The owner created `ZeMeny/whatsapp-bridge-deploy` and merged its first pull request. That repo holds the personal config without secrets, the routing, the runbook, the watchdog note, and the decisions log. Secrets, tokens, and the auth session are not in either repo. The restart steps live there.
+The owner created `ZeMeny/whatsapp-bridge-deploy` and merged its first pull request (`9aabe62`). That repo holds the personal config without secrets, the routing, the runbook, the watchdog note, and the decisions log. Secrets, tokens, and the auth session are not in either repo. The restart steps live there.
 
 ### [x] Step 7 — Scrub this repo
 
@@ -36,7 +36,7 @@ Examples, docs, and tests use the placeholders in the spec. The personal runbook
 
 ### [x] Step 8 — Denylist check
 
-`test/no-personal-identifiers.test.ts` reads `test/personal-identifiers.denylist.txt` and scans `git ls-files`, skipping that file. The match rules are in the spec. An in-memory case proves a hit fails. The identifier strings are not repeated in this plan or in the separation spec.
+`test/no-personal-identifiers.test.ts` reads `test/personal-identifiers.denylist.txt` and scans `git ls-files`, skipping that file. Letters-only entries are case-insensitive whole words. The phone entry is the line marked in that file. Other entries are substrings, and Latin letters in them are case-insensitive. An in-memory case proves a hit fails. The identifier strings are not repeated in this plan or in the separation spec.
 
 ### [ ] Step 9 — On-box restart
 

@@ -103,7 +103,7 @@ describe("Shabbat and Yom Tov windows", () => {
       clock,
       cachePath: join(dir, "shabbat-cache.json"),
       calendarUrl: "https://www.hebcal.com/hebcal",
-      geonameid: 1,
+      geonameid: 900000001,
       timeZone: zone,
       startTime: "12:00",
       fallbackEnd: "21:00",
@@ -117,7 +117,7 @@ describe("Shabbat and Yom Tov windows", () => {
     await calendar.load();
     expect(HEBCAL_USER_AGENT).toBe("whatsapp-bridge/0.1");
     expect(calls[0]?.agent).toBe(HEBCAL_USER_AGENT);
-    expect(calls[0]?.url).toContain("geonameid=1");
+    expect(calls[0]?.url).toContain("geonameid=900000001");
     expect(calendar.stateAt(Date.parse("2026-11-20T12:01:00+02:00")).active).toBe(true);
     const pastFeed = calendar.stateAt(Date.parse("2027-02-12T12:01:00+02:00"));
     expect(pastFeed.active).toBe(true);
@@ -131,7 +131,7 @@ describe("Shabbat and Yom Tov windows", () => {
       clock: new ManualClock(Date.parse("2027-04-21T13:00:00+03:00")),
       cachePath: join(dir, "missing.json"),
       calendarUrl: "https://www.hebcal.com/hebcal",
-      geonameid: 1,
+      geonameid: 900000001,
       timeZone: zone,
       startTime: "12:00",
       fallbackEnd: "21:00",
@@ -158,7 +158,7 @@ describe("Shabbat and Yom Tov windows", () => {
       clock: new ManualClock(Date.parse("2027-04-21T13:00:00+03:00")),
       cachePath: freshCache,
       calendarUrl: "https://www.hebcal.com/hebcal",
-      geonameid: 1,
+      geonameid: 900000001,
       timeZone: zone,
       startTime: "12:00",
       fallbackEnd: "21:00",
@@ -183,7 +183,7 @@ describe("Shabbat and Yom Tov windows", () => {
       clock: new ManualClock(Date.parse("2027-04-21T13:00:00+03:00")),
       cachePath: staleCache,
       calendarUrl: "https://www.hebcal.com/hebcal",
-      geonameid: 1,
+      geonameid: 900000001,
       timeZone: zone,
       startTime: "12:00",
       fallbackEnd: "21:00",

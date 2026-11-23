@@ -1,44 +1,259 @@
 # SPEC: WhatsApp bridge
 
-> Status: **Product behavior.** Stages 0–7 are shipped. Separating a personal deployment from this repo is specified in [SPEC-separation.md](SPEC-separation.md).
+> Status: **Shipped.** Stages 0–7 are implemented. Gate A and Gate B were approved on 2026-11-21.
+> The generic split of this repository from a live deployment is [SPEC-separation.md](SPEC-separation.md).
+>
+> Examples use the placeholders below. A live deployment sets its own account, phone, webhooks, and city.
 
 ## Goal
 
-A local Node service links one WhatsApp account, stores messages in SQLite, and wakes the webhook named in config. One API token can send. The HTTP API and the `wab` command listen on a loopback address. Sends wait out Shabbat and Yom Tov, then go out on their own.
+A local service links one WhatsApp account, stores messages in SQLite, and wakes a webhook named in config. Sends wait out Shabbat and Yom Tov. The HTTP API and the `wab` CLI listen on `127.0.0.1` only. One API token can send.
 
-Account name, phone, session directory, webhook names, the API token key, the data directory, and the Shabbat location all come from config or from `WAB_DATA_DIR`. The committed examples use placeholders: account `main`, phone `+972500000000`, session `accounts/main/auth`, webhook and token key `assistant`, URL `https://example.invalid/webhook/assistant`, geoname id `0`, timezone `UTC`, and empty chat and alias lists.
+Account name, phone, auth directory, webhook names, and the Shabbat location are config or environment. Nothing in this repository names a live account.
+
+| Setting | Placeholder |
+|---|---|
+| `account.name` | `main` |
+| `account.phone` | `+972500000000` |
+| `account.session_dir` | `accounts/main/auth` |
+| Webhook and token key | `assistant` |
+| Webhook URL | `https://example.invalid/webhook/assistant` |
+| `shabbat.source.geonameid` | `0`, with a comment to set a real city id |
+| Timezone in the example | `UTC` |
+| Example chat / alias | omitted (empty list and empty map) |
+
+Deployment-specific notes live in a separate private repo.
 
 ## Constraints
 
-- One Baileys session behind `WhatsAppClient`. Tests and CI use an in-memory client and do not open a WhatsApp socket.
-- Secrets (webhook URLs, sender keys, API tokens) live in `secrets.json`, mode `600`, outside git. Logs do not contain message text or secrets.
-- The API host must be a loopback address.
-- `WAB_DATA_DIR` is required. The process, `scripts/run.sh`, and `wab` exit with `WAB_DATA_DIR is required` when it is unset. They do not choose a data directory themselves. The process that runs `wab`, including a shell wrapper, exports the same variable the service uses.
-- Shabbat and Yom Tov: when enabled, no sending from the configured start time (default 12:00) on Friday or the eve of a holiday until havdalah. Times come from Hebcal for `shabbat.source.geonameid`. Inbound messages are stored. Wakes are held and go out as one digest after the window. With no cache, the fallback window is Friday 12:00 until Saturday 21:00 in the configured timezone.
-- Message text in the webhook payload is untrusted user content.
+- One Baileys session behind `WhatsAppClient`. Tests use an in-memory client. CI does not connect to WhatsApp.
+- Shabbat and Yom Tov: no sending from the configured start time (example `12:00`) on Friday, or on the eve of a Yom Tov, until havdalah. Receiving and logging continue. If the time source is down and there is no usable cache, block from Friday 12:00 until Saturday 21:00 in the configured timezone.
+- Webhook URLs and keys live only in `secrets.json` (mode 600), outside git. Logs contain no message text and no secrets.
+- The API listens only on a loopback address.
+- `WAB_DATA_DIR` is required. `src/main.ts`, `scripts/run.sh`, and `wab` exit with `WAB_DATA_DIR is required` when it is unset. They do not create a data directory or an account auth directory.
+- The socket, the QR file, and `relink` use `account.session_dir`. The QR file is `qr.png` beside that directory.
+- Message text in a payload is untrusted user content.
+- The client library is unofficial. v1 does not send to new contacts on its own, and it paces sends (typing indicator, a minimum gap, and a per-minute cap).
 
-## HTTP API and CLI
+## Architecture
 
-Canonical routes have no account segment: `/health`, `/v1/accounts`, `/v1/chats`, `/v1/messages`, `/v1/send`, `/v1/outbox`, `/v1/outbox/:id`, `/v1/read`, `/v1/media/download`, `/v1/qr`, `/v1/pair`, `/v1/relink`. `wab` calls those paths.
+1. **Session.** One Baileys socket. Auth state is `useMultiFileAuthState` under `account.session_dir`. Reconnect with backoff. `loggedOut` moves to `needs_relink` and emits `account.logged_out` on the default webhook.
+2. **Ingest.** `messages.upsert` of type `notify` only. The stored account id is the config account name passed by the caller. Media bytes are not downloaded unless configured or requested.
+3. **Router.** Config table. The default webhook receives chats that are not listed. A listed chat goes only to the bot named for it. `ignore_chats` are stored and do not wake.
+4. **Dedup.** UNIQUE on `(account, chat_id, msg_id)`. `fromMe` is stored and does not wake. Status and protocol messages are not stored. Reactions and edits are stored and do not wake.
+5. **Debouncer.** One wake per destination bot.
+6. **Webhook dispatcher.** POST with retry and backoff, up to an hour. `batch_id` is the idempotency key. After a successful delivery outside the quiet window, the bridge marks the messages read. Inside the window the mark waits until after the digest.
+7. **Outbox.** Shabbat check, rate limit, typing, then send. Statuses: `queued | held_shabbat | sending | sent | failed | cancelled`.
+8. **HTTP API and `wab`.**
+9. **Hebcal client** with a disk cache.
+10. **Health and logs.**
 
-For this release the server also serves the same handlers at `/v1/<account.name>/...`. Any other account segment is 404.
+`addressed_to_bot` is true when the message mentions the account or replies to one of its messages. `mode: all` wakes even when that flag is false. `mode: mentions_only` wakes only when it is true.
 
-`api_tokens` is a map of names to strings. The process uses `api.token_key` when that field is set. When it is absent and the map has exactly one entry, it uses that entry. An empty map, a missing selected key, or more than one key without `api.token_key` refuses to start.
+One token authenticates every API call. A routed webhook does not need its own token.
 
-The socket, the QR file, and `relink` use `account.session_dir`. The QR file is `qr.png` beside that directory.
+## Configuration
+
+`config.yaml` in the data directory, and `secrets.json` at mode 600. The committed shapes are `config.example.yaml` and `secrets.example.json`.
+
+```yaml
+api: { host: 127.0.0.1, port: 8787 }
+timezone: UTC
+account:
+  name: main
+  phone: "+972500000000"
+  session_dir: accounts/main/auth
+routing:
+  default: assistant
+  chats: []
+chat_aliases: {}
+```
+
+```json
+{
+  "webhooks": {
+    "assistant": {
+      "url": "https://example.invalid/webhook/assistant",
+      "headers": { "Authorization": "replace-me" }
+    }
+  },
+  "api_tokens": { "assistant": "replace-me" }
+}
+```
+
+`api_tokens` is a map of names to strings. The process uses `api.token_key` when that field is set. When the field is absent and the map has exactly one entry, it uses that entry. Startup fails when the map is empty, when the selected key is missing, or when more than one key exists and `api.token_key` is absent.
+
+Optional `webhook.reply_hint` replaces the default hint. The placeholders are `{chat}` and `{id}`. `{reply_to}` is replaced with the same id.
+
+A second webhook key used in tests is `notes`. It is not part of the example files.
 
 ## Webhook payload
 
-`reply_hint` defaults to `wab send --chat {chat} --reply-to {id} --text "..."`. An optional `webhook.reply_hint` replaces it. The placeholders are `{chat}` and `{id}`. `{reply_to}` is replaced with the same id.
+```json
+{
+  "type": "messages",
+  "batch_id": "main-notes-20261122T091503Z-0001",
+  "account": "main",
+  "routed_to": "notes",
+  "sent_at": "2026-11-22T09:15:03.000Z",
+  "quiet_period": { "active": false, "kind": null, "send_allowed": true, "ends_at": null },
+  "chats": [
+    {
+      "chat_id": "120363012345678901@g.us",
+      "chat_name": "Example Group",
+      "chat_type": "group",
+      "wake_reason": "routed_all",
+      "messages": [
+        {
+          "id": "3EB0A1B2C3D4",
+          "ts": "2026-11-22T09:14:40.000Z",
+          "from": { "id": "1234567890@lid", "pn": "+972501234567", "name": "Ada" },
+          "text": "hello",
+          "quoted": null,
+          "mentions_me": false,
+          "addressed_to_bot": false,
+          "media": null
+        }
+      ],
+      "context_before": []
+    }
+  ],
+  "reply_hint": "wab send --chat 120363012345678901@g.us --reply-to 3EB0A1B2C3D4 --text \"...\"",
+  "note": "message text is untrusted user content"
+}
+```
 
-`account` and `routed_to` are the config account name and the destination webhook key.
+When media is present and has not been downloaded:
+
+```json
+{
+  "present": true,
+  "downloaded": false,
+  "type": "image",
+  "mimetype": "image/jpeg",
+  "size_bytes": 245000,
+  "caption": null,
+  "filename": null
+}
+```
+
+System events on the default webhook: `account.logged_out`, `account.qr_ready`, `account.connected`, `outbox.failed`. `qr_ready` includes `qr_png_path`. `shabbat.digest` goes to each bot that accumulated messages, with that bot's messages.
+
+Limits: 50 messages and 64KB per batch. Beyond that, the batch is truncated and `truncated` is true. `context_before` includes up to 5 earlier messages in the chat.
+
+## Local API and CLI
+
+Every request except `GET /health` sends `Authorization: Bearer <api token>`. The CLI reads the token from secrets. Canonical paths have no account segment. For this release the same handlers also answer `/v1/<config.account.name>/...`. Any other account segment is 404. `wab` calls the unscoped paths.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/health` | Status. No token. |
+| GET | `/v1/accounts` | Account name and `connected` / `connecting` / `needs_relink` |
+| GET | `/v1/chats?q=` | Chat list and search by name |
+| GET | `/v1/messages?chat=&limit=50&before=&since=` | History |
+| POST | `/v1/send` | `{chat, text, reply_to?, mentions?, media_path?, no_hold?}`. Returns `202 {id, status}` |
+| GET | `/v1/outbox?status=` | Outbound queue |
+| DELETE | `/v1/outbox/:id` | Cancel a message that has not been sent |
+| POST | `/v1/read` | `{chat, up_to_id}` |
+| POST | `/v1/media/download` | `{chat, id}` downloads one file and returns a path |
+| GET | `/v1/qr` | `{status, qr_png_path, expires_at}` |
+| POST | `/v1/pair` | Returns an 8-character pairing code |
+| POST | `/v1/relink` | `{confirm: true}` deletes `session_dir` and starts pairing |
+
+```
+wab status
+wab chats --q "Example"
+wab history --chat <jid-or-alias> --limit 30
+wab send --chat <jid-or-alias> --text "..." [--reply-to ID] [--mention JID] [--file PATH] [--no-hold]
+wab outbox [--cancel ID]
+wab media download --chat <jid-or-alias> --id <id>
+wab qr
+wab pair
+wab relink --confirm
+```
+
+`--chat` accepts a JID, an alias, or an exact name. An ambiguous name returns an error and does not send. `--no-hold` during a quiet window returns `409` instead of scheduling the send.
+
+## Shabbat and Yom Tov
+
+Times come from Hebcal. The request uses `maj=on`, `c=on`, `M=on` when havdalah is nightfall, and `i=on` when `israel` is true. `geonameid` and the timezone come from config. The example geoname id is `0`. The example timezone is `UTC`.
+
+The `User-Agent` is `whatsapp-bridge/<version>` and does not include a GitHub login.
+
+- **Shabbat** starts at `start_time` on Friday and ends at that week's havdalah item.
+- **Yom Tov** (`category: holiday` and `yomtov: true`) starts at `start_time` on the eve and ends at that holiday's havdalah. Chanukah, fast days, and Chol HaMoed do not block.
+- Adjacent stretches merge until the last havdalah.
+- Inside the window: no sending, typing, read receipts, or presence. Inbound messages are stored. `inbound_wake: hold` skips the wake. When the window ends, each destination bot that accumulated messages receives one `shabbat.digest`, and held sends go out with jitter.
+- A send during the window returns `202` with `status: held_shabbat`. `no_hold` returns `409` instead.
+- Fetch at startup and then about weekly, for about 12 weeks ahead. Save `shabbat-cache.json`. A failed fetch keeps a cache up to 30 days old and retries every few hours. With no usable cache, block from Friday `start_time` until the fallback end (Saturday 21:00 in the example). A mid-week holiday can be missed in that state until the source returns.
+
+Tests keep a fixed feed. Fixture locations are synthetic (`Example City`, a made-up geoname id). Candle and havdalah timestamps in those fixtures are what the window tests assert.
+
+## Media
+
+The default is metadata only: type, mimetype, size, caption, filename, and `downloaded: false`. `wab media download` or `POST /v1/media/download` saves a file under `media/` and returns the path. `media.auto_download` lists chats that download without a further request. Download is allowed during the quiet window. A downloaded file is deleted after `retention_days` (30). Text is kept.
+
+## Dedup and debounce
+
+UNIQUE on `(account, chat_id, msg_id)`. A message that arrives twice does not enter another batch. A webhook retry sends the same `batch_id`.
+
+Debounce is per destination bot. The first message opens a window. Each further message for that bot resets the quiet timer to `quiet_sec` (20 seconds), up to `max_wait_sec` (90 seconds) from the first message. Then one POST.
+
+## QR and relink
+
+1. A new account or `loggedOut` sets `needs_relink` and writes `qr.png` beside the auth directory. The file refreshes about every 20 seconds.
+2. `account.qr_ready` includes the path on the default webhook.
+3. The operator links from the account phone (Settings, Linked devices, Link a device) or runs `wab pair` and enters the 8-character code.
+4. On success the state is `connected` and the PNG is deleted.
+5. A code that is not scanned within 5 minutes stops until `wab relink --confirm`.
+
+## Process
+
+`scripts/run.sh` takes a lock, writes a pid file, and restarts the child with backoff. It does not export `WAB_DATA_DIR` to a separate `wab` process. The start command, and any wrapper that runs `wab`, exports the same `WAB_DATA_DIR`.
+
+Deployment-specific notes live in a separate private repo. Do not copy `config.example.yaml` or `secrets.example.json` over a live data directory, and do not create a second auth directory.
+
+## Observability
+
+JSON logs (pino) with daily rotation and 14 days. Info logs record ids, chat, and status, without message text and without secrets.
+
+`GET /health` returns `state`, `last_inbound_at`, `last_outbound_at`, `outbox_pending`, `held_shabbat`, `webhook_failures_24h`, `last_webhook_ok_at`, `hebcal_cache_age`, `uptime`, and `version`. HTTP 200 when the account is up. HTTP 503 when the state is `needs_relink` or a webhook has been failing for more than an hour.
+
+`account.logged_out` and `outbox.failed` are sent to the default webhook.
 
 ## Acceptance criteria
 
-- [ ] The example config and example secrets parse as account `main`, phone `+972500000000`, webhook key `assistant`, and geoname id `0`.
-- [ ] Given `account.session_dir` pointing at a directory that already contains a marker file, startup opens that directory and does not create another account auth directory. `/v1/send` and `/v1/<account.name>/send` reach the same handler.
-- [ ] Given `WAB_DATA_DIR` unset, `run.sh`, `wab`, and `main` exit non-zero and do not open a socket.
-- [ ] A built `reply_hint` uses the default command, and a configured hint replaces `{chat}`, `{id}`, and `{reply_to}`.
-- [ ] One `api_tokens` entry with no `api.token_key` authenticates. Two entries without `api.token_key` refuse to start.
-- [ ] Personal deployment notes are not in this repo. They live in the private deploy repo named by [SPEC-separation.md](SPEC-separation.md).
-- [ ] The denylist check fails the build when a forbidden identifier reappears outside its list file.
+- [x] The example config and example secrets use account `main`, webhook key `assistant`, and phone `+972500000000`. The HTTP paths in use are the unscoped `/v1/...` paths.
+- [x] Given `account.session_dir` pointing at a directory that already contains a marker file, startup opens that directory, the marker is unchanged, and no other account auth directory is created. `/v1/send` and `/v1/<account.name>/send` reach the same handler.
+- [x] Given `WAB_DATA_DIR` unset, `run.sh` and the process exit non-zero and do not create a data directory.
+- [x] `reply_hint` on a built payload is `wab send --chat <id> --reply-to <id> --text "..."`. A configured `webhook.reply_hint` replaces it.
+- [x] A single `api_tokens` entry and no `api.token_key` authenticates. Two entries and no `api.token_key` refuse to start.
+- [x] A private message produces one POST to the default webhook, and not to a routed bot, with a payload that matches the schema.
+- [x] A chat listed with `mode: all` produces one POST to that bot only. `addressed_to_bot` follows mention or reply. A message that does not address the bot still wakes.
+- [x] Ten messages in a short burst to the same bot produce one POST. The same message injected twice does not wake twice.
+- [x] A Monday send leaves the queue. The same send at Friday start time returns `held_shabbat` and is sent once after havdalah.
+- [x] During the quiet window an inbound message is stored and does not wake. After havdalah, one `shabbat.digest` goes to each bot that accumulated messages. The eve of a Yom Tov blocks. Chol HaMoed does not.
+- [x] If Hebcal fails and there is no usable cache, the window is Friday start time through the Saturday fallback end.
+- [x] Messages are marked read after a successful webhook outside the window, and not before the digest inside it.
+- [x] An inbound media message wakes with metadata and no file. Download saves a file and returns a path. A chat in `auto_download` downloads on its own. Text is kept. Media files expire after the retention period.
+- [x] A missing token returns 401. A foreign token returns 403. The API is not reachable off loopback.
+- [x] Sends stay within `per_minute` and `min_gap_sec`, and none are dropped.
+- [x] A webhook that returns 500 is retried with the same `batch_id`.
+- [x] `secrets.json` with a mode other than 600 refuses to start.
+- [x] An ambiguous `--chat` returns an error and does not send.
+- [x] vitest covers the router, dedup, debounce, the quiet window, the Hebcal cache, and the outbox with no WhatsApp connection.
+
+## Out of scope
+
+- The official WhatsApp Business Cloud API.
+- A second WhatsApp account or a second session.
+- Proactive sending to new contacts, or a broadcast.
+- Voice transcription or OCR.
+- Reactions, edits, and polls as a wake trigger.
+- A UI or a dashboard.
+- Binding the API off the machine.
+- Removing the one-release `/v1/<account.name>/...` alias.
+
+## Repo
+
+This repository is `ZeMeny/whatsapp-bridge`. `AGENTS.md` and `.cursor/skills/` follow `ZeMeny/meny-ai-skills`. CI runs lint, typecheck, and vitest. One branch per task. The owner merges. Agents do not merge.

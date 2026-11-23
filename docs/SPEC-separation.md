@@ -60,7 +60,7 @@ The steps are in the deploy repo. One restart, no re-link. Leave the on-box conf
 
 ## Private deploy repo
 
-`ZeMeny/whatsapp-bridge-deploy` (private) holds the personal config without secrets, the routing in force, the runbook, the watchdog note, and the decisions log. Webhook URLs and header values stay out.
+`ZeMeny/whatsapp-bridge-deploy` (private) holds the personal config without secrets, the routing in force, the runbook (`docs/DEPLOY.md` there), the watchdog note (`docs/WATCHDOG.md` there), and the decisions log. Those two documents are not in this repository. Webhook URLs and header values stay out.
 
 This repo keeps a generic [SPEC.md](SPEC.md) and a short [PLAN.md](PLAN.md). The README and `AGENTS.md` describe the generic program. `AGENTS.md` says the owner merges.
 
@@ -91,7 +91,7 @@ The options that were declined:
 - [x] Given `WAB_DATA_DIR` unset, `run.sh` and the process exit non-zero and do not create a data directory.
 - [x] `reply_hint` on a built payload is `wab send --chat <id> --reply-to <id> --text "..."`. A configured `webhook.reply_hint` replaces it.
 - [x] `secrets.json` with a single `api_tokens` entry and no `api.token_key` authenticates. Two entries and no `api.token_key` refuse to start.
-- [x] The personal runbook and watchdog note are absent. `docs/SPEC.md`, `docs/PLAN.md`, `README.md`, and `AGENTS.md` describe the generic product.
+- [x] The personal runbook and watchdog note are absent from this repo. They live in `ZeMeny/whatsapp-bridge-deploy`. `docs/SPEC.md`, `docs/PLAN.md`, `README.md`, and `AGENTS.md` describe the generic product.
 - [x] An automated check fails the build when a denylist pattern reappears.
 
 ### Personal-identifier check
@@ -100,8 +100,8 @@ A vitest test, run by the existing `npm test` CI job, reads `test/personal-ident
 
 - A pattern of only letters matches case-insensitively, as a whole word.
 - A hit whose pattern is the letters at the end of the GitHub login is ignored when those characters are inside `ZeMeny` or `meny-ai-skills`.
-- A pattern of nine or more digits matches those digits with only spaces, hyphens, or one leading `+` between them.
-- Every other pattern matches as a substring.
+- The phone entry is the line marked in the denylist file. It matches those digits with only spaces, hyphens, or one leading `+` between them.
+- Every other pattern matches as a substring. Latin letters in those patterns are case-insensitive.
 - A hit fails the test and is reported with the path, line, and pattern id.
 - The same test fails if a tracked path is `secrets.json`, `creds.json`, or anything under `accounts/`.
 

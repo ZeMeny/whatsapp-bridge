@@ -6,6 +6,8 @@ Set `WAB_DATA_DIR` to the data directory before starting the process or `wab`. I
 
 Tests use an in-memory client and a fixed Hebcal feed. CI does not connect to WhatsApp.
 
+The example account is `main`, the example phone is `+972500000000`, and the example webhook key is `assistant`.
+
 ## Pairing
 
 1. `wab qr` prints the PNG path. The file sits beside the auth directory named by `account.session_dir`, refreshes about every 20 seconds, and is removed when the session connects.
@@ -13,7 +15,7 @@ Tests use an in-memory client and a fixed Hebcal feed. CI does not connect to Wh
 3. If a QR is awkward, run `wab pair` and enter the 8-character code on the phone: Link a device, then link with a phone number.
 4. A code that is not scanned within 5 minutes stops until `wab relink --confirm`.
 
-Do not run a live link from CI.
+Do not run a live link from CI. Deployment-specific notes live in a separate private repo.
 
 ## Verify
 
