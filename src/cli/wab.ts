@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { join } from "node:path";
-import { loadSecrets } from "../config/load.js";
+import { loadConfig, loadSecrets, resolveApiToken } from "../config/load.js";
 
 interface Io {
   stdout: (text: string) => void;
@@ -39,8 +39,13 @@ export async function runCli(
       io.stderr("secrets.json must be mode 600\n");
       return 1;
     }
-    token = loadSecrets(dataDir).api_tokens.eliezer;
-  } catch {
+    token = resolveApiToken(loadConfig(dataDir), loadSecrets(dataDir));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (message.startsWith("api_tokens") || message.startsWith("api.token_key")) {
+      io.stderr(`${message}\n`);
+      return 1;
+    }
     io.stderr("Cannot read secrets.json\n");
     return 1;
   }

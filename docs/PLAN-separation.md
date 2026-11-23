@@ -1,6 +1,6 @@
 # PLAN: Separate the generic bridge from the personal deployment
 
-Spec: [SPEC-separation.md](SPEC-separation.md) (Gate A approved 2026-11-23, PR #10) | Branch: after Gate B, one implementation branch and one PR in this repo, plus the owner's new private repo | Status: **Awaiting Gate B.** No code until Meny approves this plan.
+Spec: [SPEC-separation.md](SPEC-separation.md) (Gate A approved 2026-11-23, PR #10) | Branch: `cursor/generic-steps-1-5-84bc` | Status: **Gate B approved 2026-11-23.** Steps 1–5 are in progress. Steps 6–9 wait for Meny.
 
 No production code in the PR that adds this plan. After Gate B, implement the steps in order. Steps 1–5, 7, and 8 are one commit each on that implementation PR, so each step can be reviewed on its own. Step 6 is the first commit of `ZeMeny/whatsapp-bridge-deploy` and is reviewed there before step 7 deletes anything here. Step 9 is the owner's restart on the box after this repo's PR is merged. Do not merge this plan PR as if it were the implementation.
 
@@ -8,7 +8,7 @@ New dependencies: none.
 
 ## Steps
 
-### Step 1 — API token map
+### [x] Step 1 — API token map
 
 **Scope.** `api_tokens` becomes a map of names to strings. Add optional `api.token_key`. Resolve the token in one function used by the server and by `wab`: the named key when `api.token_key` is set, otherwise the only entry. Refuse to start when the map is empty, the named key is missing, or more than one key exists and `api.token_key` is absent. Existing fixtures that still use one historical key keep parsing, so this step does not rename tests.
 

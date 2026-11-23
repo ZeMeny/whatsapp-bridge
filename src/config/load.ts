@@ -7,6 +7,7 @@ const configSchema = z.object({
   api: z.object({
     host: z.string(),
     port: z.number().int().nonnegative(),
+    token_key: z.string().min(1).optional(),
   }),
   timezone: z.string(),
   account: z.object({
@@ -71,9 +72,7 @@ const secretsSchema = z.object({
       headers: z.record(z.string(), z.string()),
     }),
   ),
-  api_tokens: z.object({
-    eliezer: z.string().min(1),
-  }),
+  api_tokens: z.record(z.string(), z.string().min(1)),
 });
 
 export type AppConfig = z.infer<typeof configSchema>;
@@ -88,7 +87,35 @@ export function parseConfig(source: string): AppConfig {
 }
 
 export function loadSecrets(dataDir: string): Secrets {
-  return secretsSchema.parse(JSON.parse(readFileSync(join(dataDir, "secrets.json"), "utf8")));
+  return parseSecrets(readFileSync(join(dataDir, "secrets.json"), "utf8"));
+}
+
+export function parseSecrets(source: string): Secrets {
+  return secretsSchema.parse(JSON.parse(source) as unknown);
+}
+
+/**
+ * The named key when `api.token_key` is set, otherwise the only entry.
+ * Startup calls this so a missing or ambiguous token never opens a socket.
+ */
+export function resolveApiToken(config: { api: { token_key?: string } }, secrets: Secrets): string {
+  const tokens = secrets.api_tokens;
+  const selected = config.api.token_key;
+  if (selected) {
+    const token = tokens[selected];
+    if (!token) throw new Error(`api_tokens is missing key ${selected}`);
+    return token;
+  }
+  const names = Object.keys(tokens);
+  if (names.length === 0) throw new Error("api_tokens is empty");
+  if (names.length !== 1) {
+    throw new Error("api.token_key is required when api_tokens has more than one key");
+  }
+  const only = names[0];
+  if (!only) throw new Error("api_tokens is empty");
+  const token = tokens[only];
+  if (!token) throw new Error("api_tokens is empty");
+  return token;
 }
 
 /** Refuse to start when the secrets file is readable by anyone but the owner. */
