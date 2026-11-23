@@ -1,6 +1,6 @@
 # PLAN: Separate the generic bridge from the personal deployment
 
-Spec: [SPEC-separation.md](SPEC-separation.md) (Gate A approved 2026-11-23, PR #10) | Branch: `cursor/generic-steps-1-5-84bc` | Status: **Gate B approved 2026-11-23.** Steps 1–5 are in progress. Steps 6–9 wait for Meny.
+Spec: [SPEC-separation.md](SPEC-separation.md) (Gate A approved 2026-11-23, PR #10) | Branch: `cursor/generic-steps-1-5-84bc` | Status: **Gate B approved 2026-11-23.** Steps 1–5 are implemented. Steps 6–9 wait for Meny.
 
 No production code in the PR that adds this plan. After Gate B, implement the steps in order. Steps 1–5, 7, and 8 are one commit each on that implementation PR, so each step can be reviewed on its own. Step 6 is the first commit of `ZeMeny/whatsapp-bridge-deploy` and is reviewed there before step 7 deletes anything here. Step 9 is the owner's restart on the box after this repo's PR is merged. Do not merge this plan PR as if it were the implementation.
 
@@ -56,7 +56,7 @@ New dependencies: none.
 
 **Acceptance.** Spec: both the canonical path and `/v1/<account.name>/...` reach the same handler.
 
-### Step 5 — Reply hint, ingest account, Hebcal user-agent
+### [x] Step 5 — Reply hint, ingest account, Hebcal user-agent
 
 **Scope.** Default `reply_hint` is `wab send --chat {chat} --reply-to {id} --text "..."`. Optional `webhook.reply_hint` replaces it, with those two placeholders only. `ingestMessage` requires the account argument; callers pass `config.account.name`. `HEBCAL_USER_AGENT` is `whatsapp-bridge/0.1` with no GitHub login.
 

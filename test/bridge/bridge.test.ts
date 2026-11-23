@@ -36,6 +36,7 @@ async function start(options?: {
   shabbat?: boolean;
   logger?: boolean;
   status?: () => number;
+  replyHint?: string;
 }): Promise<Started> {
   const dir = await tempDir();
   await writeBridgeFiles(dir, options);
@@ -88,6 +89,23 @@ describe("routing, debounce, and webhooks", () => {
     expect(payload.routed_to).toBe("eliezer");
     expect(payload.chats[0]?.messages[0]?.text).toBe("Can I swap with Yossi this week?");
     expect(payload.note).toBe("message text is untrusted user content");
+    const chat = payload.chats[0];
+    const message = chat?.messages[0];
+    expect(payload.reply_hint).toBe(
+      `wab send --chat ${chat?.chat_id} --reply-to ${message?.id} --text "..."`,
+    );
+    await bridge.close();
+  });
+
+  it("uses webhook.reply_hint with the chat and reply ids", async () => {
+    const { bridge, client, posts, clock } = await start({
+      replyHint: "send {chat} reply {reply_to}",
+    });
+    client.injectInbound(inbound({ id: "hint-1" }));
+    clock.advance(20_000);
+    await settle();
+    const payload = messagesPayloadSchema.parse(bodies(posts, "/eliezer")[0]);
+    expect(payload.reply_hint).toBe(`send ${inbound().chatId} reply hint-1`);
     await bridge.close();
   });
 

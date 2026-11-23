@@ -62,6 +62,11 @@ const configSchema = z.object({
     typing: z.boolean(),
   }),
   chat_aliases: z.record(z.string(), z.string()),
+  webhook: z
+    .object({
+      reply_hint: z.string().min(1).optional(),
+    })
+    .optional(),
 });
 
 const secretsSchema = z.object({

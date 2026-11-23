@@ -19,7 +19,7 @@ export function ingestMessage(
   db: BridgeDb,
   inbound: InboundMessage,
   seenAt: string,
-  account = "eliezer",
+  account: string,
 ): IngestResult {
   if (inbound.kind === "status" || inbound.kind === "protocol")
     return { stored: false, wakes: false };
