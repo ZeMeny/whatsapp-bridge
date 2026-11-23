@@ -44,7 +44,7 @@ New dependencies: none.
 
 **Acceptance.** Spec: the CLI and the example process use the unscoped paths (example files themselves change in step 7).
 
-### Step 4 — Compatibility alias
+### [x] Step 4 — Compatibility alias
 
 **Scope.** The same handlers also answer `/v1/<config.account.name>/...`. The segment is read from config. Any other account segment is 404. This alias stays for this release. Removing it is out of scope.
 
