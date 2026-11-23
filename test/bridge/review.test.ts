@@ -51,7 +51,7 @@ describe("review fixes", () => {
     client.injectInbound(inbound({ id: "mine", chatId: chat, fromMe: true, text: "ours" }));
     client.injectInbound(inbound({ id: "theirs", chatId: chat, fromMe: false, text: "theirs" }));
     for (const replyTo of ["mine", "theirs"]) {
-      const response = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+      const response = await fetch(`${bridge.baseUrl()}/v1/send`, {
         method: "POST",
         headers: { authorization: "Bearer test-token", "content-type": "application/json" },
         body: JSON.stringify({ chat, text: `reply ${replyTo}`, reply_to: replyTo }),
@@ -87,7 +87,7 @@ describe("review fixes", () => {
 
   it("keeps outbox ids unique and sends a held row after a restart", async () => {
     const friday = await boot({ clock: fridayClock() });
-    const first = await fetch(`${friday.bridge.baseUrl()}/v1/eliezer/send`, {
+    const first = await fetch(`${friday.bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "after shabbat" }),
@@ -96,7 +96,7 @@ describe("review fixes", () => {
     await friday.bridge.close();
 
     const monday = await boot({ dir: friday.dir, clock: mondayClock() });
-    const again = await fetch(`${monday.bridge.baseUrl()}/v1/eliezer/send`, {
+    const again = await fetch(`${monday.bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "monday" }),
@@ -169,7 +169,7 @@ describe("review fixes", () => {
   it("refuses a read receipt during Shabbat and treats a LID mention as addressed", async () => {
     const fridayClient = new FakeWhatsAppClient();
     const friday = await boot({ clock: fridayClock(), client: fridayClient });
-    const read = await fetch(`${friday.bridge.baseUrl()}/v1/eliezer/read`, {
+    const read = await fetch(`${friday.bridge.baseUrl()}/v1/read`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", up_to_id: "m1" }),
@@ -202,7 +202,7 @@ describe("review fixes", () => {
   it("emits outbox.failed without the message text and prints a pairing code", async () => {
     const { bridge, client, posts, clock } = await boot();
     client.send = () => Promise.reject(new Error("socket closed"));
-    const sent = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+    const sent = await fetch(`${bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "SECRET_OUTBOUND_TEXT" }),
@@ -214,7 +214,7 @@ describe("review fixes", () => {
     expect(failed).toBeTruthy();
     expect(failed?.body).not.toContain("SECRET_OUTBOUND_TEXT");
     client.emitConnection({ state: "needs_relink" });
-    const pair = await fetch(`${bridge.baseUrl()}/v1/eliezer/pair`, {
+    const pair = await fetch(`${bridge.baseUrl()}/v1/pair`, {
       method: "POST",
       headers: { authorization: "Bearer test-token" },
     });

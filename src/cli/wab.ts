@@ -71,7 +71,7 @@ async function dispatch(
   if (command === "status") return print(io, await api(base, token, "GET", "/v1/accounts"));
   if (command === "chats") {
     const q = flags.get("q")?.[0] ?? "";
-    return print(io, await api(base, token, "GET", `/v1/eliezer/chats?q=${encodeURIComponent(q)}`));
+    return print(io, await api(base, token, "GET", `/v1/chats?q=${encodeURIComponent(q)}`));
   }
   if (command === "history") {
     const chat = required(flags, "chat");
@@ -79,7 +79,7 @@ async function dispatch(
     const since = flags.get("since")?.[0];
     const query = new URLSearchParams({ chat, limit });
     if (since) query.set("since", since);
-    return print(io, await api(base, token, "GET", `/v1/eliezer/messages?${query}`));
+    return print(io, await api(base, token, "GET", `/v1/messages?${query}`));
   }
   if (command === "send") {
     const body: Record<string, unknown> = {
@@ -90,7 +90,7 @@ async function dispatch(
       media_path: flags.get("file")?.[0],
       no_hold: flags.has("no-hold"),
     };
-    const response = await api(base, token, "POST", "/v1/eliezer/send", body);
+    const response = await api(base, token, "POST", "/v1/send", body);
     print(io, response);
     return response.status === 202 ? 0 : 1;
   }
@@ -99,21 +99,21 @@ async function dispatch(
     if (cancel)
       return print(
         io,
-        await api(base, token, "DELETE", `/v1/eliezer/outbox/${encodeURIComponent(cancel)}`),
+        await api(base, token, "DELETE", `/v1/outbox/${encodeURIComponent(cancel)}`),
       );
-    return print(io, await api(base, token, "GET", "/v1/eliezer/outbox"));
+    return print(io, await api(base, token, "GET", "/v1/outbox"));
   }
   if (command === "media") {
-    const response = await api(base, token, "POST", "/v1/eliezer/media/download", {
+    const response = await api(base, token, "POST", "/v1/media/download", {
       chat: required(flags, "chat"),
       id: required(flags, "id"),
     });
     print(io, response);
     return response.status === 200 ? 0 : 1;
   }
-  if (command === "qr") return print(io, await api(base, token, "GET", "/v1/eliezer/qr"));
+  if (command === "qr") return print(io, await api(base, token, "GET", "/v1/qr"));
   if (command === "pair") {
-    const response = await api(base, token, "POST", "/v1/eliezer/pair");
+    const response = await api(base, token, "POST", "/v1/pair");
     print(io, response);
     return response.status === 200 ? 0 : 1;
   }
@@ -122,7 +122,7 @@ async function dispatch(
       io.stderr("wab relink requires --confirm\n");
       return 1;
     }
-    return print(io, await api(base, token, "POST", "/v1/eliezer/relink", { confirm: true }));
+    return print(io, await api(base, token, "POST", "/v1/relink", { confirm: true }));
   }
   io.stderr(`Unknown command ${command}\n`);
   return 1;

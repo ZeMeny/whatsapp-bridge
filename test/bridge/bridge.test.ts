@@ -184,7 +184,7 @@ describe("routing, debounce, and webhooks", () => {
 describe("Shabbat sends and digests", () => {
   it("sends on Monday and holds a Friday send until after havdalah", async () => {
     const monday = await start();
-    const sent = await fetch(`${monday.bridge.baseUrl()}/v1/eliezer/send`, {
+    const sent = await fetch(`${monday.bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "See you Monday" }),
@@ -202,14 +202,14 @@ describe("Shabbat sends and digests", () => {
     await monday.bridge.close();
 
     const friday = await start({ clock: fridayClock() });
-    const held = await fetch(`${friday.bridge.baseUrl()}/v1/eliezer/send`, {
+    const held = await fetch(`${friday.bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "After Shabbat" }),
     });
     expect(held.status).toBe(202);
     expect(await held.json()).toMatchObject({ status: "held_shabbat" });
-    const refused = await fetch(`${friday.bridge.baseUrl()}/v1/eliezer/send`, {
+    const refused = await fetch(`${friday.bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({
@@ -283,7 +283,7 @@ describe("localhost API and CLI", () => {
     expect(health.status).toBe(200);
     const missing = await fetch(`${bridge.baseUrl()}/v1/accounts`);
     expect(missing.status).toBe(401);
-    const foreign = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+    const foreign = await fetch(`${bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer not-eliezer", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "no" }),
@@ -312,7 +312,7 @@ describe("localhost API and CLI", () => {
     const { bridge, client, clock, posts } = await start({
       autoDownload: ["972501111111@s.whatsapp.net"],
     });
-    const ambiguous = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+    const ambiguous = await fetch(`${bridge.baseUrl()}/v1/send`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "Twins", text: "which one" }),
@@ -323,7 +323,7 @@ describe("localhost API and CLI", () => {
     expect(listed.matches).toHaveLength(2);
 
     for (let index = 0; index < 20; index += 1) {
-      const response = await fetch(`${bridge.baseUrl()}/v1/eliezer/send`, {
+      const response = await fetch(`${bridge.baseUrl()}/v1/send`, {
         method: "POST",
         headers: { authorization: "Bearer test-token", "content-type": "application/json" },
         body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: `n${index}` }),
@@ -364,7 +364,7 @@ describe("localhost API and CLI", () => {
       downloaded: false,
       type: "image",
     });
-    const downloaded = await fetch(`${bridge.baseUrl()}/v1/eliezer/media/download`, {
+    const downloaded = await fetch(`${bridge.baseUrl()}/v1/media/download`, {
       method: "POST",
       headers: { authorization: "Bearer test-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", id: "pic" }),

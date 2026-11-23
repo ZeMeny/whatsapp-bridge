@@ -32,7 +32,7 @@ New dependencies: none.
 
 **Acceptance.** Spec: startup follows `session_dir` and preserves the marker; unset `WAB_DATA_DIR` exits without creating a directory.
 
-### Step 3 — Canonical HTTP paths
+### [x] Step 3 — Canonical HTTP paths
 
 **Scope.** The server handles `/health`, `/v1/accounts`, `/v1/chats`, `/v1/messages`, `/v1/send`, `/v1/outbox`, `/v1/outbox/:id`, `/v1/read`, `/v1/media/download`, `/v1/qr`, `/v1/pair`, and `/v1/relink`. `wab` calls those paths. A prefixed path returns 404 until step 4 adds the alias. This step's tests call only the unscoped paths.
 
