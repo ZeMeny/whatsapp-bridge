@@ -9,7 +9,7 @@ describe("resolveApiToken", () => {
     const secrets = parseSecrets(
       JSON.stringify({
         webhooks: {},
-        api_tokens: { eliezer: "test-token" },
+        api_tokens: { assistant: "test-token" },
       }),
     );
     expect(resolveApiToken(oneKey, secrets)).toBe("test-token");

@@ -2,7 +2,7 @@
 
 ## Project overview
 
-whatsapp-bridge is a local Node service for the box. It stays linked to Eliezer's WhatsApp Business account, stores messages, and wakes the right bot through a routine webhook. Eliezer is the only bot that sends. Stages 0–7 are implemented. Tests use an in-memory WhatsApp client and a fixed Hebcal feed. CI does not connect to WhatsApp. The approved spec (Gate A) and plan (Gate B) are in `docs/SPEC.md` and `docs/PLAN.md`.
+whatsapp-bridge is a local Node service. It links one WhatsApp account, stores messages, and wakes the webhook named in config. One API token can send. Stages 0–7 are implemented. Tests use an in-memory WhatsApp client and a fixed Hebcal feed. CI does not connect to WhatsApp. The product spec and plan are in `docs/SPEC.md` and `docs/PLAN.md`. The separation from a personal deployment is in `docs/SPEC-separation.md` and `docs/PLAN-separation.md`.
 
 ## Build & test
 
@@ -21,7 +21,7 @@ npm run typecheck
 - `test/` - vitest tests. They do not open a WhatsApp socket.
 - `scripts/run.sh` - restart loop used on the box. A lock stops a second copy.
 - `docs/` - approved SPEC and PLAN, copied as approved.
-- `.cursor/skills/` - agent skills copied from `ZeMeny/meny-ai-skills` (`family-visit-rotation` omitted).
+- `.cursor/skills/` - agent skills copied from `ZeMeny/meny-ai-skills`.
 - `config.example.yaml` - committed config shape, no secrets.
 - `secrets.example.json` - shape of the local secrets file. The real `secrets.json` stays out of git.
 
@@ -36,7 +36,7 @@ npm run typecheck
 - One branch per task. Do not push feature work to `main`.
 - Small, focused commits. Open a PR with a summary and test notes.
 - CI must pass before review.
-- Meny merges. Agents do not merge.
+- The owner merges. Agents do not merge.
 
 ## Definition of done
 
@@ -49,5 +49,5 @@ npm run typecheck
 - Commit secrets, tokens, session or auth state, the database, or media
 - Add dependencies without noting why in the PR
 - Connect to WhatsApp, deploy to the box, or create the watchdog before stages 0–7 are merged
-- Skip a plan stage, or merge without Meny's approval
+- Skip a plan stage, or merge without the owner's approval
 - Log message text or secrets

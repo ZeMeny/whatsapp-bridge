@@ -23,7 +23,7 @@ describe("run.sh", () => {
 
   it("keeps a single instance and restarts a killed child without touching auth", async () => {
     const dir = await tempDir();
-    const auth = join(dir, "accounts", "eliezer", "auth");
+    const auth = join(dir, "accounts", "main", "auth");
     await mkdir(auth, { recursive: true });
     await writeFile(join(auth, "creds.json"), '{"registered":true}\n');
     const mark = join(dir, "marks.txt");

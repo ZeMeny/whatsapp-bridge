@@ -25,7 +25,7 @@ describe("runtime paths", () => {
     const yaml = await readFile(configPath, "utf8");
     await writeFile(
       configPath,
-      yaml.replace("session_dir: accounts/eliezer/auth", "session_dir: accounts/kept/auth"),
+      yaml.replace("session_dir: accounts/main/auth", "session_dir: accounts/kept/auth"),
     );
     const auth = join(dir, "accounts", "kept", "auth");
     await mkdir(auth, { recursive: true });
