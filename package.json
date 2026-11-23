@@ -2,7 +2,7 @@
   "name": "whatsapp-bridge",
   "version": "0.1.0",
   "private": true,
-  "description": "Local WhatsApp bridge that receives messages for Eliezer's bots and wakes the right routine.",
+  "description": "Local WhatsApp bridge: one session, config-driven webhooks, and a localhost API.",
   "type": "module",
   "engines": {
     "node": ">=24"

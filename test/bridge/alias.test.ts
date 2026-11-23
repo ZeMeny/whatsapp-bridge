@@ -1,5 +1,3 @@
-import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bridge } from "../../src/bridge.js";
 import { FakeWhatsAppClient } from "../../src/sessions/fake.js";
@@ -19,9 +17,6 @@ const CHAT = "972501234567@s.whatsapp.net";
 async function start(): Promise<{ bridge: Bridge; token: string }> {
   const dir = await tempDir();
   await writeBridgeFiles(dir, { shabbat: false });
-  const configPath = join(dir, "config.yaml");
-  const yaml = await readFile(configPath, "utf8");
-  await writeFile(configPath, yaml.replace("account:\n  name: eliezer", "account:\n  name: main"));
   const bridge = await Bridge.start({
     dataDir: dir,
     client: new FakeWhatsAppClient(),

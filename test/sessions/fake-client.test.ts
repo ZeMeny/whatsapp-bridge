@@ -19,8 +19,8 @@ function inbound(overrides: Partial<InboundMessage> = {}): InboundMessage {
     timestamp: "2026-11-22T09:14:40.000Z",
     fromMe: false,
     kind: "message",
-    sender: { id: "1234567890@lid", phone: "+972501234567", name: "Chaya" },
-    text: "Can I swap with Yossi this week?",
+    sender: { id: "1234567890@lid", phone: "+972501234567", name: "Ada" },
+    text: "Can I swap with Sam this week?",
     ...overrides,
   };
 }
@@ -42,11 +42,11 @@ async function expectTransportCode(
 describe("FakeWhatsAppClient", () => {
   it("hides the group list until the client is connected", async () => {
     const client = new FakeWhatsAppClient();
-    client.setChats([{ id: "120363012345678901@g.us", name: "דלוין עד 120" }]);
+    client.setChats([{ id: "120363012345678901@g.us", name: "Example Group" }]);
     expect(await client.listChats()).toEqual([]);
     await client.connect();
     expect(await client.listChats()).toEqual([
-      { id: "120363012345678901@g.us", name: "דלוין עד 120" },
+      { id: "120363012345678901@g.us", name: "Example Group" },
     ]);
     await client.disconnect();
     expect(await client.listChats()).toEqual([]);
@@ -64,7 +64,7 @@ describe("FakeWhatsAppClient", () => {
 
     const message = inbound({
       quoted: { id: "3EB0FFEE", fromMe: true, text: "Reminder" },
-      mentions: ["972552597578@s.whatsapp.net"],
+      mentions: ["972500000000@s.whatsapp.net"],
       media: {
         kind: "image",
         mimetype: "image/jpeg",
@@ -180,7 +180,7 @@ describe("FakeWhatsAppClient", () => {
       chatId: "972501234567@s.whatsapp.net",
       text: "On my way",
       replyToId: "3EB0A1B2C3D4",
-      mentions: ["972552597578@s.whatsapp.net"],
+      mentions: ["972500000000@s.whatsapp.net"],
       media: {
         kind: "image" as const,
         mimetype: "image/jpeg",
@@ -208,7 +208,7 @@ describe("FakeWhatsAppClient", () => {
         chatId: "972501234567@s.whatsapp.net",
         text: "On my way",
         replyToId: "3EB0A1B2C3D4",
-        mentions: ["972552597578@s.whatsapp.net"],
+        mentions: ["972500000000@s.whatsapp.net"],
         media: {
           kind: "image",
           mimetype: "image/jpeg",

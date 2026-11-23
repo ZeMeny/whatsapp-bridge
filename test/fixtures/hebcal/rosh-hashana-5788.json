@@ -1,6 +1,6 @@
 {
   "title": "Rosh Hashana 5788",
-  "location": { "tzid": "Asia/Jerusalem", "geonameid": 293788 },
+  "location": { "title": "Example City", "tzid": "Asia/Jerusalem", "geonameid": 900000001 },
   "items": [
     { "title": "candles", "date": "2027-10-01T18:04:00+03:00", "category": "candles" },
     { "title": "ראש השנה א׳", "date": "2027-10-02", "category": "holiday", "yomtov": true },

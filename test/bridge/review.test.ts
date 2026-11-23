@@ -68,20 +68,20 @@ describe("review fixes", () => {
     await bridge.close();
   });
 
-  it("routes דלוין עד 120 from the linked group list without a directory file", async () => {
+  it("routes Example Group from the linked group list without a directory file", async () => {
     const client = new FakeWhatsAppClient();
-    client.setChats([{ id: GROUP, name: "דלוין עד 120" }]);
+    client.setChats([{ id: GROUP, name: "Example Group" }]);
     const { bridge, posts, clock } = await boot({ client, directory: false });
     client.injectInbound(inbound({ id: "group-live", chatId: GROUP, text: "from the group" }));
     clock.advance(20_000);
     await settle();
-    const dama = posts.filter((post) => post.url.includes("/dama"));
-    const eliezer = posts.filter(
-      (post) => post.url.includes("/eliezer") && post.body.includes("group-live"),
+    const notes = posts.filter((post) => post.url.includes("/notes"));
+    const assistant = posts.filter(
+      (post) => post.url.includes("/assistant") && post.body.includes("group-live"),
     );
-    expect(dama).toHaveLength(1);
-    expect(eliezer).toHaveLength(0);
-    expect(messagesPayloadSchema.parse(JSON.parse(dama[0]?.body ?? "{}")).routed_to).toBe("dama");
+    expect(notes).toHaveLength(1);
+    expect(assistant).toHaveLength(0);
+    expect(messagesPayloadSchema.parse(JSON.parse(notes[0]?.body ?? "{}")).routed_to).toBe("notes");
     await bridge.close();
   });
 

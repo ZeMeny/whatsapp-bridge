@@ -67,13 +67,13 @@ describe("routing, debounce, and webhooks", () => {
   it("parses the example config and publishes a messages JSON schema", () => {
     const source = readFileSync(new URL("../../config.example.yaml", import.meta.url), "utf8");
     const config = parseConfig(source);
-    expect(config.account.name).toBe("eliezer");
-    expect(config.routing.chats[0]?.name).toBe("דלוין עד 120");
+    expect(config.account.name).toBe("main");
+    expect(config.routing.chats).toEqual([]);
     const schema = messagesJsonSchema();
     expect(schema).toHaveProperty("properties");
   });
 
-  it("wakes only Eliezer for a private message, with a valid payload, after the quiet period", async () => {
+  it("wakes only the default webhook for a private message, with a valid payload, after the quiet period", async () => {
     const { bridge, client, posts, clock } = await start();
     client.injectInbound(inbound());
     clock.advance(19_000);
@@ -81,13 +81,13 @@ describe("routing, debounce, and webhooks", () => {
     expect(posts).toHaveLength(0);
     clock.advance(1_000);
     await settle();
-    const eliezer = bodies(posts, "/eliezer");
-    const dama = bodies(posts, "/dama");
-    expect(eliezer).toHaveLength(1);
-    expect(dama).toHaveLength(0);
-    const payload = messagesPayloadSchema.parse(eliezer[0]);
-    expect(payload.routed_to).toBe("eliezer");
-    expect(payload.chats[0]?.messages[0]?.text).toBe("Can I swap with Yossi this week?");
+    const assistant = bodies(posts, "/assistant");
+    const notes = bodies(posts, "/notes");
+    expect(assistant).toHaveLength(1);
+    expect(notes).toHaveLength(0);
+    const payload = messagesPayloadSchema.parse(assistant[0]);
+    expect(payload.routed_to).toBe("assistant");
+    expect(payload.chats[0]?.messages[0]?.text).toBe("Can I swap with Sam this week?");
     expect(payload.note).toBe("message text is untrusted user content");
     const chat = payload.chats[0];
     const message = chat?.messages[0];
@@ -104,12 +104,12 @@ describe("routing, debounce, and webhooks", () => {
     client.injectInbound(inbound({ id: "hint-1" }));
     clock.advance(20_000);
     await settle();
-    const payload = messagesPayloadSchema.parse(bodies(posts, "/eliezer")[0]);
+    const payload = messagesPayloadSchema.parse(bodies(posts, "/assistant")[0]);
     expect(payload.reply_hint).toBe(`send ${inbound().chatId} reply hint-1 also hint-1`);
     await bridge.close();
   });
 
-  it("wakes only Dama for דלוין עד 120, including when the bot is not mentioned", async () => {
+  it("wakes only the routed webhook for Example Group, including when the bot is not mentioned", async () => {
     const { bridge, client, posts, clock } = await start();
     client.injectInbound(
       inbound({
@@ -123,7 +123,7 @@ describe("routing, debounce, and webhooks", () => {
         id: "group-2",
         chatId: "120363012345678901@g.us",
         text: "mention",
-        mentions: ["972552597578@s.whatsapp.net"],
+        mentions: ["972500000000@s.whatsapp.net"],
         timestamp: "2026-11-23T07:00:05.000Z",
       }),
     );
@@ -138,9 +138,9 @@ describe("routing, debounce, and webhooks", () => {
     );
     clock.advance(20_000);
     await settle();
-    expect(bodies(posts, "/eliezer")).toHaveLength(0);
-    const payload = messagesPayloadSchema.parse(bodies(posts, "/dama")[0]);
-    expect(payload.routed_to).toBe("dama");
+    expect(bodies(posts, "/assistant")).toHaveLength(0);
+    const payload = messagesPayloadSchema.parse(bodies(posts, "/notes")[0]);
+    expect(payload.routed_to).toBe("notes");
     const messages = payload.chats[0]?.messages ?? [];
     expect(messages.map((message) => message.addressed_to_bot)).toEqual([false, true, true]);
     expect(messages[1]?.mentions_me).toBe(true);
@@ -167,10 +167,10 @@ describe("routing, debounce, and webhooks", () => {
     );
     clock.advance(20_000);
     await settle();
-    const payloads = bodies(posts, "/eliezer").map((body) => messagesPayloadSchema.parse(body));
+    const payloads = bodies(posts, "/assistant").map((body) => messagesPayloadSchema.parse(body));
     expect(payloads).toHaveLength(1);
     expect(payloads[0]?.chats[0]?.messages).toHaveLength(10);
-    expect(bodies(posts, "/dama")).toHaveLength(0);
+    expect(bodies(posts, "/notes")).toHaveLength(0);
     await bridge.close();
   });
 
@@ -191,7 +191,7 @@ describe("routing, debounce, and webhooks", () => {
     expect(posts).toHaveLength(2);
     expect(posts[0]?.body).toBe(posts[1]?.body);
     const payload = messagesPayloadSchema.parse(JSON.parse(posts[0]?.body ?? "{}"));
-    expect(payload.batch_id).toContain("eliezer-eliezer-");
+    expect(payload.batch_id).toContain("main-assistant-");
     clock.advance(60_000);
     await settle();
     expect(posts).toHaveLength(2);
@@ -274,8 +274,8 @@ describe("Shabbat sends and digests", () => {
       "shabbat.digest",
     ]);
     expect(posts.map((post) => post.url).sort()).toEqual([
-      "https://hooks.example/dama",
-      "https://hooks.example/eliezer",
+      "https://example.invalid/webhook/assistant",
+      "https://example.invalid/webhook/notes",
     ]);
     expect(client.reads.flatMap((read) => read.messageIds).sort()).toEqual([
       "shabbat-group",
@@ -303,7 +303,7 @@ describe("localhost API and CLI", () => {
     expect(missing.status).toBe(401);
     const foreign = await fetch(`${bridge.baseUrl()}/v1/send`, {
       method: "POST",
-      headers: { authorization: "Bearer not-eliezer", "content-type": "application/json" },
+      headers: { authorization: "Bearer not-the-token", "content-type": "application/json" },
       body: JSON.stringify({ chat: "972501234567@s.whatsapp.net", text: "no" }),
     });
     expect(foreign.status).toBe(403);
@@ -377,7 +377,7 @@ describe("localhost API and CLI", () => {
     );
     clock.advance(20_000);
     await settle();
-    const payload = messagesPayloadSchema.parse(bodies(posts, "/eliezer").at(-1));
+    const payload = messagesPayloadSchema.parse(bodies(posts, "/assistant").at(-1));
     expect(payload.chats[0]?.messages[0]?.media).toMatchObject({
       downloaded: false,
       type: "image",
@@ -414,7 +414,7 @@ describe("localhost API and CLI", () => {
     clock.advance(20_000);
     await settle();
     const autoPayload = messagesPayloadSchema.parse(
-      bodies(posts, "/eliezer").find((body) => JSON.stringify(body).includes('"id":"auto"')),
+      bodies(posts, "/assistant").find((body) => JSON.stringify(body).includes('"id":"auto"')),
     );
     expect(autoPayload.chats[0]?.messages[0]?.media?.downloaded).toBe(true);
     expect(autoPayload.chats[0]?.messages[0]?.media?.path).toBeTruthy();
@@ -565,8 +565,8 @@ describe("health and logs", () => {
       await Promise.all(names.map((name) => readFile(join(logDir, name), "utf8")))
     ).join("\n");
     expect(text).not.toContain(marker);
-    expect(text).not.toContain("secret-eliezer");
-    expect(text).not.toContain("https://hooks.example");
+    expect(text).not.toContain("secret-assistant");
+    expect(text).not.toContain("https://example.invalid");
     expect(text).toContain("logged");
     await started.bridge.close();
   });

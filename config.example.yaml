@@ -1,17 +1,18 @@
-# Example config. Copy to the data directory on the box (not committed with real values).
+# Example config. Copy to the data directory and set real values there.
+# Set shabbat.source.geonameid to a real city id before use.
 # Secrets live in secrets.json, mode 600, outside git.
 api: { host: 127.0.0.1, port: 8787 }
-timezone: Asia/Jerusalem
+timezone: UTC
 account:
-  name: eliezer
-  phone: "+972552597578"
-  session_dir: accounts/eliezer/auth
+  name: main
+  phone: "+972500000000"
+  session_dir: accounts/main/auth
 shabbat:
   enabled: true
   source:
     provider: hebcal
     calendar_url: "https://www.hebcal.com/hebcal"
-    geonameid: 293788 # Ramat Gan. Jerusalem: 281184
+    geonameid: 0 # set a real city id
     israel: true # i=on, one-day yom tov (except Rosh Hashanah)
     havdalah: tzeit # M=on, nightfall
   start_time: "12:00" # Friday, and erev yom tov
@@ -20,11 +21,8 @@ shabbat:
   refresh: weekly
   inbound_wake: hold
 routing:
-  default: eliezer # key in secrets.json
-  chats:
-    - name: "דלוין עד 120" # resolved to a JID at startup and saved
-      bot: dama
-      mode: all # all | mentions_only
+  default: assistant # key in secrets.json
+  chats: []
   ignore_chats: []
 media:
   default: metadata_only # type, size, caption; download only after approval
@@ -34,4 +32,4 @@ retention:
   text: forever
 debounce: { quiet_sec: 20, max_wait_sec: 90 }
 rate_limit: { per_minute: 6, min_gap_sec: 4, typing: true }
-chat_aliases: { family: "דלוין עד 120" }
+chat_aliases: {}

@@ -5,11 +5,11 @@ const oneKey = { api: {} };
 const named = { api: { token_key: "assistant" } };
 
 describe("resolveApiToken", () => {
-  it("resolves the only entry, including a historical key name", () => {
+  it("resolves the only entry", () => {
     const secrets = parseSecrets(
       JSON.stringify({
         webhooks: {},
-        api_tokens: { eliezer: "test-token" },
+        api_tokens: { assistant: "test-token" },
       }),
     );
     expect(resolveApiToken(oneKey, secrets)).toBe("test-token");
