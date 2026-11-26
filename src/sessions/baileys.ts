@@ -225,8 +225,11 @@ export interface BaileysClientOptions {
    * Ignored when `socketFactory` is set.
    */
   allowRealSocket?: boolean;
-  /** Structured logs. Every connection close is written with its status code. */
-  logger?: { info: (obj: Record<string, unknown>) => void };
+  /** Structured logs. Connection events use `info`. Baileys warnings use `warn` when set. */
+  logger?: {
+    info: (obj: Record<string, unknown>) => void;
+    warn?: (obj: Record<string, unknown>) => void;
+  };
 }
 
 type ListenerMap = {
@@ -487,9 +490,9 @@ export function mapBaileysMessage(
   return message;
 }
 
-interface SilentLogger {
+interface BaileysLogger {
   level: string;
-  child(obj: Record<string, unknown>): SilentLogger;
+  child(obj: Record<string, unknown>): BaileysLogger;
   trace(obj: unknown, msg?: string): void;
   debug(obj: unknown, msg?: string): void;
   info(obj: unknown, msg?: string): void;
@@ -497,17 +500,128 @@ interface SilentLogger {
   error(obj: unknown, msg?: string): void;
 }
 
-function silentLogger(): SilentLogger {
-  const logger: SilentLogger = {
-    level: "silent",
-    child: () => logger,
-    trace: () => undefined,
-    debug: () => undefined,
-    info: () => undefined,
-    warn: () => undefined,
-    error: () => undefined,
+const SECRET_LOG_KEYS = new Set([
+  "message",
+  "messages",
+  "conversation",
+  "text",
+  "caption",
+  "content",
+  "body",
+  "mediaKey",
+  "fileSha256",
+  "fileEncSha256",
+  "jpegThumbnail",
+  "directPath",
+  "url",
+  "qr",
+  "pairingCode",
+  "private",
+  "privateKey",
+  "secret",
+  "identityKey",
+  "senderKey",
+  "enc",
+  "scanLengths",
+  "scansSidecar",
+  "firstFrameSidecar",
+  "streamingSidecar",
+  "mediaKeyTimestamp",
+  "pushName",
+  "notify",
+  "verifiedBizName",
+  "verifiedName",
+]);
+
+const JID_IN_TEXT = /[0-9A-Za-z._:-]+@(?:s\.whatsapp\.net|c\.us|g\.us|lid|newsletter|broadcast)/g;
+const LONG_DIGITS = /\d{7,}/g;
+const LONG_TOKEN = /\b[A-Za-z0-9+/]{40,}={0,2}\b/g;
+
+/** Drop phone numbers, JIDs, and long tokens from a log string. */
+function redactLogText(value: string): string {
+  return value
+    .replace(JID_IN_TEXT, "[jid]")
+    .replace(LONG_DIGITS, "[redacted]")
+    .replace(LONG_TOKEN, "[redacted]");
+}
+
+function redactLogValue(value: unknown, depth: number): unknown {
+  if (depth > 6) return "[redacted]";
+  if (typeof value === "string") return redactLogText(value).slice(0, 300);
+  if (typeof value === "number" || typeof value === "boolean" || value === null) return value;
+  if (value === undefined) return undefined;
+  if (typeof value === "bigint") return redactLogText(value.toString());
+  if (value instanceof Uint8Array || Buffer.isBuffer(value)) return "[binary]";
+  if (value instanceof Error) {
+    const statusCode = disconnectCode(value);
+    const error: Record<string, unknown> = {
+      name: value.name,
+      message: redactLogText(value.message).slice(0, 300),
+    };
+    if (statusCode !== undefined) error.statusCode = statusCode;
+    return error;
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => redactLogValue(item, depth + 1));
+  }
+  if (!isRecord(value)) return "[redacted]";
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value).slice(0, 40)) {
+    if (SECRET_LOG_KEYS.has(key)) {
+      out[key] = "[redacted]";
+      continue;
+    }
+    out[key] = redactLogValue(value[key], depth + 1);
+  }
+  return out;
+}
+
+/**
+ * Baileys logger at warn. trace, debug, and info are dropped.
+ * Warn and error records are redacted before they reach the bridge log.
+ */
+export function createBaileysLogger(
+  sink: { warn(obj: Record<string, unknown>): void },
+  bindings: Record<string, unknown> = {},
+): BaileysLogger {
+  const write = (level: "warn" | "error", obj: unknown, msg?: string): void => {
+    const record: Record<string, unknown> = { ...bindings };
+    if (isRecord(obj)) {
+      const fields = redactLogValue(obj, 0);
+      if (isRecord(fields)) Object.assign(record, fields);
+    } else if (typeof obj === "string" && msg === undefined) {
+      record.msg = redactLogText(obj).slice(0, 300);
+    }
+    if (typeof msg === "string") record.msg = redactLogText(msg).slice(0, 300);
+    record.event = "baileys";
+    record.level = level;
+    sink.warn(record);
   };
-  return logger;
+  return {
+    level: "warn",
+    child(extra) {
+      const redacted = redactLogValue(extra, 0);
+      const merged = isRecord(redacted) ? { ...bindings, ...redacted } : { ...bindings };
+      delete merged.event;
+      delete merged.level;
+      return createBaileysLogger(sink, merged);
+    },
+    trace() {
+      return undefined;
+    },
+    debug() {
+      return undefined;
+    },
+    info() {
+      return undefined;
+    },
+    warn(obj, msg) {
+      write("warn", obj, msg);
+    },
+    error(obj, msg) {
+      write("error", obj, msg);
+    },
+  };
 }
 
 function toBaileysContent(input: AdapterSendInput): AnyMessageContent {
@@ -540,8 +654,21 @@ function toBaileysContent(input: AdapterSendInput): AnyMessageContent {
  * Build the real socket. Not called unless `allowRealSocket` is set.
  * History sync is off. The library default would pull full history and mark us online.
  */
-function openBaileysSocket(auth: AuthenticationState, purpose: LinkPurpose): AdapterSocket {
-  const logger = silentLogger();
+function openBaileysSocket(
+  auth: AuthenticationState,
+  purpose: LinkPurpose,
+  log?: {
+    info: (obj: Record<string, unknown>) => void;
+    warn?: (obj: Record<string, unknown>) => void;
+  },
+): AdapterSocket {
+  const logger = createBaileysLogger({
+    warn(obj) {
+      if (!log) return;
+      if (log.warn) log.warn(obj);
+      else log.info(obj);
+    },
+  });
   const link = linkSocketConfig(purpose);
   const sock = makeWASocket({
     auth,
@@ -988,7 +1115,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     if (!this.options.allowRealSocket || !this.baileysAuth) {
       throw new TransportError("not_connected", "Refusing to open a WhatsApp socket");
     }
-    return openBaileysSocket(this.baileysAuth, this.linkPurpose);
+    return openBaileysSocket(this.baileysAuth, this.linkPurpose, this.options.logger);
   }
 
   /**
