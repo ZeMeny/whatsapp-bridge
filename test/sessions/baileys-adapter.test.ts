@@ -447,6 +447,7 @@ describe("BaileysWhatsAppClient", () => {
     await flush();
     const socket = sockets[0];
 
+    // This append is a year-old backlog, not an offline delivery, so it stays dropped.
     socket?.emitUpsert({
       type: "append",
       messages: [message({ key: { ...message().key, id: "history" } })],

@@ -38,7 +38,7 @@ Deployment-specific notes live in a separate private repo.
 ## Architecture
 
 1. **Session.** One Baileys socket. Auth state is `useMultiFileAuthState` under `account.session_dir`. Reconnect with backoff. `loggedOut` moves to `needs_relink` and emits `account.logged_out` on the default webhook.
-2. **Ingest.** `messages.upsert` of type `notify` only. The stored account id is the config account name passed by the caller. Media bytes are not downloaded unless configured or requested.
+2. **Ingest.** `messages.upsert` of type `notify`, and type `append` when the message is an offline delivery rather than history sync. The stored account id is the config account name passed by the caller. Media bytes are not downloaded unless configured or requested.
 3. **Router.** Config table. The default webhook receives chats that are not listed. A listed chat goes only to the bot named for it. `ignore_chats` are stored and do not wake.
 4. **Dedup.** UNIQUE on `(account, chat_id, msg_id)`. `fromMe` is stored and does not wake. Status and protocol messages are not stored. Reactions and edits are stored and do not wake.
 5. **Debouncer.** One wake per destination bot.

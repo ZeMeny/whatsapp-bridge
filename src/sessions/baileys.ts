@@ -92,6 +92,13 @@ export function linkSocketConfig(purpose: LinkPurpose): {
 }
 
 const MEDIA_CACHE_LIMIT = 500;
+/** Phone/host clock skew allowed when an append is judged as offline delivery. */
+const OFFLINE_SKEW_MS = 2 * 60 * 1000;
+/**
+ * Appends older than this are history. The first socket of a process has no
+ * earlier live timestamp, so this bound is the whole window until a reconnect.
+ */
+const OFFLINE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const WRAPPERS = [
   "ephemeralMessage",
   "viewOnceMessage",
@@ -266,6 +273,25 @@ function timestampIso(value: unknown): string | undefined {
   return date.toISOString();
 }
 
+function messageMillis(value: unknown): number | undefined {
+  const iso = timestampIso(value);
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? undefined : ms;
+}
+
+/**
+ * History-sync notification (protocol type 5). Baileys upserts that stanza
+ * itself; the old chats inside it are `messaging-history.set`, not this event.
+ */
+function isHistorySync(raw: AdapterMessage): boolean {
+  const content = isRecord(raw.message) ? unwrap(raw.message) : undefined;
+  if (!content || !isRecord(content.protocolMessage)) return false;
+  const protocol = content.protocolMessage;
+  if (protocol.type === 5 || protocol.type === "HISTORY_SYNC_NOTIFICATION") return true;
+  return isRecord(protocol.historySyncNotification);
+}
+
 function unwrap(message: Record<string, unknown>): Record<string, unknown> {
   let current = message;
   for (let depth = 0; depth < 5; depth += 1) {
@@ -348,9 +374,9 @@ function mediaCacheKey(chatId: string, messageId: string): string {
 }
 
 /**
- * Map one Baileys notify message into the transport shape.
+ * Map one Baileys message into the transport shape.
  * Returns undefined when the payload cannot satisfy the transport contract.
- * `append` and `prepend` never reach this function.
+ * Callers pass live `notify` messages and offline `append` deliveries.
  */
 export function mapBaileysMessage(
   raw: AdapterMessage,
@@ -625,6 +651,15 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private opening = false;
   private session = 0;
   private attempt = 0;
+  /** Last moment this process had a live socket. Copied onto the next socket. */
+  private liveAt: number | undefined;
+  /** True after the first open or live notify, so a later socket can tell a gap. */
+  private sawLive = false;
+  /**
+   * Start of the gap for appends on this socket.
+   * Undefined on the process's first socket, which uses {@link OFFLINE_MAX_AGE_MS}.
+   */
+  private offlineFloor: number | undefined;
   private intentionalDisconnect = false;
   private pairingStopped = false;
   private requirePairing = false;
@@ -1016,6 +1051,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private attach(socket: AdapterSocket, auth: AuthLoaderResult): void {
+    this.offlineFloor = this.sawLive ? this.liveAt : undefined;
     this.socket = socket;
     socket.onConnection((update) => {
       if (update.connection === "close") this.logClose(update);
@@ -1081,6 +1117,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private async handleOpen(): Promise<void> {
+    this.noteLive();
     const paired = this.state === "needs_relink" || this.pairRestartPending;
     this.pairRestartPending = false;
     this.attempt = 0;
@@ -1210,13 +1247,48 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.setState({ state: "needs_relink" });
   }
 
+  private noteLive(): void {
+    this.liveAt = Date.now();
+    this.sawLive = true;
+  }
+
+  /**
+   * `notify` is a message that arrived on the open socket.
+   * Baileys 7.0.0-rc14 maps `node.attrs.offline` to upsert type `append` and
+   * does not put that attribute on the event (`messages-recv.js`, and
+   * `chats.js` `upsertMessage`). The same type is used for our own echo, for
+   * notification stubs, and for the history-sync notification stanza. Old
+   * chats from history sync are `messaging-history.set`, which this adapter
+   * does not listen to.
+   * An append is kept when it is not `fromMe`, not a history-sync notification,
+   * and not older than the previous live socket. That floor is at most seven
+   * days, so a fresh process still accepts a recent offline queue and still
+   * drops a backlog.
+   */
   private onUpsert(upsert: AdapterUpsert): void {
-    // Live messages are `notify`. `append` is history. `prepend` is not a current
-    // Baileys type; anything else is dropped so ingest does not see a backlog.
-    // A notify that carries requestId is still delivered: rc14 blocks the spoof
-    // those ids were used for, and offline delivery uses the same field.
-    if (upsert.type !== "notify") return;
-    for (const raw of upsert.messages ?? []) {
+    if (upsert.type === "notify") {
+      this.noteLive();
+      this.emitMessages(upsert.messages);
+      return;
+    }
+    if (upsert.type !== "append") return;
+    const now = Date.now();
+    const offline = (upsert.messages ?? []).filter(
+      (raw) => raw.key?.fromMe !== true && !isHistorySync(raw) && this.inOfflineWindow(raw, now),
+    );
+    this.emitMessages(offline);
+  }
+
+  private inOfflineWindow(raw: AdapterMessage, now: number): boolean {
+    const ms = messageMillis(raw.messageTimestamp);
+    if (ms === undefined) return false;
+    const recent = now - OFFLINE_MAX_AGE_MS;
+    const anchor = this.offlineFloor === undefined ? recent : Math.max(this.offlineFloor, recent);
+    return ms >= anchor - OFFLINE_SKEW_MS && ms <= now + OFFLINE_SKEW_MS;
+  }
+
+  private emitMessages(messages: readonly AdapterMessage[] | undefined): void {
+    for (const raw of messages ?? []) {
       const message = mapBaileysMessage(raw, this.accountJids());
       if (!message) continue;
       if (message.media) this.rememberMedia(message.chatId, message.id, raw);
