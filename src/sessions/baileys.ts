@@ -545,6 +545,30 @@ function redactLogText(value: string): string {
     .replace(LONG_TOKEN, "[redacted]");
 }
 
+/**
+ * Outbox failure text. Keeps the Baileys status and message, and strips
+ * phone numbers, JIDs, and the outbound body.
+ */
+function failureReason(
+  error: unknown,
+  fallback: string,
+  secrets: readonly (string | undefined)[],
+): string {
+  const code = disconnectCode(error);
+  let text = error instanceof Error && error.message.trim() !== "" ? error.message : fallback;
+  for (const secret of secrets) {
+    const trimmed = secret?.trim() ?? "";
+    if (trimmed === "") continue;
+    text = text.split(trimmed).join("[redacted]");
+  }
+  text = redactLogText(text)
+    .replace(/[ \t]+/g, " ")
+    .trim();
+  if (text === "") text = fallback;
+  const reason = code === undefined ? text : `${text} (${code})`;
+  return reason.slice(0, 200);
+}
+
 function redactLogValue(value: unknown, depth: number): unknown {
   if (depth > 6) return "[redacted]";
   if (typeof value === "string") return redactLogText(value).slice(0, 300);
@@ -958,7 +982,13 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       return { id: result.id };
     } catch (error) {
       if (error instanceof TransportError) throw error;
-      throw new TransportError("invalid_message", "WhatsApp did not accept the message");
+      throw new TransportError(
+        "invalid_message",
+        failureReason(error, "WhatsApp did not accept the message", [
+          message.text,
+          message.media?.caption,
+        ]),
+      );
     }
   }
 

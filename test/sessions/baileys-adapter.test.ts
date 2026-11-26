@@ -62,6 +62,7 @@ class MockSocket implements AdapterSocket {
   ended = false;
   pairingCode = "ABCD2345";
   failDownload = false;
+  sendError: unknown;
   private connection: ((update: AdapterConnectionUpdate) => void) | undefined;
   private upsert: ((upsert: AdapterUpsert) => void) | undefined;
   private creds: (() => void) | undefined;
@@ -91,6 +92,7 @@ class MockSocket implements AdapterSocket {
   }
 
   async sendMessage(input: AdapterSendInput): Promise<{ id: string }> {
+    if (this.sendError) throw this.sendError;
     this.sent.push(input);
     return { id: `out-${this.sent.length}` };
   }
@@ -710,6 +712,30 @@ describe("BaileysWhatsAppClient", () => {
       client.downloadMedia({ chatId: "972501234567@s.whatsapp.net", messageId: "pic" }),
       "media_unavailable",
     );
+  });
+
+  it("keeps the Baileys status and redacts the text in a send failure", async () => {
+    const { client, sockets } = await setup({ registered: true });
+    await client.connect();
+    const socket = sockets[0];
+    socket?.emitConnection({ connection: "open" });
+    await flush();
+    const text = "outbound phrase";
+    if (socket) {
+      socket.sendError = Object.assign(
+        new Error(`no session for 972501234567@s.whatsapp.net: ${text}`),
+        {
+          output: { statusCode: 428 },
+        },
+      );
+    }
+    await expect(
+      client.send({ chatId: "972501234567@s.whatsapp.net", text }),
+    ).rejects.toMatchObject({
+      code: "invalid_message",
+      message: "no session for [jid]: [redacted] (428)",
+    });
+    await client.disconnect();
   });
 
   it("returns an 8-character pairing code and rejects a bad one", async () => {
