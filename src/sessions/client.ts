@@ -141,9 +141,9 @@ export interface DownloadMediaInput {
 
 export interface WhatsAppClientEvents {
   /**
-   * One live inbound item from `messages.upsert` of type `notify`.
-   * History sync is not emitted. The adapter drops `append` and `prepend`,
-   * so ingest does not need a separate field for them.
+   * One inbound item from `messages.upsert`.
+   * `notify` is a live message. `append` is an offline user message in a
+   * private chat or a group, within 14 days. `prepend` is not emitted.
    */
   message: InboundMessage;
   /** The session state changed. */

@@ -62,6 +62,7 @@ class MockSocket implements AdapterSocket {
   ended = false;
   pairingCode = "ABCD2345";
   failDownload = false;
+  sendError: unknown;
   private connection: ((update: AdapterConnectionUpdate) => void) | undefined;
   private upsert: ((upsert: AdapterUpsert) => void) | undefined;
   private creds: (() => void) | undefined;
@@ -91,6 +92,7 @@ class MockSocket implements AdapterSocket {
   }
 
   async sendMessage(input: AdapterSendInput): Promise<{ id: string }> {
+    if (this.sendError) throw this.sendError;
     this.sent.push(input);
     return { id: `out-${this.sent.length}` };
   }
@@ -437,6 +439,75 @@ describe("BaileysWhatsAppClient", () => {
     expect(sockets).toHaveLength(3);
   });
 
+  it("logs the close code and the downtime when the socket opens again", async () => {
+    useFakeTime();
+    const lines: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          lines.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionLost } } },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    sockets[1]?.emitConnection({ connection: "open" });
+    await flush();
+
+    expect(lines).toContainEqual({ event: "connection_close", statusCode: 408 });
+    expect(lines).toContainEqual({ event: "reconnect", statusCode: 408, downtimeMs: 1_000 });
+    await client.disconnect();
+  });
+
+  it("ignores a close from a socket that is no longer current", async () => {
+    useFakeTime();
+    const lines: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          lines.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionLost } } },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    sockets[1]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[1]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionClosed } } },
+    });
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: 500 } } },
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flush();
+    sockets[2]?.emitConnection({ connection: "open" });
+    await flush();
+
+    expect(lines.some((line) => line.statusCode === 500)).toBe(false);
+    expect(lines).toContainEqual({ event: "reconnect", statusCode: 428, downtimeMs: 2_000 });
+    await client.disconnect();
+  });
+
   it("drops append and prepend and maps notify messages", async () => {
     const meId = "972500000000:1@s.whatsapp.net";
     const { client, sockets } = await setup({ registered: true, meId });
@@ -447,6 +518,7 @@ describe("BaileysWhatsAppClient", () => {
     await flush();
     const socket = sockets[0];
 
+    // This append is a year-old backlog, not an offline delivery, so it stays dropped.
     socket?.emitUpsert({
       type: "append",
       messages: [message({ key: { ...message().key, id: "history" } })],
@@ -598,6 +670,87 @@ describe("BaileysWhatsAppClient", () => {
     expect(delivered[9]?.sender).toBeUndefined();
   });
 
+  it("keeps an offline append inside 14 days, including after a restart, and drops the rest", async () => {
+    const day = 24 * 60 * 60;
+    const now = Math.floor(Date.now() / 1000);
+    const { client, sockets } = await setup({ registered: true });
+    const delivered: string[] = [];
+    client.on("message", (inbound) => delivered.push(inbound.id));
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[0]?.emitUpsert({
+      type: "notify",
+      messages: [message({ key: { ...message().key, id: "live" } })],
+    });
+    sockets[0]?.emitUpsert({
+      type: "append",
+      messages: [
+        message({
+          key: { ...message().key, id: "keep-13d" },
+          messageTimestamp: now - 13 * day,
+        }),
+        message({
+          key: { ...message().key, id: "drop-15d" },
+          messageTimestamp: now - 15 * day,
+        }),
+        message({
+          key: { ...message().key, id: "keep-5m" },
+          messageTimestamp: now + 5 * 60,
+        }),
+        message({
+          key: { ...message().key, id: "drop-15m" },
+          messageTimestamp: now + 15 * 60,
+        }),
+        message({
+          key: { remoteJid: "1234567890@lid", fromMe: false, id: "keep-lid" },
+          messageTimestamp: now,
+          message: { conversation: "lid note" },
+        }),
+        message({
+          key: { remoteJid: "111111111111111111@newsletter", fromMe: false, id: "news" },
+          messageTimestamp: now,
+          message: { conversation: "newsletter note" },
+        }),
+        message({
+          key: { remoteJid: "972501234567@s.whatsapp.net", fromMe: false, id: "call" },
+          messageTimestamp: now,
+          message: { call: { callKey: "offer" } },
+        }),
+        message({
+          key: { remoteJid: "status@broadcast", fromMe: false, id: "status-append" },
+          messageTimestamp: now,
+          message: { conversation: "status note" },
+        }),
+        {
+          key: { ...message().key, id: "stub" },
+          messageTimestamp: now,
+          messageStubType: 1,
+        },
+      ],
+    });
+    expect(delivered).toEqual(["live", "keep-13d", "keep-5m", "keep-lid"]);
+    await client.disconnect();
+
+    const restarted = await setup({ registered: true });
+    const again: string[] = [];
+    restarted.client.on("message", (inbound) => again.push(inbound.id));
+    await restarted.client.connect();
+    restarted.sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    restarted.sockets[0]?.emitUpsert({
+      type: "append",
+      messages: [
+        message({
+          key: { ...message().key, id: "after-restart" },
+          messageTimestamp: now - 13 * day,
+        }),
+      ],
+    });
+    expect(again).toEqual(["after-restart"]);
+    await restarted.client.disconnect();
+  });
+
   it("sends, sets presence, marks read, and downloads cached media", async () => {
     const { client, sockets } = await setup({ registered: true });
     await client.connect();
@@ -680,6 +833,51 @@ describe("BaileysWhatsAppClient", () => {
       client.downloadMedia({ chatId: "972501234567@s.whatsapp.net", messageId: "pic" }),
       "media_unavailable",
     );
+  });
+
+  it("keeps the Baileys status and redacts the text in a send failure", async () => {
+    const { client, sockets } = await setup({ registered: true });
+    await client.connect();
+    const socket = sockets[0];
+    socket?.emitConnection({ connection: "open" });
+    await flush();
+    const text = "outbound phrase";
+    if (socket) {
+      socket.sendError = Object.assign(
+        new Error(`no session for 972501234567@s.whatsapp.net: ${text}`),
+        {
+          output: { statusCode: 428 },
+        },
+      );
+    }
+    await expect(
+      client.send({ chatId: "972501234567@s.whatsapp.net", text }),
+    ).rejects.toMatchObject({
+      code: "invalid_message",
+      message: "(428) no session for [jid]: [redacted]",
+    });
+    if (socket) {
+      socket.sendError = Object.assign(new Error("no session for the chat"), {
+        output: { statusCode: 428 },
+      });
+    }
+    await expect(
+      client.send({ chatId: "972501234567@s.whatsapp.net", text: "session" }),
+    ).rejects.toMatchObject({
+      code: "invalid_message",
+      message: "(428) no session for the chat",
+    });
+    const long = "x".repeat(400);
+    if (socket) {
+      socket.sendError = Object.assign(new Error(long), { output: { statusCode: 463 } });
+    }
+    await expect(
+      client.send({ chatId: "972501234567@s.whatsapp.net", text: "outbound phrase" }),
+    ).rejects.toSatisfy((error: unknown) => {
+      const message = error instanceof Error ? error.message : "";
+      return message.startsWith("(463) ") && message.length <= 200 && message.includes("463");
+    });
+    await client.disconnect();
   });
 
   it("returns an 8-character pairing code and rejects a bad one", async () => {

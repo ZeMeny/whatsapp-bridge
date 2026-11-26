@@ -26,6 +26,9 @@ const client = new BaileysWhatsAppClient({
     info(obj) {
       logger.info(obj);
     },
+    warn(obj) {
+      logger.warn(obj);
+    },
   },
 });
 const bridge = await Bridge.start({
