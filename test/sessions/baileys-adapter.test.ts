@@ -437,6 +437,35 @@ describe("BaileysWhatsAppClient", () => {
     expect(sockets).toHaveLength(3);
   });
 
+  it("logs the close code and the downtime when the socket opens again", async () => {
+    useFakeTime();
+    const lines: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          lines.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionLost } } },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    sockets[1]?.emitConnection({ connection: "open" });
+    await flush();
+
+    expect(lines).toContainEqual({ event: "connection_close", statusCode: 408 });
+    expect(lines).toContainEqual({ event: "reconnect", statusCode: 408, downtimeMs: 1_000 });
+    await client.disconnect();
+  });
+
   it("drops append and prepend and maps notify messages", async () => {
     const meId = "972500000000:1@s.whatsapp.net";
     const { client, sockets } = await setup({ registered: true, meId });

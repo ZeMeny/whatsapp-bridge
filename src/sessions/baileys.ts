@@ -778,6 +778,9 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private opening = false;
   private session = 0;
   private attempt = 0;
+  /** When the current gap started, and the close code that opened it. */
+  private closedAt: number | undefined;
+  private lastCloseCode: number | null = null;
   /** Last moment this process had a live socket. Copied onto the next socket. */
   private liveAt: number | undefined;
   /** True after the first open or live notify, so a later socket can tell a gap. */
@@ -1244,6 +1247,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private async handleOpen(): Promise<void> {
+    this.logReconnect();
     this.noteLive();
     const paired = this.state === "needs_relink" || this.pairRestartPending;
     this.pairRestartPending = false;
@@ -1263,8 +1267,19 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private logClose(update: AdapterConnectionUpdate): void {
-    const statusCode = disconnectCode(update.lastDisconnect?.error);
-    this.options.logger?.info({ event: "connection_close", statusCode: statusCode ?? null });
+    const statusCode = disconnectCode(update.lastDisconnect?.error) ?? null;
+    this.closedAt = Date.now();
+    this.lastCloseCode = statusCode;
+    this.options.logger?.info({ event: "connection_close", statusCode });
+  }
+
+  /** Close code plus how long the socket stayed down, written when it opens again. */
+  private logReconnect(): void {
+    if (this.closedAt === undefined) return;
+    const downtimeMs = Math.max(0, Date.now() - this.closedAt);
+    const statusCode = this.lastCloseCode;
+    this.closedAt = undefined;
+    this.options.logger?.info({ event: "reconnect", statusCode, downtimeMs });
   }
 
   private handleClose(update: AdapterConnectionUpdate): void {
