@@ -22,9 +22,8 @@ import {
 /**
  * Baileys 7.0.0-rc14 emits a message delivered with the stanza `offline`
  * attribute as `messages.upsert` type `append` (`lib/Socket/messages-recv.js`).
- * The attribute is not on the event. History sync of old chats is a separate
- * `messaging-history.set` path; an append that is still a backlog is an old
- * message or a history-sync protocol notification (proto type 5).
+ * The attribute is not on the event. An append is kept for a private chat or a
+ * group when it has user content and its timestamp is within 14 days.
  */
 
 const PRIVATE = "972501234567@s.whatsapp.net";
@@ -184,6 +183,17 @@ describe("offline append delivery", () => {
           chatMessage("offline-self", PRIVATE, deliveredAt, true),
           chatMessage("history-old", PRIVATE, deliveredAt - 45 * DAY_SEC, false),
           historySync(deliveredAt),
+          {
+            key: { remoteJid: "111111111111111111@newsletter", fromMe: false, id: "news-1" },
+            messageTimestamp: deliveredAt,
+            pushName: "Ada",
+            message: { conversation: "newsletter note" },
+          },
+          {
+            key: { remoteJid: PRIVATE, fromMe: false, id: "call-offer" },
+            messageTimestamp: deliveredAt,
+            message: { call: { callKey: "offer" } },
+          },
         ],
       });
 
@@ -200,6 +210,9 @@ describe("offline append delivery", () => {
       ]);
       expect(idsIn(posts, "/assistant")).toEqual(["offline-private"]);
       expect(idsIn(posts, "/notes")).toEqual(["offline-group"]);
+      expect(JSON.stringify(posts)).not.toContain("news-1");
+      expect(JSON.stringify(posts)).not.toContain("call-offer");
+      expect(bridge.history({ chatId: "111111111111111111@newsletter", limit: 10 })).toEqual([]);
     } finally {
       await bridge.close();
     }

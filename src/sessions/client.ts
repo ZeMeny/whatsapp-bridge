@@ -142,8 +142,8 @@ export interface DownloadMediaInput {
 export interface WhatsAppClientEvents {
   /**
    * One inbound item from `messages.upsert`.
-   * `notify` is a live message. `append` is emitted only for an offline
-   * delivery, not for history sync. `prepend` is not emitted.
+   * `notify` is a live message. `append` is an offline user message in a
+   * private chat or a group, within 14 days. `prepend` is not emitted.
    */
   message: InboundMessage;
   /** The session state changed. */

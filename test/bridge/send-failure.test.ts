@@ -93,9 +93,10 @@ describe("outbox send failures", () => {
       const text = "outbound phrase";
       const socket = sockets[0];
       if (!socket) throw new Error("missing socket");
-      socket.sendError = Object.assign(new Error(`no session for ${PRIVATE}: ${text}`), {
-        output: { statusCode: 428 },
-      });
+      socket.sendError = Object.assign(
+        new Error(`no session for +972 50-123-4567 and ${PRIVATE}: ${text}`),
+        { output: { statusCode: 428 } },
+      );
       socket.emitConnection({ connection: "open" });
       bridge.enqueue({ chatId: PRIVATE, text });
       clock.advance(0);
@@ -103,9 +104,11 @@ describe("outbox send failures", () => {
 
       const failed = bridge.listOutbox("failed");
       expect(failed).toHaveLength(1);
-      expect(failed[0]?.error).toBe("no session for [jid]: [redacted] (428)");
+      expect(failed[0]?.error).toBe("(428) no session for [redacted] and [jid]: [redacted]");
       expect(failed[0]?.error).not.toContain(text);
       expect(failed[0]?.error).not.toContain("972501234567");
+      expect(failed[0]?.error).not.toContain("50-123-4567");
+      expect(failed[0]?.error?.startsWith("(428) ")).toBe(true);
       expect(failed[0]?.error).not.toBe("WhatsApp did not accept the message");
       const notice = posts.find((post) => post.body.includes("outbox.failed"));
       expect(notice?.body).not.toContain(text);

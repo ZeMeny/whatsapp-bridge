@@ -92,13 +92,10 @@ export function linkSocketConfig(purpose: LinkPurpose): {
 }
 
 const MEDIA_CACHE_LIMIT = 500;
-/** Phone/host clock skew allowed when an append is judged as offline delivery. */
-const OFFLINE_SKEW_MS = 2 * 60 * 1000;
-/**
- * Appends older than this are history. The first socket of a process has no
- * earlier live timestamp, so this bound is the whole window until a reconnect.
- */
-const OFFLINE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Offline appends older than this are left out. History sync is already disabled. */
+const OFFLINE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+/** How far ahead of this host an offline timestamp may be. */
+const OFFLINE_FUTURE_MS = 10 * 60 * 1000;
 const WRAPPERS = [
   "ephemeralMessage",
   "viewOnceMessage",
@@ -283,16 +280,35 @@ function messageMillis(value: unknown): number | undefined {
   return Number.isNaN(ms) ? undefined : ms;
 }
 
-/**
- * History-sync notification (protocol type 5). Baileys upserts that stanza
- * itself; the old chats inside it are `messaging-history.set`, not this event.
- */
-function isHistorySync(raw: AdapterMessage): boolean {
+/** Private chats and groups. Newsletters, status, and other servers are not. */
+function isOfflineChat(jid: string): boolean {
+  if (jid === "" || jid === "status@broadcast") return false;
+  return jid.endsWith("@s.whatsapp.net") || jid.endsWith("@lid") || jid.endsWith("@g.us");
+}
+
+const USER_CONTENT_KEYS = [
+  "extendedTextMessage",
+  "imageMessage",
+  "videoMessage",
+  "audioMessage",
+  "documentMessage",
+  "stickerMessage",
+  "reactionMessage",
+  "contactMessage",
+  "contactsArrayMessage",
+  "locationMessage",
+  "liveLocationMessage",
+  "pollCreationMessage",
+] as const;
+
+/** Text, media, or a reaction. Stubs, protocol messages, and call offers are not. */
+function hasUserMessageContent(raw: AdapterMessage): boolean {
+  if (raw.messageStubType !== undefined && raw.messageStubType !== null) return false;
   const content = isRecord(raw.message) ? unwrap(raw.message) : undefined;
-  if (!content || !isRecord(content.protocolMessage)) return false;
-  const protocol = content.protocolMessage;
-  if (protocol.type === 5 || protocol.type === "HISTORY_SYNC_NOTIFICATION") return true;
-  return isRecord(protocol.historySyncNotification);
+  if (!content) return false;
+  if (isRecord(content.protocolMessage) || isRecord(content.call)) return false;
+  if (typeof content.conversation === "string" && content.conversation.trim() !== "") return true;
+  return USER_CONTENT_KEYS.some((key) => isRecord(content[key]));
 }
 
 function unwrap(message: Record<string, unknown>): Record<string, unknown> {
@@ -531,23 +547,95 @@ const SECRET_LOG_KEYS = new Set([
   "notify",
   "verifiedBizName",
   "verifiedName",
+  "node",
+  "xml",
+  "stanza",
+  "payload",
+  "fullNode",
 ]);
 
-const JID_IN_TEXT = /[0-9A-Za-z._:-]+@(?:s\.whatsapp\.net|c\.us|g\.us|lid|newsletter|broadcast)/g;
-const LONG_DIGITS = /\d{7,}/g;
-const LONG_TOKEN = /\b[A-Za-z0-9+/]{40,}={0,2}\b/g;
+const FAILURE_REASON_MAX = 200;
 
-/** Drop phone numbers, JIDs, and long tokens from a log string. */
+function isDigitChar(char: string): boolean {
+  return char >= "0" && char <= "9";
+}
+
+function isPhoneSeparator(char: string): boolean {
+  return char === " " || char === "-" || char === "(" || char === ")" || char === ".";
+}
+
+function looksLikeDate(span: string): boolean {
+  return (
+    /^\+?\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(span) || /^\d{1,2}[-/.]\d{1,2}[-/.]\d{4}$/.test(span)
+  );
+}
+
+/** Replace phone-shaped spans, including spaces, dashes, and parentheses. */
+function redactPhones(value: string): string {
+  let out = "";
+  let index = 0;
+  while (index < value.length) {
+    const char = value[index] ?? "";
+    const prev = index > 0 ? (value[index - 1] ?? "") : "";
+    const next = value[index + 1] ?? "";
+    const starts =
+      (char === "+" && isDigitChar(next)) ||
+      (char === "(" && isDigitChar(next)) ||
+      (isDigitChar(char) && !isDigitChar(prev));
+    if (!starts) {
+      out += char;
+      index += 1;
+      continue;
+    }
+    let end = char === "+" ? index + 1 : index;
+    let digits = 0;
+    while (end < value.length) {
+      const current = value[end] ?? "";
+      if (isDigitChar(current)) {
+        digits += 1;
+        end += 1;
+        continue;
+      }
+      if (isPhoneSeparator(current)) {
+        let look = end + 1;
+        while (look < value.length && isPhoneSeparator(value[look] ?? "")) look += 1;
+        if (isDigitChar(value[look] ?? "")) {
+          end = look;
+          continue;
+        }
+      }
+      break;
+    }
+    while (end > index && !isDigitChar(value[end - 1] ?? "")) end -= 1;
+    const span = value.slice(index, end);
+    if (digits >= 7 && !looksLikeDate(span)) {
+      out += "[redacted]";
+      index = end;
+      continue;
+    }
+    out += span;
+    index = Math.max(end, index + 1);
+  }
+  return out;
+}
+
+/** Drop phone numbers, JIDs, stanza bodies, and long tokens from a log string. */
 function redactLogText(value: string): string {
-  return value
-    .replace(JID_IN_TEXT, "[jid]")
-    .replace(LONG_DIGITS, "[redacted]")
-    .replace(LONG_TOKEN, "[redacted]");
+  const withoutBodies = value.replace(
+    /<(body|conversation)\b[^>]*>[\s\S]*?<\/\1>/gi,
+    "<$1>[redacted]</$1>",
+  );
+  const withoutJids = withoutBodies.replace(
+    /[0-9A-Za-z._:-]+@(?:s\.whatsapp\.net|c\.us|g\.us|lid|newsletter|broadcast)/g,
+    "[jid]",
+  );
+  return redactPhones(withoutJids).replace(/\b[A-Za-z0-9+/]{40,}={0,2}\b/g, "[redacted]");
 }
 
 /**
- * Outbox failure text. Keeps the Baileys status and message, and strips
- * phone numbers, JIDs, and the outbound body.
+ * Outbox failure text. The status code stays at the front.
+ * Phone numbers, JIDs, stanza bodies, and a long outbound body are removed.
+ * A short body is not spliced out of the Baileys sentence.
  */
 function failureReason(
   error: unknown,
@@ -558,15 +646,16 @@ function failureReason(
   let text = error instanceof Error && error.message.trim() !== "" ? error.message : fallback;
   for (const secret of secrets) {
     const trimmed = secret?.trim() ?? "";
-    if (trimmed === "") continue;
+    if (trimmed.length < 8) continue;
     text = text.split(trimmed).join("[redacted]");
   }
   text = redactLogText(text)
     .replace(/[ \t]+/g, " ")
     .trim();
   if (text === "") text = fallback;
-  const reason = code === undefined ? text : `${text} (${code})`;
-  return reason.slice(0, 200);
+  if (code === undefined) return text.slice(0, FAILURE_REASON_MAX);
+  const prefix = `(${code}) `;
+  return prefix + text.slice(0, Math.max(0, FAILURE_REASON_MAX - prefix.length));
 }
 
 function redactLogValue(value: unknown, depth: number): unknown {
@@ -788,7 +877,8 @@ function openBaileysSocket(
 
 /**
  * One WhatsApp account over Baileys.
- * `fromMe`, status, and protocol items are still delivered; ingest decides what wakes a bot.
+ * A live `notify` still delivers `fromMe`, status, and protocol items; ingest decides what wakes.
+ * An `append` is delivered only for an offline user message in a private chat or a group.
  */
 export class BaileysWhatsAppClient implements WhatsAppClient {
   private state: ConnectionState = "disconnected";
@@ -805,15 +895,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   /** When the current gap started, and the close code that opened it. */
   private closedAt: number | undefined;
   private lastCloseCode: number | null = null;
-  /** Last moment this process had a live socket. Copied onto the next socket. */
-  private liveAt: number | undefined;
-  /** True after the first open or live notify, so a later socket can tell a gap. */
-  private sawLive = false;
-  /**
-   * Start of the gap for appends on this socket.
-   * Undefined on the process's first socket, which uses {@link OFFLINE_MAX_AGE_MS}.
-   */
-  private offlineFloor: number | undefined;
+  /** Latest socket this client attached. A close from an older socket is ignored. */
+  private lastSocket: AdapterSocket | undefined;
   private intentionalDisconnect = false;
   private pairingStopped = false;
   private requirePairing = false;
@@ -1211,10 +1294,12 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private attach(socket: AdapterSocket, auth: AuthLoaderResult): void {
-    this.offlineFloor = this.sawLive ? this.liveAt : undefined;
+    this.lastSocket = socket;
     this.socket = socket;
     socket.onConnection((update) => {
-      if (update.connection === "close") this.logClose(update);
+      const current =
+        this.socket === socket || (this.socket === undefined && this.lastSocket === socket);
+      if (update.connection === "close" && current) this.logClose(update);
       if (this.socket !== socket) return;
       this.onConnection(update);
     });
@@ -1278,7 +1363,6 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
 
   private async handleOpen(): Promise<void> {
     this.logReconnect();
-    this.noteLive();
     const paired = this.state === "needs_relink" || this.pairRestartPending;
     this.pairRestartPending = false;
     this.attempt = 0;
@@ -1419,44 +1503,37 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.setState({ state: "needs_relink" });
   }
 
-  private noteLive(): void {
-    this.liveAt = Date.now();
-    this.sawLive = true;
-  }
-
   /**
    * `notify` is a message that arrived on the open socket.
    * Baileys 7.0.0-rc14 maps `node.attrs.offline` to upsert type `append` and
-   * does not put that attribute on the event (`messages-recv.js`, and
-   * `chats.js` `upsertMessage`). The same type is used for our own echo, for
-   * notification stubs, and for the history-sync notification stanza. Old
-   * chats from history sync are `messaging-history.set`, which this adapter
-   * does not listen to.
-   * An append is kept when it is not `fromMe`, not a history-sync notification,
-   * and not older than the previous live socket. That floor is at most seven
-   * days, so a fresh process still accepts a recent offline queue and still
-   * drops a backlog.
+   * does not put that attribute on the event. History sync of old chats is
+   * `messaging-history.set`, and this socket leaves that sync off.
+   * An append is kept for a private chat or a group when it carries user
+   * content and its timestamp is within 14 days, or at most 10 minutes ahead.
    */
   private onUpsert(upsert: AdapterUpsert): void {
     if (upsert.type === "notify") {
-      this.noteLive();
       this.emitMessages(upsert.messages);
       return;
     }
     if (upsert.type !== "append") return;
     const now = Date.now();
     const offline = (upsert.messages ?? []).filter(
-      (raw) => raw.key?.fromMe !== true && !isHistorySync(raw) && this.inOfflineWindow(raw, now),
+      (raw) => raw.key?.fromMe !== true && this.isOfflineUserMessage(raw, now),
     );
     this.emitMessages(offline);
+  }
+
+  private isOfflineUserMessage(raw: AdapterMessage, now: number): boolean {
+    const chatId = raw.key?.remoteJid?.trim() ?? "";
+    if (!isOfflineChat(chatId) || !hasUserMessageContent(raw)) return false;
+    return this.inOfflineWindow(raw, now);
   }
 
   private inOfflineWindow(raw: AdapterMessage, now: number): boolean {
     const ms = messageMillis(raw.messageTimestamp);
     if (ms === undefined) return false;
-    const recent = now - OFFLINE_MAX_AGE_MS;
-    const anchor = this.offlineFloor === undefined ? recent : Math.max(this.offlineFloor, recent);
-    return ms >= anchor - OFFLINE_SKEW_MS && ms <= now + OFFLINE_SKEW_MS;
+    return ms >= now - OFFLINE_MAX_AGE_MS && ms <= now + OFFLINE_FUTURE_MS;
   }
 
   private emitMessages(messages: readonly AdapterMessage[] | undefined): void {
@@ -1548,3 +1625,43 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     for (const listener of [...this.accountListeners]) listener(notice);
   }
 }
+
+const guardedConsoles = new WeakSet<object>();
+
+/** True when a console argument carries a libsignal session key. */
+function hasSessionKeyMaterial(value: unknown, depth = 0, seen?: WeakSet<object>): boolean {
+  if (depth > 5 || value === null || typeof value !== "object") return false;
+  const obj = value;
+  const visited = seen ?? new WeakSet<object>();
+  if (visited.has(obj)) return false;
+  visited.add(obj);
+  if (Array.isArray(obj))
+    return obj.some((item) => hasSessionKeyMaterial(item, depth + 1, visited));
+  const record = obj as Record<string, unknown>;
+  if ("baseKey" in record || "remoteIdentityKey" in record) return true;
+  return Object.values(record).some((item) => hasSessionKeyMaterial(item, depth + 1, visited));
+}
+
+/**
+ * libsignal prints session objects, including baseKey and remoteIdentityKey,
+ * with console.info and console.warn. Drop those calls. Other console output stays.
+ */
+function guardSessionConsole(method: "info" | "warn" | "error"): void {
+  const current = console[method];
+  if (guardedConsoles.has(current)) return;
+  const wrapped = (...args: unknown[]): void => {
+    if (args.some((arg) => hasSessionKeyMaterial(arg))) return;
+    current.apply(console, args);
+  };
+  guardedConsoles.add(wrapped);
+  console[method] = wrapped as typeof console.info;
+}
+
+/** Drop libsignal session dumps on the current console methods. Other output stays. */
+export function installLibsignalConsoleGuards(): void {
+  guardSessionConsole("info");
+  guardSessionConsole("warn");
+  guardSessionConsole("error");
+}
+
+installLibsignalConsoleGuards();

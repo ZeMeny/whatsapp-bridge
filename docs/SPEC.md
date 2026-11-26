@@ -38,9 +38,9 @@ Deployment-specific notes live in a separate private repo.
 ## Architecture
 
 1. **Session.** One Baileys socket. Auth state is `useMultiFileAuthState` under `account.session_dir`. Reconnect with backoff. `loggedOut` moves to `needs_relink` and emits `account.logged_out` on the default webhook.
-2. **Ingest.** `messages.upsert` of type `notify`, and type `append` when the message is an offline delivery rather than history sync. The stored account id is the config account name passed by the caller. Media bytes are not downloaded unless configured or requested.
+2. **Ingest.** `messages.upsert` of type `notify`, and type `append` for an offline user message in a private chat (`@s.whatsapp.net` or `@lid`) or a group (`@g.us`) whose timestamp is within the last 14 days and at most 10 minutes ahead. Newsletters, status, protocol messages, notification stubs, and call offers are not taken from `append`. The stored account id is the config account name passed by the caller. Media bytes are not downloaded unless configured or requested.
 3. **Router.** Config table. The default webhook receives chats that are not listed. A listed chat goes only to the bot named for it. `ignore_chats` are stored and do not wake.
-4. **Dedup.** UNIQUE on `(account, chat_id, msg_id)`. `fromMe` is stored and does not wake. Status and protocol messages are not stored. Reactions and edits are stored and do not wake.
+4. **Dedup.** UNIQUE on `(account, chat_id, msg_id)`. A live `fromMe` message is stored and does not wake. An offline `append` from this account is not stored. Status and protocol messages are not stored. Reactions and edits are stored and do not wake.
 5. **Debouncer.** One wake per destination bot.
 6. **Webhook dispatcher.** POST with retry and backoff, up to an hour. `batch_id` is the idempotency key. After a successful delivery outside the quiet window, the bridge marks the messages read. Inside the window the mark waits until after the digest.
 7. **Outbox.** Shabbat check, rate limit, typing, then send. Statuses: `queued | held_shabbat | sending | sent | failed | cancelled`.
@@ -215,7 +215,7 @@ Deployment-specific notes live in a separate private repo. Do not copy `config.e
 
 ## Observability
 
-JSON logs (pino) with daily rotation and 14 days. Info logs record ids, chat, and status, without message text and without secrets.
+JSON logs (pino) with daily rotation and 14 days. Info logs record ids, chat, and status, without message text and without secrets. Baileys warnings and an outbox failure reason omit phone numbers, stanza bodies, and session keys.
 
 `GET /health` returns `state`, `last_inbound_at`, `last_outbound_at`, `outbox_pending`, `held_shabbat`, `webhook_failures_24h`, `last_webhook_ok_at`, `hebcal_cache_age`, `uptime`, and `version`. HTTP 200 when the account is up. HTTP 503 when the state is `needs_relink` or a webhook has been failing for more than an hour.
 

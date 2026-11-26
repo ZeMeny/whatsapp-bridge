@@ -54,4 +54,27 @@ describe("Baileys logger", () => {
     expect(String(lines[1]?.msg)).toContain("[redacted]");
     expect(String(lines[1]?.msg)).not.toContain("1234567890");
   });
+
+  it("redacts spaced phone numbers and stanza bodies", () => {
+    const lines: Record<string, unknown>[] = [];
+    const logger = createBaileysLogger({
+      warn(obj) {
+        lines.push(obj);
+      },
+    });
+    const body = "parcel left at the gate";
+    logger.warn(
+      {
+        node: `<message from="+972 50-123-4567"><body>${body}</body></message>`,
+      },
+      `mex failed for (972) 50-123-4567 and 972-50-123-4567 on 2026-11-26 <body>${body}</body>`,
+    );
+    const encoded = JSON.stringify(lines);
+    expect(lines[0]?.node).toBe("[redacted]");
+    expect(encoded).not.toContain(body);
+    expect(encoded).not.toContain("50-123-4567");
+    expect(encoded).not.toContain("(972)");
+    expect(encoded).toContain("2026-11-26");
+    expect(String(lines[0]?.msg)).toContain("<body>[redacted]</body>");
+  });
 });
