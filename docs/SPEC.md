@@ -43,7 +43,7 @@ Deployment-specific notes live in a separate private repo.
 4. **Dedup.** UNIQUE on `(account, chat_id, msg_id)`. A live `fromMe` message is stored and does not wake. An offline `append` from this account is not stored. Status and protocol messages are not stored. Reactions and edits are stored and do not wake.
 5. **Debouncer.** One wake per destination bot.
 6. **Webhook dispatcher.** POST with retry and backoff, up to an hour. `batch_id` is the idempotency key. After a successful delivery outside the quiet window, the bridge marks the messages read. Inside the window the mark waits until after the digest.
-7. **Outbox.** Shabbat check, rate limit, typing, then send. Statuses: `queued | held_shabbat | sending | sent | failed | cancelled`.
+7. **Outbox.** Shabbat check, rate limit, typing, then send. Statuses: `queued | held_shabbat | sending | sent | failed | cancelled`. Typing (`composing` and `paused`) is best-effort: the failure is logged with the real reason and does not fail the row. A `paused` failure after a successful send leaves the row `sent`. A transient connection failure (408, 428, connection closed, or not connected) before the message is handed to the socket requeues the row, at most two attempts, until a `connected` event and a short `notBefore`. A failure from the send itself stays `failed` and is not retried.
 8. **HTTP API and `wab`.**
 9. **Hebcal client** with a disk cache.
 10. **Health and logs.**
@@ -215,7 +215,7 @@ Deployment-specific notes live in a separate private repo. Do not copy `config.e
 
 ## Observability
 
-JSON logs (pino) with daily rotation and 14 days. Info logs record ids, chat, and status, without message text and without secrets. Baileys warnings and an outbox failure reason omit phone numbers, stanza bodies, and session keys.
+JSON logs (pino) with daily rotation and 14 days. Info logs record ids, chat, and status, without message text and without secrets. Baileys warnings, a presence warning, and an outbox failure reason omit phone numbers, stanza bodies, and session keys.
 
 `GET /health` returns `state`, `last_inbound_at`, `last_outbound_at`, `outbox_pending`, `held_shabbat`, `webhook_failures_24h`, `last_webhook_ok_at`, `hebcal_cache_age`, `uptime`, and `version`. HTTP 200 when the account is up. HTTP 503 when the state is `needs_relink` or a webhook has been failing for more than an hour.
 

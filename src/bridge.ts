@@ -66,7 +66,7 @@ export class Bridge {
     private readonly clock: Clock,
     private readonly dataDir: string,
     private readonly version: string,
-    private readonly log: { info: (obj: Record<string, unknown>) => void },
+    private readonly log: BridgeLog,
     private readonly apiToken: string,
   ) {
     this.startedAt = clock.now();
@@ -83,7 +83,7 @@ export class Bridge {
     fetchImpl?: typeof fetch;
     postImpl?: WebhookPost;
     version?: string;
-    logger?: { info: (obj: Record<string, unknown>) => void };
+    logger?: BridgeLog;
   }): Promise<Bridge> {
     const clock = options.clock ?? systemClock();
     const secretsPath = join(options.dataDir, "secrets.json");
@@ -130,12 +130,14 @@ export class Bridge {
       calendar,
       client: options.client,
     });
+    const log = await openLog(options.logger, join(options.dataDir, "logs"), clock.now());
     const outbox = new Outbox({
       db,
       clock,
       config,
       calendar,
       client: options.client,
+      logger: log,
       onFailed: (row) => {
         void dispatcher.deliver(config.routing.default, {
           type: "outbox.failed",
@@ -145,8 +147,6 @@ export class Bridge {
         });
       },
     });
-    const log =
-      options.logger ?? (await createBridgeLogger(join(options.dataDir, "logs"), clock.now()));
     const bridge = new Bridge(
       config,
       db,
@@ -505,6 +505,33 @@ export class Bridge {
       this.log.info({ event: "shabbat_end" });
     }, delay);
   }
+}
+
+interface BridgeLog {
+  info: (obj: Record<string, unknown>) => void;
+  warn?: (obj: Record<string, unknown>) => void;
+}
+
+async function openLog(
+  given: BridgeLog | undefined,
+  logDir: string,
+  nowMs: number,
+): Promise<BridgeLog> {
+  if (given) {
+    return {
+      info: (obj) => given.info(obj),
+      warn: (obj) => given.warn?.(obj),
+    };
+  }
+  const fileLogger = await createBridgeLogger(logDir, nowMs);
+  return {
+    info: (obj) => {
+      fileLogger.info(obj);
+    },
+    warn: (obj) => {
+      fileLogger.warn(obj);
+    },
+  };
 }
 
 function accountBody(account: string, notice: AccountNotice): Record<string, unknown> {

@@ -50,6 +50,7 @@ import {
   type WhatsAppClient,
   type WhatsAppClientEvents,
 } from "./client.js";
+import { disconnectCode, failureReason, redactLogText } from "./failure-reason.js";
 import { ensurePrivateDir, restrictTree } from "../permissions.js";
 import { QR_WINDOW_MS, QrWindow, deleteQrPng, type AccountNotice } from "./qr.js";
 
@@ -379,15 +380,6 @@ function userPart(jid: string | null | undefined): string {
   return jid.split("@")[0]?.split(":")[0] ?? "";
 }
 
-function disconnectCode(error: unknown): number | undefined {
-  if (!isRecord(error)) return undefined;
-  if (isRecord(error.output) && typeof error.output.statusCode === "number") {
-    return error.output.statusCode;
-  }
-  if (typeof error.statusCode === "number") return error.statusCode;
-  return undefined;
-}
-
 function mediaCacheKey(chatId: string, messageId: string): string {
   return `${chatId}\0${messageId}`;
 }
@@ -553,110 +545,6 @@ const SECRET_LOG_KEYS = new Set([
   "payload",
   "fullNode",
 ]);
-
-const FAILURE_REASON_MAX = 200;
-
-function isDigitChar(char: string): boolean {
-  return char >= "0" && char <= "9";
-}
-
-function isPhoneSeparator(char: string): boolean {
-  return char === " " || char === "-" || char === "(" || char === ")" || char === ".";
-}
-
-function looksLikeDate(span: string): boolean {
-  return (
-    /^\+?\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(span) || /^\d{1,2}[-/.]\d{1,2}[-/.]\d{4}$/.test(span)
-  );
-}
-
-/** Replace phone-shaped spans, including spaces, dashes, and parentheses. */
-function redactPhones(value: string): string {
-  let out = "";
-  let index = 0;
-  while (index < value.length) {
-    const char = value[index] ?? "";
-    const prev = index > 0 ? (value[index - 1] ?? "") : "";
-    const next = value[index + 1] ?? "";
-    const starts =
-      (char === "+" && isDigitChar(next)) ||
-      (char === "(" && isDigitChar(next)) ||
-      (isDigitChar(char) && !isDigitChar(prev));
-    if (!starts) {
-      out += char;
-      index += 1;
-      continue;
-    }
-    let end = char === "+" ? index + 1 : index;
-    let digits = 0;
-    while (end < value.length) {
-      const current = value[end] ?? "";
-      if (isDigitChar(current)) {
-        digits += 1;
-        end += 1;
-        continue;
-      }
-      if (isPhoneSeparator(current)) {
-        let look = end + 1;
-        while (look < value.length && isPhoneSeparator(value[look] ?? "")) look += 1;
-        if (isDigitChar(value[look] ?? "")) {
-          end = look;
-          continue;
-        }
-      }
-      break;
-    }
-    while (end > index && !isDigitChar(value[end - 1] ?? "")) end -= 1;
-    const span = value.slice(index, end);
-    if (digits >= 7 && !looksLikeDate(span)) {
-      out += "[redacted]";
-      index = end;
-      continue;
-    }
-    out += span;
-    index = Math.max(end, index + 1);
-  }
-  return out;
-}
-
-/** Drop phone numbers, JIDs, stanza bodies, and long tokens from a log string. */
-function redactLogText(value: string): string {
-  const withoutBodies = value.replace(
-    /<(body|conversation)\b[^>]*>[\s\S]*?<\/\1>/gi,
-    "<$1>[redacted]</$1>",
-  );
-  const withoutJids = withoutBodies.replace(
-    /[0-9A-Za-z._:-]+@(?:s\.whatsapp\.net|c\.us|g\.us|lid|newsletter|broadcast)/g,
-    "[jid]",
-  );
-  return redactPhones(withoutJids).replace(/\b[A-Za-z0-9+/]{40,}={0,2}\b/g, "[redacted]");
-}
-
-/**
- * Outbox failure text. The status code stays at the front.
- * Phone numbers, JIDs, stanza bodies, and a long outbound body are removed.
- * A short body is not spliced out of the Baileys sentence.
- */
-function failureReason(
-  error: unknown,
-  fallback: string,
-  secrets: readonly (string | undefined)[],
-): string {
-  const code = disconnectCode(error);
-  let text = error instanceof Error && error.message.trim() !== "" ? error.message : fallback;
-  for (const secret of secrets) {
-    const trimmed = secret?.trim() ?? "";
-    if (trimmed.length < 8) continue;
-    text = text.split(trimmed).join("[redacted]");
-  }
-  text = redactLogText(text)
-    .replace(/[ \t]+/g, " ")
-    .trim();
-  if (text === "") text = fallback;
-  if (code === undefined) return text.slice(0, FAILURE_REASON_MAX);
-  const prefix = `(${code}) `;
-  return prefix + text.slice(0, Math.max(0, FAILURE_REASON_MAX - prefix.length));
-}
 
 function redactLogValue(value: unknown, depth: number): unknown {
   if (depth > 6) return "[redacted]";
@@ -1082,7 +970,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       await this.requireSocket().sendPresence(update);
     } catch (error) {
       if (error instanceof TransportError) throw error;
-      throw new TransportError("invalid_message", "WhatsApp did not accept the presence update");
+      throw new TransportError(
+        "invalid_message",
+        failureReason(error, "WhatsApp did not accept the presence update", []),
+      );
     }
   }
 
