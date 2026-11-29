@@ -102,6 +102,32 @@ describe("outbox presence failures", () => {
     }
   });
 
+  it("does not requeue a transient paused error after the send is committed", async () => {
+    const { bridge, client, clock } = await start();
+    try {
+      client.failPresence((update: PresenceUpdate) =>
+        update.scope === "chat" && update.presence === "paused" ? closedSocket(428) : undefined,
+      );
+      bridge.enqueue({ chatId: CHAT, text: "See you Monday" });
+      clock.advance(0);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        queued: bridge.listOutbox("queued").length,
+        sends: client.sent.length,
+      }).toEqual({ status: ["sent"], queued: 0, sends: 1 });
+
+      await reconnect(client, clock);
+      expect({
+        status: statuses(bridge),
+        queued: bridge.listOutbox("queued").length,
+        sends: client.sent.length,
+      }).toEqual({ status: ["sent"], queued: 0, sends: 1 });
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it("requeues a composing failure when the socket is closed and sends once after reconnect", async () => {
     const { bridge, client, clock } = await start();
     try {

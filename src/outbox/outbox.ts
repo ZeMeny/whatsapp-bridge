@@ -197,22 +197,38 @@ export class Outbox {
       this.logSend("outbox_send_start", next);
       const sent = await this.sendRow(next, destination);
       cancelTimeout();
-      if (this.sendAbandoned.has(next.id)) return;
-      const current = this.options.db.getOutbox(next.id);
-      if (!current || current.status !== "sending") return;
-      this.storeOutbound(next, sent);
-      this.options.db.updateOutbox(next.id, { status: "sent", attempts: 0 });
-      this.logSend("outbox_sent", next);
-    } catch (error) {
-      cancelTimeout();
-      if (this.sendAbandoned.has(next.id) || error instanceof SendAbandoned) return;
-      if (error instanceof SendDeferred) {
-        this.deferUntilReconnect(next, error.cause);
+      if (this.sendAbandoned.has(next.id)) {
+        this.forgetSend(next.id);
         return;
       }
       const current = this.options.db.getOutbox(next.id);
-      if (!current || current.status !== "sending") return;
+      if (!current || current.status !== "sending") {
+        this.forgetSend(next.id);
+        return;
+      }
+      this.storeOutbound(next, sent);
+      this.options.db.updateOutbox(next.id, { status: "sent", attempts: 0 });
+      this.logSend("outbox_sent", next);
+      this.forgetSend(next.id);
+      await this.pauseAfter(next, sent.chatId);
+    } catch (error) {
+      cancelTimeout();
+      if (this.sendAbandoned.has(next.id) || error instanceof SendAbandoned) {
+        this.forgetSend(next.id);
+        return;
+      }
+      const current = this.options.db.getOutbox(next.id);
+      if (!current || current.status !== "sending") {
+        this.forgetSend(next.id);
+        return;
+      }
+      if (error instanceof SendDeferred) {
+        this.forgetSend(next.id);
+        this.deferUntilReconnect(current, error.cause);
+        return;
+      }
       this.fail(current, error);
+      this.forgetSend(next.id);
     }
   }
 
@@ -385,6 +401,12 @@ export class Outbox {
     this.sendServer.set(row.id, jidServer(chatId));
   }
 
+  /** Drop per-send bookkeeping once the send has settled. */
+  private forgetSend(id: string): void {
+    this.sendAbandoned.delete(id);
+    this.sendServer.delete(id);
+  }
+
   private logSend(event: string, row: OutboxRow, reason?: string): void {
     const payload: Record<string, unknown> = {
       event,
@@ -501,18 +523,22 @@ export class Outbox {
       throw error;
     }
     this.assertActive(row.id);
-    if (typing) {
-      try {
-        await this.options.client.setPresence({
-          scope: "chat",
-          chatId: destination,
-          presence: "paused",
-        });
-      } catch (error) {
-        this.warn("presence_failed", row, error);
-      }
-    }
     return { id, chatId: destination };
+  }
+
+  /** `paused` is outside the send deadline. A failure here does not change `sent`. */
+  private async pauseAfter(row: OutboxRow, destination: string): Promise<void> {
+    if (!this.options.config.rate_limit.typing) return;
+    try {
+      await this.options.client.setPresence({
+        scope: "chat",
+        chatId: destination,
+        presence: "paused",
+      });
+    } catch (error) {
+      this.warn("presence_failed", row, error);
+      if (isTransientConnectionFailure(error)) throw new SendDeferred(error);
+    }
   }
 
   private assertActive(id: string): void {

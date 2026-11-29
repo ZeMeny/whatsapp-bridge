@@ -9,8 +9,9 @@
  * Stored values are copies, so a test can mutate the object it passed in.
  * {@link failPresence} and {@link failSend} throw instead of recording a call.
  * {@link holdSends} records the message and leaves {@link send} pending until
- * {@link releaseSend}. {@link setLidMapping} is the stored PN-to-LID mapping
- * returned by {@link lidForPn}.
+ * {@link releaseSend} or {@link rejectSend}. {@link holdPaused} leaves a
+ * `paused` presence pending until {@link releasePaused}. {@link setLidMapping}
+ * is the stored PN-to-LID mapping returned by {@link lidForPn}.
  */
 
 import {
@@ -63,7 +64,9 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private chats: { id: string; name: string }[] = [];
   private jids: string[] = [];
   private nextId = 0;
-  private heldSends: ((result: SendResult) => void)[] | undefined;
+  private heldSends:
+    { resolve: (result: SendResult) => void; reject: (error: Error) => void }[] | undefined;
+  private heldPaused: (() => void)[] | undefined;
   private readonly lidByPn = new Map<string, string>();
   private presenceFault: ((update: PresenceUpdate) => unknown) | undefined;
   private sendFault: ((message: OutboundMessage) => unknown) | undefined;
@@ -105,8 +108,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.sent.push(copy(message));
     if (this.heldSends) {
       const held = this.heldSends;
-      return new Promise((resolve) => {
-        held.push(resolve);
+      return new Promise((resolve, reject) => {
+        held.push({ resolve, reject });
       });
     }
     this.nextId += 1;
@@ -119,6 +122,12 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     const fault = this.presenceFault?.(update);
     if (fault !== undefined) throw thrown(fault);
     this.presence.push(copy(update));
+    if (this.heldPaused && update.scope === "chat" && update.presence === "paused") {
+      const held = this.heldPaused;
+      return new Promise((resolve) => {
+        held.push(resolve);
+      });
+    }
   }
 
   /**
@@ -146,16 +155,35 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.heldSends = [];
   }
 
+  /** Leave `paused` presence pending after it is recorded. */
+  holdPaused(): void {
+    this.heldPaused = [];
+  }
+
   /** Complete the oldest {@link holdSends} call. `id` overrides the generated id. */
   releaseSend(id?: string): void {
-    const resolve = this.heldSends?.shift();
-    if (!resolve) throw new Error("no held send");
+    const held = this.heldSends?.shift();
+    if (!held) throw new Error("no held send");
     if (id !== undefined) {
-      resolve({ id });
+      held.resolve({ id });
       return;
     }
     this.nextId += 1;
-    resolve({ id: `fake-${this.nextId}` });
+    held.resolve({ id: `fake-${this.nextId}` });
+  }
+
+  /** Reject the oldest {@link holdSends} call. */
+  rejectSend(error: Error): void {
+    const held = this.heldSends?.shift();
+    if (!held) throw new Error("no held send");
+    held.reject(error);
+  }
+
+  /** Complete the oldest {@link holdPaused} call. */
+  releasePaused(): void {
+    const resolve = this.heldPaused?.shift();
+    if (!resolve) throw new Error("no held presence");
+    resolve();
   }
 
   /** Remember a PN JID → LID JID mapping. Does not query WhatsApp. */
