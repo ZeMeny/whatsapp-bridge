@@ -1,0 +1,257 @@
+/**
+ * Outbox send timeout, late result, restart, and logs (issue 21).
+ * A never-resolving `send()` must become `failed` when the clock passes
+ * `outbox.send_timeout_ms`, with no retry. A result that arrives after that
+ * must not send again or change the status. `resume()` must not send a row
+ * that already entered `send()`. Logs for start, sent, and failure must not
+ * carry a JID or a body. These cases fail until that behavior exists.
+ */
+
+import { afterEach, describe, expect, it } from "vitest";
+import { Bridge } from "../../src/bridge.js";
+import type { ManualClock } from "../../src/clock.js";
+import { FakeWhatsAppClient } from "../../src/sessions/fake.js";
+import {
+  cleanupDirs,
+  fetchFeed,
+  mondayClock,
+  novemberFeed,
+  settle,
+  tempDir,
+  writeBridgeFiles,
+} from "../helpers.js";
+
+const PN = "972501234567@s.whatsapp.net";
+const GROUP = "120363012345678901@g.us";
+const TEXT = "See you Monday";
+const SEND_TIMEOUT_MS = 5_000;
+
+afterEach(cleanupDirs);
+
+async function start(options?: { hold?: boolean }): Promise<{
+  bridge: Bridge;
+  client: FakeWhatsAppClient;
+  clock: ManualClock;
+  logs: Record<string, unknown>[];
+  dir: string;
+}> {
+  const dir = await tempDir();
+  await writeBridgeFiles(dir, { shabbat: false, sendTimeoutMs: SEND_TIMEOUT_MS });
+  const clock = mondayClock();
+  const client = new FakeWhatsAppClient();
+  if (options?.hold) client.holdSends();
+  const logs: Record<string, unknown>[] = [];
+  const bridge = await Bridge.start({
+    dataDir: dir,
+    client,
+    clock,
+    fetchImpl: fetchFeed(novemberFeed()),
+    logger: {
+      info(obj) {
+        logs.push(obj);
+      },
+      warn(obj) {
+        logs.push(obj);
+      },
+    },
+  });
+  return { bridge, client, clock, logs, dir };
+}
+
+async function reconnect(client: FakeWhatsAppClient, clock: ManualClock): Promise<void> {
+  client.emitConnection({ state: "disconnected" });
+  client.emitConnection({ state: "connecting" });
+  client.emitConnection({ state: "connected" });
+  clock.advance(120_000);
+  await settle();
+}
+
+function statuses(bridge: Bridge): string[] {
+  return bridge.listOutbox().map((row) => row.status);
+}
+
+function expectNoChatOrBody(line: Record<string, unknown>, digits: string): void {
+  const raw = JSON.stringify(line);
+  expect(raw).not.toContain(digits);
+  expect(raw).not.toContain(TEXT);
+  expect(line).not.toHaveProperty("chatId");
+  expect(line).not.toHaveProperty("text");
+}
+
+describe("outbox send timeout", () => {
+  it("fails a never-resolving send after the configured timeout without retrying", async () => {
+    const { bridge, client, clock } = await start({ hold: true });
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      expect(client.sent).toHaveLength(1);
+      expect(statuses(bridge)).toEqual(["sending"]);
+
+      clock.advance(SEND_TIMEOUT_MS - 1);
+      await settle();
+      expect(statuses(bridge)).toEqual(["sending"]);
+
+      clock.advance(1);
+      await settle();
+      const row = bridge.listOutbox()[0];
+      expect({
+        status: statuses(bridge),
+        error: row?.error,
+        attempts: row?.attempts ?? 0,
+        sends: client.sent.length,
+      }).toEqual({
+        status: ["failed"],
+        error: "send timed out",
+        attempts: 0,
+        sends: 1,
+      });
+
+      await reconnect(client, clock);
+      expect({
+        status: statuses(bridge),
+        sends: client.sent.length,
+        queued: bridge.listOutbox("queued").length,
+      }).toEqual({
+        status: ["failed"],
+        sends: 1,
+        queued: 0,
+      });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("does not send again or change status when send resolves after the timeout", async () => {
+    const { bridge, client, clock } = await start({ hold: true });
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      expect(client.sent).toHaveLength(1);
+
+      clock.advance(SEND_TIMEOUT_MS);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        error: bridge.listOutbox()[0]?.error,
+        sends: client.sent.length,
+      }).toEqual({
+        status: ["failed"],
+        error: "send timed out",
+        sends: 1,
+      });
+
+      client.releaseSend("late-id");
+      await settle();
+      clock.advance(120_000);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        error: bridge.listOutbox()[0]?.error,
+        sends: client.sent.length,
+      }).toEqual({
+        status: ["failed"],
+        error: "send timed out",
+        sends: 1,
+      });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("does not send a restarted row that already entered send", async () => {
+    const dir = await tempDir();
+    await writeBridgeFiles(dir, { shabbat: false, sendTimeoutMs: SEND_TIMEOUT_MS });
+    const clock = mondayClock();
+    const client = new FakeWhatsAppClient();
+    client.holdSends();
+    const bridge = await Bridge.start({
+      dataDir: dir,
+      client,
+      clock,
+      fetchImpl: fetchFeed(novemberFeed()),
+      logger: { info() {} },
+    });
+    let closed = false;
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      expect({ status: statuses(bridge), sends: client.sent.length }).toEqual({
+        status: ["sending"],
+        sends: 1,
+      });
+      await bridge.close();
+      closed = true;
+
+      const clock2 = mondayClock();
+      const client2 = new FakeWhatsAppClient();
+      const bridge2 = await Bridge.start({
+        dataDir: dir,
+        client: client2,
+        clock: clock2,
+        fetchImpl: fetchFeed(novemberFeed()),
+        logger: { info() {} },
+      });
+      try {
+        clock2.advance(0);
+        await settle();
+        expect({
+          status: statuses(bridge2),
+          error: bridge2.listOutbox()[0]?.error,
+          sends: client2.sent.length,
+        }).toEqual({
+          status: ["failed"],
+          error: "interrupted by restart",
+          sends: 0,
+        });
+      } finally {
+        await bridge2.close();
+      }
+    } finally {
+      if (!closed) await bridge.close();
+    }
+  });
+
+  it("logs send start and failure without a JID or a body", async () => {
+    const { bridge, clock, logs } = await start({ hold: true });
+    try {
+      bridge.enqueue({ chatId: PN, text: TEXT });
+      clock.advance(0);
+      await settle();
+
+      const started = logs.find((line) => line.event === "outbox_send_start");
+      expect(started).toMatchObject({ event: "outbox_send_start", server: "s.whatsapp.net" });
+      expectNoChatOrBody(started ?? {}, "972501234567");
+
+      clock.advance(SEND_TIMEOUT_MS);
+      await settle();
+      const failed = logs.find((line) => line.event === "outbox_failed");
+      expect(failed).toMatchObject({
+        event: "outbox_failed",
+        server: "s.whatsapp.net",
+        reason: "send timed out",
+      });
+      expectNoChatOrBody(failed ?? {}, "972501234567");
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("logs a completed send without a JID or a body", async () => {
+    const { bridge, clock, logs } = await start();
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      expect(statuses(bridge)).toEqual(["sent"]);
+
+      const sent = logs.find((line) => line.event === "outbox_sent");
+      expect(sent).toMatchObject({ event: "outbox_sent", server: "g.us" });
+      expectNoChatOrBody(sent ?? {}, "120363012345678901");
+    } finally {
+      await bridge.close();
+    }
+  });
+});

@@ -8,6 +8,9 @@
  * {@link FakeWhatsAppClient.reads}, and {@link FakeWhatsAppClient.downloads}.
  * Stored values are copies, so a test can mutate the object it passed in.
  * {@link failPresence} and {@link failSend} throw instead of recording a call.
+ * {@link holdSends} records the message and leaves {@link send} pending until
+ * {@link releaseSend}. {@link setLidMapping} is the stored PN-to-LID mapping
+ * returned by {@link lidForPn}.
  */
 
 import {
@@ -60,6 +63,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private chats: { id: string; name: string }[] = [];
   private jids: string[] = [];
   private nextId = 0;
+  private heldSends: ((result: SendResult) => void)[] | undefined;
+  private readonly lidByPn = new Map<string, string>();
   private presenceFault: ((update: PresenceUpdate) => unknown) | undefined;
   private sendFault: ((message: OutboundMessage) => unknown) | undefined;
   private readonly media = new Map<string, DownloadedMedia>();
@@ -98,6 +103,12 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     const fault = this.sendFault?.(message);
     if (fault !== undefined) throw thrown(fault);
     this.sent.push(copy(message));
+    if (this.heldSends) {
+      const held = this.heldSends;
+      return new Promise((resolve) => {
+        held.push(resolve);
+      });
+    }
     this.nextId += 1;
     return { id: `fake-${this.nextId}` };
   }
@@ -125,6 +136,35 @@ export class FakeWhatsAppClient implements WhatsAppClient {
    */
   failSend(decide: (message: OutboundMessage) => unknown): void {
     this.sendFault = decide;
+  }
+
+  /**
+   * Later {@link send} calls stay pending after the message is recorded.
+   * {@link releaseSend} finishes one of them, in call order.
+   */
+  holdSends(): void {
+    this.heldSends = [];
+  }
+
+  /** Complete the oldest {@link holdSends} call. `id` overrides the generated id. */
+  releaseSend(id?: string): void {
+    const resolve = this.heldSends?.shift();
+    if (!resolve) throw new Error("no held send");
+    if (id !== undefined) {
+      resolve({ id });
+      return;
+    }
+    this.nextId += 1;
+    resolve({ id: `fake-${this.nextId}` });
+  }
+
+  /** Remember a PN JID → LID JID mapping. Does not query WhatsApp. */
+  setLidMapping(pnJid: string, lidJid: string): void {
+    this.lidByPn.set(pnJid, lidJid);
+  }
+
+  lidForPn(pnJid: string): string | undefined {
+    return this.lidByPn.get(pnJid);
   }
 
   async markRead(input: MarkReadInput): Promise<void> {

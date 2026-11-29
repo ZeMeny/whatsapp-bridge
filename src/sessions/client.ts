@@ -333,6 +333,13 @@ export interface WhatsAppClient {
   send(message: OutboundMessage): Promise<SendResult>;
 
   /**
+   * LID already stored for a phone-number JID (`@s.whatsapp.net`).
+   * Undefined when this account has no mapping. A missing mapping is not a
+   * reason to query the network; callers keep the phone-number JID.
+   */
+  lidForPn?(pnJid: string): string | undefined | Promise<string | undefined>;
+
+  /**
    * Account presence, or a typing / recording indicator in one chat.
    * Rejects with `not_connected` unless the state is `connected`.
    */
