@@ -25,6 +25,7 @@ export async function writeBridgeFiles(
     shabbat?: boolean;
     directory?: boolean;
     replyHint?: string;
+    sendTimeoutMs?: number;
   },
 ): Promise<void> {
   const yaml = `
@@ -62,7 +63,7 @@ retention:
   text: forever
 debounce: { quiet_sec: 20, max_wait_sec: 90 }
 rate_limit: { per_minute: 6, min_gap_sec: 4, typing: true }
-chat_aliases: { group: "Example Group" }
+${options?.sendTimeoutMs !== undefined ? `outbox: { send_timeout_ms: ${options.sendTimeoutMs} }\n` : ""}chat_aliases: { group: "Example Group" }
 ${options?.replyHint ? `webhook:\n  reply_hint: ${JSON.stringify(options.replyHint)}\n` : ""}`;
   await writeFile(join(dir, "config.yaml"), yaml);
   await writeFile(

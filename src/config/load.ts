@@ -61,6 +61,12 @@ const configSchema = z.object({
     min_gap_sec: z.number().positive(),
     typing: z.boolean(),
   }),
+  /** Deadline for one outbox send. The outbox uses 30000 when this block is omitted. */
+  outbox: z
+    .object({
+      send_timeout_ms: z.number().int().positive(),
+    })
+    .optional(),
   chat_aliases: z.record(z.string(), z.string()),
   webhook: z
     .object({

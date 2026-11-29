@@ -1406,6 +1406,30 @@ describe("BaileysWhatsAppClient", () => {
     await next.disconnect();
   });
 
+  it("reads a stored lid-mapping without querying for one", async () => {
+    const source = readFileSync(new URL("../../src/sessions/baileys.ts", import.meta.url), "utf8");
+    expect(source).not.toContain("getLIDForPN");
+    expect(source).not.toContain("getLIDsForPNs");
+
+    const root = await mkdtemp(join(tmpdir(), "wab-lid-"));
+    roots.push(root);
+    const authDir = join(root, "auth");
+    const client = new BaileysWhatsAppClient({
+      authDir,
+      qrPngPath: join(root, "qr.png"),
+      logger: { info() {} },
+      socketFactory: () => new MockSocket(),
+    });
+    await client.connect();
+    const pn = "972501234567@s.whatsapp.net";
+    expect(await client.lidForPn(pn)).toBeUndefined();
+    await writeFile(join(authDir, "lid-mapping-972501234567.json"), JSON.stringify("1234567890"));
+    expect(await client.lidForPn(pn)).toBe("1234567890@lid");
+    expect(await client.lidForPn("1234567890@lid")).toBeUndefined();
+    expect(await client.lidForPn("120363012345678901@g.us")).toBeUndefined();
+    await client.disconnect();
+  });
+
   it("persists multi-file auth with mode 700 and 600 and saves on creds.update", async () => {
     const root = await mkdtemp(join(tmpdir(), "wab-auth-"));
     roots.push(root);
