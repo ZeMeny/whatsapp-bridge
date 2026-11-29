@@ -1,8 +1,8 @@
 /**
  * Phone-number to LID addressing (issue 20).
- * With a stored mapping, `send()` and typing must see the LID. With none, they
- * keep the PN. A LID destination is unchanged. The mapping case fails until
- * the outbox reads `lidForPn` before presence and `send()`.
+ * With a stored mapping, `send()` and typing must see the LID. The outbox row
+ * keeps the caller's phone-number JID, and the fromMe row is stored under the LID.
+ * With no mapping, send and typing keep the PN. A LID destination is unchanged.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -65,10 +65,19 @@ describe("PN to LID send addressing", () => {
         send: client.sent.map((message) => message.chatId),
         presence: presenceChats(client),
         status: statuses(bridge),
+        outboxChat: bridge.listOutbox()[0]?.chatId,
+        callerHistory: bridge.history({ chatId: PN, limit: 10 }).map((message) => message.id),
+        lidHistory: bridge.history({ chatId: LID, limit: 10 }).map((message) => ({
+          id: message.id,
+          fromMe: message.fromMe,
+        })),
       }).toEqual({
         send: [LID],
         presence: [LID, LID],
         status: ["sent"],
+        outboxChat: PN,
+        callerHistory: [],
+        lidHistory: [{ id: "fake-1", fromMe: true }],
       });
     } finally {
       await bridge.close();

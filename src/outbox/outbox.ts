@@ -217,14 +217,14 @@ export class Outbox {
         this.forgetSend(next.id);
         return;
       }
-      if (error instanceof SendDeferred) {
-        this.forgetSend(next.id);
-        this.deferUntilReconnect(next, error.cause);
-        return;
-      }
       const current = this.options.db.getOutbox(next.id);
       if (!current || current.status !== "sending") {
         this.forgetSend(next.id);
+        return;
+      }
+      if (error instanceof SendDeferred) {
+        this.forgetSend(next.id);
+        this.deferUntilReconnect(current, error.cause);
         return;
       }
       this.fail(current, error);
@@ -537,6 +537,7 @@ export class Outbox {
       });
     } catch (error) {
       this.warn("presence_failed", row, error);
+      if (isTransientConnectionFailure(error)) throw new SendDeferred(error);
     }
   }
 
