@@ -71,6 +71,7 @@ export class BridgeDb {
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.migrate();
     this.ensureColumn("messages", "delivered", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("outbox", "attempts", "INTEGER NOT NULL DEFAULT 0");
   }
 
   static async open(dataDir: string): Promise<BridgeDb> {
@@ -291,8 +292,8 @@ export class BridgeDb {
     this.db
       .prepare(
         `INSERT INTO outbox (
-          id, account, chat_id, text, reply_to, mentions_json, media_path, status, created_at, not_before, sent_at, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, account, chat_id, text, reply_to, mentions_json, media_path, status, created_at, not_before, sent_at, error, attempts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.id,
@@ -307,19 +308,29 @@ export class BridgeDb {
         row.notBefore ?? null,
         row.sentAt ?? null,
         row.error ?? null,
+        row.attempts ?? 0,
       );
   }
 
   updateOutbox(
     id: string,
-    patch: Partial<Pick<OutboxRow, "status" | "notBefore" | "sentAt" | "error">>,
+    patch: Partial<Pick<OutboxRow, "status" | "notBefore" | "sentAt" | "error" | "attempts">>,
   ): void {
     const current = this.getOutbox(id);
     if (!current) return;
     const next = { ...current, ...patch };
     this.db
-      .prepare("UPDATE outbox SET status = ?, not_before = ?, sent_at = ?, error = ? WHERE id = ?")
-      .run(next.status, next.notBefore ?? null, next.sentAt ?? null, next.error ?? null, id);
+      .prepare(
+        "UPDATE outbox SET status = ?, not_before = ?, sent_at = ?, error = ?, attempts = ? WHERE id = ?",
+      )
+      .run(
+        next.status,
+        next.notBefore ?? null,
+        next.sentAt ?? null,
+        next.error ?? null,
+        next.attempts ?? 0,
+        id,
+      );
   }
 
   getOutbox(id: string): OutboxRow | undefined {
@@ -452,7 +463,8 @@ export class BridgeDb {
         created_at TEXT NOT NULL,
         not_before TEXT,
         sent_at TEXT,
-        error TEXT
+        error TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0
       );
     `);
   }
@@ -481,6 +493,8 @@ export interface OutboxRow {
   notBefore?: string;
   sentAt?: string;
   error?: string;
+  /** Transient tries before sendMessage. Stored so a restart does not start the pair over. */
+  attempts?: number;
 }
 
 interface OutboxSql {
@@ -496,6 +510,7 @@ interface OutboxSql {
   not_before: string | null;
   sent_at: string | null;
   error: string | null;
+  attempts: number | null;
 }
 
 function json(value: unknown): string | null {
@@ -552,5 +567,6 @@ function mapOutbox(row: OutboxSql): OutboxRow {
   if (row.not_before !== null) item.notBefore = row.not_before;
   if (row.sent_at !== null) item.sentAt = row.sent_at;
   if (row.error !== null) item.error = row.error;
+  if (row.attempts) item.attempts = row.attempts;
   return item;
 }

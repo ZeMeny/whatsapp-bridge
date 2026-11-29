@@ -4,6 +4,11 @@ import { extname } from "node:path";
 import type { Clock } from "../clock.js";
 import type { AppConfig } from "../config/load.js";
 import type { WhatsAppClient, MediaKind } from "../sessions/client.js";
+import {
+  failedBeforeSend,
+  failureReason,
+  isTransientConnectionFailure,
+} from "../sessions/failure-reason.js";
 import type { HebcalCalendar } from "../shabbat/hebcal.js";
 import { BridgeDb, type OutboxRow, type OutboxStatus } from "../storage/db.js";
 
@@ -19,13 +24,36 @@ const MIME: Record<string, { kind: MediaKind; mimetype: string }> = {
   ".pdf": { kind: "document", mimetype: "application/pdf" },
 };
 
+/** Transient failures before sendMessage. The next try waits for reconnect. */
+const MAX_TRANSIENT_ATTEMPTS = 2;
+/** Short delay after a connected event, so a flap does not send immediately. */
+export const RECONNECT_BACKOFF_MS = 1_000;
+/**
+ * If no connected event arrives, spend the next attempt.
+ * Long enough for the socket's own reconnect, short enough that the queue cannot sit forever.
+ */
+export const RECONNECT_DEADLINE_MS = 60_000;
+
+class SendDeferred extends Error {
+  constructor(readonly cause: unknown) {
+    super("send deferred");
+    this.name = "SendDeferred";
+  }
+}
+
 /**
  * Outbound queue. Shabbat holds sends. `--no-hold` refuses instead of queueing.
  * The rate limit spaces sends and does not drop them. Typing is skipped inside the quiet window.
+ * Typing presence is best-effort. A transient disconnect before the send waits for reconnect,
+ * at most twice per row. The count is stored on the row. A failure from the send itself stays failed.
+ * Within one chat, an older queued row blocks newer ones. Other chats are not blocked.
  */
 export class Outbox {
   private cancelTimer: (() => void) | undefined;
   private sentAt: number[] = [];
+  /** Rows that must see a connected event, or the fallback deadline, before another attempt. */
+  private readonly awaitingReconnect = new Set<string>();
+  private readonly deadlines = new Map<string, number>();
 
   constructor(
     private readonly options: {
@@ -37,8 +65,13 @@ export class Outbox {
       jitterMs?: number;
       account?: string;
       onFailed?: (row: { id: string; chatId: string }) => void;
+      logger?: { warn?: (obj: Record<string, unknown>) => void };
     },
-  ) {}
+  ) {
+    this.options.client.on("connection", (update) => {
+      if (update.state === "connected") this.releaseReconnectWait();
+    });
+  }
 
   /** After a restart, finish sends this process did not arm. */
   resume(): void {
@@ -115,35 +148,162 @@ export class Outbox {
       return;
     }
     this.promoteHeld();
+    this.releaseExpiredWaits(now);
     const queued = this.options.db.listOutbox("queued");
-    if (queued.length === 0) return;
-    const ready = queued
-      .filter((row) => !row.notBefore || Date.parse(row.notBefore) <= this.options.clock.now())
-      .sort((a, b) => (a.notBefore ?? a.createdAt).localeCompare(b.notBefore ?? b.createdAt));
-    const next = ready[0];
+    const next = this.chooseRow(queued, now);
     if (!next) {
-      const soonest = Math.min(...queued.map((row) => Date.parse(row.notBefore ?? row.createdAt)));
-      this.arm(Math.max(0, soonest - this.options.clock.now()));
+      this.armWake(now);
       return;
     }
     const wait = this.delayUntilAllowed();
     if (wait > 0) {
-      this.arm(wait);
+      this.arm(Math.min(wait, this.soonestDeadline(now)));
       return;
     }
     const sentAt = new Date(now).toISOString();
     this.sentAt.push(now);
     this.sentAt = this.sentAt.filter((at) => now - at < 60_000);
     this.options.db.updateOutbox(next.id, { status: "sending", sentAt });
-    if (this.options.db.listOutbox("queued").length > 0) this.arm(this.delayUntilAllowed());
+    if (this.options.db.listOutbox("queued").length > 0) {
+      this.arm(Math.min(this.delayUntilAllowed(), this.soonestDeadline(now)));
+    }
     try {
       await this.sendRow(next);
-      this.options.db.updateOutbox(next.id, { status: "sent" });
+      this.options.db.updateOutbox(next.id, { status: "sent", attempts: 0 });
     } catch (error) {
-      const reason = error instanceof Error && error.message !== "" ? error.message : "send failed";
-      this.options.db.updateOutbox(next.id, { status: "failed", error: reason.slice(0, 200) });
-      this.options.onFailed?.({ id: next.id, chatId: next.chatId });
+      if (error instanceof SendDeferred) {
+        this.deferUntilReconnect(next, error.cause);
+        return;
+      }
+      this.fail(next, error);
     }
+  }
+
+  /**
+   * Oldest queued row in each chat, by creation time.
+   * A chat whose oldest row is waiting or not yet due contributes nothing.
+   * Among the chats that are ready, the earliest notBefore (or creation time) goes first.
+   */
+  private chooseRow(queued: OutboxRow[], now: number): OutboxRow | undefined {
+    const ready: OutboxRow[] = [];
+    for (const head of this.heads(queued)) {
+      if (this.awaitingReconnect.has(head.id)) continue;
+      const due = head.notBefore ? Date.parse(head.notBefore) : now;
+      if (due > now) continue;
+      ready.push(head);
+    }
+    ready.sort((a, b) => (a.notBefore ?? a.createdAt).localeCompare(b.notBefore ?? b.createdAt));
+    return ready[0];
+  }
+
+  private heads(queued: OutboxRow[]): OutboxRow[] {
+    const byChat = new Map<string, OutboxRow>();
+    for (const row of queued) {
+      const current = byChat.get(row.chatId);
+      // Equal timestamps keep the first row in queue order, which is insertion order.
+      if (!current || row.createdAt < current.createdAt) byChat.set(row.chatId, row);
+    }
+    return [...byChat.values()];
+  }
+
+  private releaseExpiredWaits(now: number): void {
+    for (const id of [...this.awaitingReconnect]) {
+      const deadline = this.deadlines.get(id);
+      if (deadline !== undefined && deadline <= now) {
+        this.awaitingReconnect.delete(id);
+        this.deadlines.delete(id);
+      }
+    }
+  }
+
+  private soonestDeadline(now: number): number {
+    let wait = Number.POSITIVE_INFINITY;
+    for (const [id, deadline] of this.deadlines) {
+      if (!this.awaitingReconnect.has(id)) continue;
+      wait = Math.min(wait, Math.max(0, deadline - now));
+    }
+    return wait;
+  }
+
+  /** Arm the soonest future notBefore or reconnect deadline. A due row is left for tick. */
+  private armWake(now: number): void {
+    const queued = this.options.db.listOutbox("queued");
+    let delay: number | undefined;
+    const consider = (at: number): void => {
+      const wait = Math.max(0, at - now);
+      if (delay === undefined || wait < delay) delay = wait;
+    };
+    for (const head of this.heads(queued)) {
+      if (this.awaitingReconnect.has(head.id)) {
+        const deadline = this.deadlines.get(head.id);
+        if (deadline !== undefined) consider(deadline);
+        continue;
+      }
+      const due = head.notBefore ? Date.parse(head.notBefore) : now;
+      if (due > now) consider(due);
+    }
+    if (delay !== undefined) this.arm(delay);
+  }
+
+  private releaseReconnectWait(): void {
+    if (this.awaitingReconnect.size === 0) return;
+    this.awaitingReconnect.clear();
+    this.deadlines.clear();
+    const queued = this.options.db.listOutbox("queued");
+    if (queued.length === 0) return;
+    const now = this.options.clock.now();
+    const soonest = Math.min(...queued.map((row) => Date.parse(row.notBefore ?? row.createdAt)));
+    this.arm(Math.max(0, soonest - now));
+  }
+
+  private deferUntilReconnect(row: OutboxRow, cause: unknown): void {
+    const now = this.options.clock.now();
+    const attempt = (row.attempts ?? 0) + 1;
+    if (attempt >= MAX_TRANSIENT_ATTEMPTS) {
+      this.awaitingReconnect.delete(row.id);
+      this.deadlines.delete(row.id);
+      this.fail(row, cause);
+      this.wake(now);
+      return;
+    }
+    this.warn("outbox_requeued", row, cause);
+    this.awaitingReconnect.add(row.id);
+    this.deadlines.set(row.id, now + RECONNECT_DEADLINE_MS);
+    this.options.db.updateOutbox(row.id, {
+      status: "queued",
+      notBefore: new Date(now + RECONNECT_BACKOFF_MS * attempt).toISOString(),
+      sentAt: undefined,
+      error: undefined,
+      attempts: attempt,
+    });
+    this.wake(now);
+  }
+
+  /** Send again if a chat is ready, otherwise wait for the next notBefore or deadline. */
+  private wake(now: number): void {
+    const queued = this.options.db.listOutbox("queued");
+    if (this.chooseRow(queued, now)) {
+      this.arm(Math.min(this.delayUntilAllowed(), this.soonestDeadline(now)));
+      return;
+    }
+    this.armWake(now);
+  }
+
+  private fail(row: OutboxRow, error: unknown): void {
+    this.options.db.updateOutbox(row.id, {
+      status: "failed",
+      error: failureReason(error, "send failed", [row.text]),
+    });
+    this.options.onFailed?.({ id: row.id, chatId: row.chatId });
+  }
+
+  private warn(event: string, row: OutboxRow, error: unknown): void {
+    this.options.logger?.warn?.({
+      event,
+      id: row.id,
+      chatId: row.chatId,
+      reason: failureReason(error, "WhatsApp did not accept the presence update", [row.text]),
+    });
   }
 
   private nextId(): string {
@@ -184,11 +344,16 @@ export class Outbox {
   private async sendRow(row: OutboxRow): Promise<void> {
     const typing = this.options.config.rate_limit.typing;
     if (typing) {
-      await this.options.client.setPresence({
-        scope: "chat",
-        chatId: row.chatId,
-        presence: "composing",
-      });
+      try {
+        await this.options.client.setPresence({
+          scope: "chat",
+          chatId: row.chatId,
+          presence: "composing",
+        });
+      } catch (error) {
+        if (isTransientConnectionFailure(error)) throw new SendDeferred(error);
+        this.warn("presence_failed", row, error);
+      }
     }
     const file = row.mediaPath ? await readOutboundMedia(row.mediaPath) : undefined;
     const media = file ? { ...file, caption: row.text } : undefined;
@@ -200,20 +365,29 @@ export class Outbox {
         )
       : undefined;
     const replyFromMe = quoted?.fromMe === true;
-    await this.options.client.send({
-      chatId: row.chatId,
-      text: row.text,
-      replyToId: row.replyTo,
-      replyFromMe,
-      mentions: row.mentions,
-      media,
-    });
-    if (typing) {
-      await this.options.client.setPresence({
-        scope: "chat",
+    try {
+      await this.options.client.send({
         chatId: row.chatId,
-        presence: "paused",
+        text: row.text,
+        replyToId: row.replyTo,
+        replyFromMe,
+        mentions: row.mentions,
+        media,
       });
+    } catch (error) {
+      if (failedBeforeSend(error)) throw new SendDeferred(error);
+      throw error;
+    }
+    if (typing) {
+      try {
+        await this.options.client.setPresence({
+          scope: "chat",
+          chatId: row.chatId,
+          presence: "paused",
+        });
+      } catch (error) {
+        this.warn("presence_failed", row, error);
+      }
     }
   }
 }

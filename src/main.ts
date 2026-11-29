@@ -39,6 +39,9 @@ const bridge = await Bridge.start({
     info(obj) {
       logger.info(obj);
     },
+    warn(obj) {
+      logger.warn(obj);
+    },
   },
 });
 await bridge.sweepMedia();

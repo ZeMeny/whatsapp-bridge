@@ -63,6 +63,7 @@ class MockSocket implements AdapterSocket {
   pairingCode = "ABCD2345";
   failDownload = false;
   sendError: unknown;
+  presenceError: unknown;
   private connection: ((update: AdapterConnectionUpdate) => void) | undefined;
   private upsert: ((upsert: AdapterUpsert) => void) | undefined;
   private creds: (() => void) | undefined;
@@ -98,6 +99,7 @@ class MockSocket implements AdapterSocket {
   }
 
   async sendPresence(update: PresenceUpdate): Promise<void> {
+    if (this.presenceError) throw this.presenceError;
     this.presence.push(update);
   }
 
@@ -876,6 +878,30 @@ describe("BaileysWhatsAppClient", () => {
     ).rejects.toSatisfy((error: unknown) => {
       const message = error instanceof Error ? error.message : "";
       return message.startsWith("(463) ") && message.length <= 200 && message.includes("463");
+    });
+    await client.disconnect();
+  });
+
+  it("includes the underlying status code in a setPresence failure", async () => {
+    const { client, sockets } = await setup({ registered: true });
+    await client.connect();
+    const socket = sockets[0];
+    socket?.emitConnection({ connection: "open" });
+    await flush();
+    if (socket) {
+      socket.presenceError = Object.assign(new Error("Connection Closed"), {
+        output: { statusCode: 428 },
+      });
+    }
+    await expect(
+      client.setPresence({
+        scope: "chat",
+        chatId: "972501234567@s.whatsapp.net",
+        presence: "composing",
+      }),
+    ).rejects.toMatchObject({
+      code: "invalid_message",
+      message: "(428) Connection Closed",
     });
     await client.disconnect();
   });

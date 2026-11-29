@@ -7,6 +7,7 @@
  * {@link FakeWhatsAppClient.sent}, {@link FakeWhatsAppClient.presence},
  * {@link FakeWhatsAppClient.reads}, and {@link FakeWhatsAppClient.downloads}.
  * Stored values are copies, so a test can mutate the object it passed in.
+ * {@link failPresence} and {@link failSend} throw instead of recording a call.
  */
 
 import {
@@ -59,6 +60,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private chats: { id: string; name: string }[] = [];
   private jids: string[] = [];
   private nextId = 0;
+  private presenceFault: ((update: PresenceUpdate) => unknown) | undefined;
+  private sendFault: ((message: OutboundMessage) => unknown) | undefined;
   private readonly media = new Map<string, DownloadedMedia>();
   private readonly listeners: ListenerMap = {
     message: new Set(),
@@ -92,6 +95,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   async send(message: OutboundMessage): Promise<SendResult> {
     assertOutboundMessage(message);
     this.requireConnected();
+    const fault = this.sendFault?.(message);
+    if (fault !== undefined) throw thrown(fault);
     this.sent.push(copy(message));
     this.nextId += 1;
     return { id: `fake-${this.nextId}` };
@@ -100,7 +105,26 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   async setPresence(update: PresenceUpdate): Promise<void> {
     assertPresenceUpdate(update);
     this.requireConnected();
+    const fault = this.presenceFault?.(update);
+    if (fault !== undefined) throw thrown(fault);
     this.presence.push(copy(update));
+  }
+
+  /**
+   * The next {@link setPresence} calls throw when `decide` returns a value.
+   * `undefined` accepts the update. A thrown update is not recorded.
+   * Pass an `Error` to keep its status fields.
+   */
+  failPresence(decide: (update: PresenceUpdate) => unknown): void {
+    this.presenceFault = decide;
+  }
+
+  /**
+   * The next {@link send} calls throw when `decide` returns a value.
+   * `undefined` accepts the message. A thrown message is not recorded.
+   */
+  failSend(decide: (message: OutboundMessage) => unknown): void {
+    this.sendFault = decide;
   }
 
   async markRead(input: MarkReadInput): Promise<void> {
@@ -210,4 +234,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
 
 function mediaKey(chatId: string, messageId: string): string {
   return `${chatId}\0${messageId}`;
+}
+
+function thrown(fault: unknown): Error {
+  return fault instanceof Error ? fault : new Error("WhatsApp client request failed");
 }
