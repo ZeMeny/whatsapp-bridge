@@ -281,6 +281,18 @@ function messageMillis(value: unknown): number | undefined {
   return Number.isNaN(ms) ? undefined : ms;
 }
 
+/**
+ * User part of a `@s.whatsapp.net` JID, without a device suffix.
+ * Other servers are not phone-number mappings.
+ */
+function pnUserOf(jid: string): string | undefined {
+  const suffix = "@s.whatsapp.net";
+  if (!jid.endsWith(suffix)) return undefined;
+  const user = jid.slice(0, jid.length - suffix.length).split(":")[0] ?? "";
+  if (!/^\d+$/.test(user)) return undefined;
+  return user;
+}
+
 /** Private chats and groups. Newsletters, status, and other servers are not. */
 function isOfflineChat(jid: string): boolean {
   if (jid === "" || jid === "status@broadcast") return false;
@@ -926,6 +938,26 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       throw new TransportError("invalid_message", "Pairing code was not 8 characters");
     }
     return code;
+  }
+
+  /**
+   * LID already stored for this phone-number JID.
+   * Reads `lid-mapping` from the auth keys only. A missing entry stays undefined.
+   * A cache miss stays undefined so the caller does not start a network lookup.
+   */
+  async lidForPn(pnJid: string): Promise<string | undefined> {
+    const user = pnUserOf(pnJid);
+    if (!user) return undefined;
+    const keys = this.baileysAuth?.keys;
+    if (!keys) return undefined;
+    try {
+      const stored = await keys.get("lid-mapping", [user]);
+      const lidUser = stored[user];
+      if (typeof lidUser !== "string" || !/^\d+$/.test(lidUser)) return undefined;
+      return `${lidUser}@lid`;
+    } catch {
+      return undefined;
+    }
   }
 
   async send(message: OutboundMessage): Promise<SendResult> {

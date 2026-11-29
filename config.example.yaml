@@ -32,4 +32,5 @@ retention:
   text: forever
 debounce: { quiet_sec: 20, max_wait_sec: 90 }
 rate_limit: { per_minute: 6, min_gap_sec: 4, typing: true }
+outbox: { send_timeout_ms: 30000 } # one send; a hang fails the row and is not retried
 chat_aliases: {}

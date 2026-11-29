@@ -3,7 +3,8 @@ import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import type { Clock } from "../clock.js";
 import type { AppConfig } from "../config/load.js";
-import type { WhatsAppClient, MediaKind } from "../sessions/client.js";
+import { ingestMessage } from "../ingest/ingest.js";
+import type { InboundMessage, MediaKind, WhatsAppClient } from "../sessions/client.js";
 import {
   failedBeforeSend,
   failureReason,
@@ -33,6 +34,8 @@ export const RECONNECT_BACKOFF_MS = 1_000;
  * Long enough for the socket's own reconnect, short enough that the queue cannot sit forever.
  */
 export const RECONNECT_DEADLINE_MS = 60_000;
+/** Used when config omits `outbox.send_timeout_ms`. Shorter than Baileys' 60s query timeout. */
+export const DEFAULT_SEND_TIMEOUT_MS = 30_000;
 
 class SendDeferred extends Error {
   constructor(readonly cause: unknown) {
@@ -41,12 +44,22 @@ class SendDeferred extends Error {
   }
 }
 
+/** The timeout already failed this row. The in-flight send must stop. */
+class SendAbandoned extends Error {
+  constructor() {
+    super("send abandoned");
+    this.name = "SendAbandoned";
+  }
+}
+
 /**
  * Outbound queue. Shabbat holds sends. `--no-hold` refuses instead of queueing.
  * The rate limit spaces sends and does not drop them. Typing is skipped inside the quiet window.
  * Typing presence is best-effort. A transient disconnect before the send waits for reconnect,
  * at most twice per row. The count is stored on the row. A failure from the send itself stays failed.
- * Within one chat, an older queued row blocks newer ones. Other chats are not blocked.
+ * A send that outlives `outbox.send_timeout_ms` fails and is not retried. A row left `sending`
+ * across a restart fails the same way. Within one chat, an older queued row blocks newer ones.
+ * Other chats are not blocked.
  */
 export class Outbox {
   private cancelTimer: (() => void) | undefined;
@@ -54,6 +67,10 @@ export class Outbox {
   /** Rows that must see a connected event, or the fallback deadline, before another attempt. */
   private readonly awaitingReconnect = new Set<string>();
   private readonly deadlines = new Map<string, number>();
+  /** Sends whose timeout already won. A later result must not change the row. */
+  private readonly sendAbandoned = new Set<string>();
+  /** Server of the JID handed to the socket, keyed by outbox id. */
+  private readonly sendServer = new Map<string, string>();
 
   constructor(
     private readonly options: {
@@ -65,7 +82,10 @@ export class Outbox {
       jitterMs?: number;
       account?: string;
       onFailed?: (row: { id: string; chatId: string }) => void;
-      logger?: { warn?: (obj: Record<string, unknown>) => void };
+      logger?: {
+        info?: (obj: Record<string, unknown>) => void;
+        warn?: (obj: Record<string, unknown>) => void;
+      };
     },
   ) {
     this.options.client.on("connection", (update) => {
@@ -73,10 +93,13 @@ export class Outbox {
     });
   }
 
-  /** After a restart, finish sends this process did not arm. */
+  /**
+   * After a restart, fail sends this process did not finish.
+   * `sending` means `send` may already have been entered, so the row is not sent again.
+   */
   resume(): void {
     for (const row of this.options.db.listOutbox("sending")) {
-      this.options.db.updateOutbox(row.id, { status: "queued" });
+      this.fail(row, new Error("interrupted by restart"));
     }
     const quiet = this.options.calendar.stateAt(this.options.clock.now());
     if (quiet.active) {
@@ -167,15 +190,29 @@ export class Outbox {
     if (this.options.db.listOutbox("queued").length > 0) {
       this.arm(Math.min(this.delayUntilAllowed(), this.soonestDeadline(now)));
     }
+    const cancelTimeout = this.armSendTimeout(next);
     try {
-      await this.sendRow(next);
+      const destination = await this.destinationFor(next.chatId);
+      this.noteServer(next, destination);
+      this.logSend("outbox_send_start", next);
+      const sent = await this.sendRow(next, destination);
+      cancelTimeout();
+      if (this.sendAbandoned.has(next.id)) return;
+      const current = this.options.db.getOutbox(next.id);
+      if (!current || current.status !== "sending") return;
+      this.storeOutbound(next, sent);
       this.options.db.updateOutbox(next.id, { status: "sent", attempts: 0 });
+      this.logSend("outbox_sent", next);
     } catch (error) {
+      cancelTimeout();
+      if (this.sendAbandoned.has(next.id) || error instanceof SendAbandoned) return;
       if (error instanceof SendDeferred) {
         this.deferUntilReconnect(next, error.cause);
         return;
       }
-      this.fail(next, error);
+      const current = this.options.db.getOutbox(next.id);
+      if (!current || current.status !== "sending") return;
+      this.fail(current, error);
     }
   }
 
@@ -290,11 +327,88 @@ export class Outbox {
   }
 
   private fail(row: OutboxRow, error: unknown): void {
+    const reason = failureReason(error, "send failed", [row.text]);
     this.options.db.updateOutbox(row.id, {
       status: "failed",
-      error: failureReason(error, "send failed", [row.text]),
+      error: reason,
     });
+    this.logSend("outbox_failed", row, reason);
     this.options.onFailed?.({ id: row.id, chatId: row.chatId });
+  }
+
+  private sendTimeoutMs(): number {
+    return this.options.config.outbox?.send_timeout_ms ?? DEFAULT_SEND_TIMEOUT_MS;
+  }
+
+  /**
+   * Fail the row if `send` is still in flight when the clock passes the deadline.
+   * The timer is armed on a microtask so a clock jump that starts the send does not
+   * expire it before the send promise can settle. A later `advance` still fires it.
+   */
+  private armSendTimeout(row: OutboxRow): () => void {
+    let fired = false;
+    let finished = false;
+    let cancelTimer: (() => void) | undefined;
+    queueMicrotask(() => {
+      if (finished || fired) return;
+      cancelTimer = this.options.clock.setTimer(() => {
+        fired = true;
+        this.sendAbandoned.add(row.id);
+        const current = this.options.db.getOutbox(row.id);
+        if (!current || current.status !== "sending") return;
+        this.fail(current, new Error("send timed out"));
+      }, this.sendTimeoutMs());
+    });
+    return () => {
+      finished = true;
+      if (fired) return;
+      cancelTimer?.();
+    };
+  }
+
+  /**
+   * Phone-number JIDs with a stored LID mapping are sent as that LID.
+   * Anything else, including a missing mapping, keeps the requested id.
+   */
+  private async destinationFor(chatId: string): Promise<string> {
+    if (!chatId.endsWith("@s.whatsapp.net")) return chatId;
+    const lookup = this.options.client.lidForPn;
+    if (!lookup) return chatId;
+    const lid = await lookup.call(this.options.client, chatId);
+    if (typeof lid !== "string") return chatId;
+    const trimmed = lid.trim();
+    if (!trimmed.endsWith("@lid")) return chatId;
+    return trimmed;
+  }
+
+  private noteServer(row: OutboxRow, chatId: string): void {
+    this.sendServer.set(row.id, jidServer(chatId));
+  }
+
+  private logSend(event: string, row: OutboxRow, reason?: string): void {
+    const payload: Record<string, unknown> = {
+      event,
+      id: row.id,
+      server: this.sendServer.get(row.id) ?? jidServer(row.chatId),
+    };
+    if (reason !== undefined) payload.reason = reason;
+    this.options.logger?.info?.(payload);
+  }
+
+  /** Store the live echo. `fromMe` does not wake, and a duplicate id is ignored. */
+  private storeOutbound(row: OutboxRow, sent: { id: string; chatId: string }): void {
+    if (sent.id.trim() === "") return;
+    const account = this.options.account ?? this.options.config.account.name;
+    const seenAt = new Date(this.options.clock.now()).toISOString();
+    const inbound: InboundMessage = {
+      id: sent.id,
+      chatId: sent.chatId,
+      timestamp: seenAt,
+      fromMe: true,
+      kind: "message",
+    };
+    if (row.text !== undefined) inbound.text = row.text;
+    ingestMessage(this.options.db, inbound, seenAt, account);
   }
 
   private warn(event: string, row: OutboxRow, error: unknown): void {
@@ -341,13 +455,17 @@ export class Outbox {
     return Math.max(0, wait);
   }
 
-  private async sendRow(row: OutboxRow): Promise<void> {
+  private async sendRow(
+    row: OutboxRow,
+    destination: string,
+  ): Promise<{ id: string; chatId: string }> {
+    this.assertActive(row.id);
     const typing = this.options.config.rate_limit.typing;
     if (typing) {
       try {
         await this.options.client.setPresence({
           scope: "chat",
-          chatId: row.chatId,
+          chatId: destination,
           presence: "composing",
         });
       } catch (error) {
@@ -355,7 +473,9 @@ export class Outbox {
         this.warn("presence_failed", row, error);
       }
     }
+    this.assertActive(row.id);
     const file = row.mediaPath ? await readOutboundMedia(row.mediaPath) : undefined;
+    this.assertActive(row.id);
     const media = file ? { ...file, caption: row.text } : undefined;
     const quoted = row.replyTo
       ? this.options.db.getMessage(
@@ -365,31 +485,45 @@ export class Outbox {
         )
       : undefined;
     const replyFromMe = quoted?.fromMe === true;
+    let id: string;
     try {
-      await this.options.client.send({
-        chatId: row.chatId,
+      const sent = await this.options.client.send({
+        chatId: destination,
         text: row.text,
         replyToId: row.replyTo,
         replyFromMe,
         mentions: row.mentions,
         media,
       });
+      id = sent.id;
     } catch (error) {
       if (failedBeforeSend(error)) throw new SendDeferred(error);
       throw error;
     }
+    this.assertActive(row.id);
     if (typing) {
       try {
         await this.options.client.setPresence({
           scope: "chat",
-          chatId: row.chatId,
+          chatId: destination,
           presence: "paused",
         });
       } catch (error) {
         this.warn("presence_failed", row, error);
       }
     }
+    return { id, chatId: destination };
   }
+
+  private assertActive(id: string): void {
+    if (this.sendAbandoned.has(id)) throw new SendAbandoned();
+  }
+}
+
+function jidServer(jid: string): string {
+  const at = jid.lastIndexOf("@");
+  if (at < 0 || at === jid.length - 1) return "unknown";
+  return jid.slice(at + 1);
 }
 
 async function readOutboundMedia(file: string): Promise<{
