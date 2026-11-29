@@ -125,7 +125,7 @@ export function failureReason(
  */
 export function isTransientConnectionFailure(error: unknown): boolean {
   const code = disconnectCode(error);
-  if (code !== undefined && TRANSIENT_STATUS.has(code)) return true;
+  if (code !== undefined) return TRANSIENT_STATUS.has(code);
   if (error instanceof TransportError && error.code === "not_connected") return true;
   const message = error instanceof Error ? error.message : "";
   if (/\((408|428)\)/.test(message)) return true;
