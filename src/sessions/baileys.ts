@@ -16,6 +16,7 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
+  jidNormalizedUser,
   useMultiFileAuthState,
   type AnyMessageContent,
   type AuthenticationState,
@@ -154,8 +155,18 @@ export interface AdapterQuote {
   text: string;
   /** True when the quoted row was sent by this account. */
   fromMe: boolean;
-  /** Stored sender. Omitted when the row has no sender. */
+  /**
+   * Author to put on the quote, already in the destination's addressing space
+   * when the caller resolved a phone JID. Omitted for a fromMe quote; that
+   * author comes from {@link AdapterSendInput.self}.
+   */
   participant?: string;
+}
+
+/** `creds.me` for this account. Device suffixes are stripped when quoting. */
+export interface AdapterSelf {
+  id?: string;
+  lid?: string;
 }
 
 export interface AdapterSendInput {
@@ -165,6 +176,7 @@ export interface AdapterSendInput {
   replyToId?: string;
   replyFromMe?: boolean;
   quote?: AdapterQuote;
+  self?: AdapterSelf;
   media?: {
     kind: MediaKind;
     mimetype: string;
@@ -676,21 +688,31 @@ function toBaileysContent(input: AdapterSendInput): AnyMessageContent {
 
 /**
  * Quote handed to Baileys.
- * `key.remoteJid` is the send destination, so the library does not treat the
- * quote as cross-chat. A reply id with no stored body is omitted. An empty
- * `{ conversation: "" }` stub is never built.
+ * `key.remoteJid` is the send destination, so the library does not set
+ * `contextInfo.remoteJid` and does not treat the quote as cross-chat.
+ * A reply id with no stored body is omitted. An empty `{ conversation: "" }`
+ * stub is never built.
+ *
+ * `key.fromMe` stays false. Baileys 7.0.0-rc14 uses `creds.me.id` as the
+ * author whenever `quoted.key.fromMe` is true (`lib/Utils/messages.js`) and
+ * drops `quoted.participant`. The author is carried as `participant` instead:
+ * our LID in a `@lid` chat, otherwise our phone JID, both normalized.
  */
 export function baileysQuotedMessage(input: AdapterSendInput): WAMessage | undefined {
   const quote = input.quote;
   const id = input.replyToId?.trim() ?? "";
   const text = quote?.text ?? "";
   if (!quote || id === "" || text.trim() === "") return undefined;
-  const participant = quote.participant?.trim();
+  const fromMe = quote.fromMe === true;
+  const participant = fromMe
+    ? selfParticipant(input.chatId, input.self)
+    : normalizedUser(quote.participant);
+  if (fromMe && !participant) return undefined;
   const quoted: WAMessage = {
     key: {
       remoteJid: input.chatId,
       id,
-      fromMe: quote.fromMe === true,
+      fromMe: false,
     },
     message: { conversation: text },
   };
@@ -699,6 +721,24 @@ export function baileysQuotedMessage(input: AdapterSendInput): WAMessage | undef
     quoted.participant = participant;
   }
   return quoted;
+}
+
+/** Phone JID or LID with the device suffix removed. Empty when the JID is unusable. */
+function normalizedUser(jid: string | undefined): string | undefined {
+  const trimmed = jid?.trim();
+  if (!trimmed) return undefined;
+  const normalized = jidNormalizedUser(trimmed);
+  if (!normalized || !normalized.includes("@")) return undefined;
+  return normalized;
+}
+
+/**
+ * Our identity in the chat's addressing space.
+ * A `@lid` chat uses `creds.me.lid`. Any other chat uses `creds.me.id`.
+ */
+function selfParticipant(chatId: string, self: AdapterSelf | undefined): string | undefined {
+  if (chatId.endsWith("@lid")) return normalizedUser(self?.lid);
+  return normalizedUser(self?.id);
 }
 
 /**
@@ -970,6 +1010,30 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   /**
+   * Author of a quote in the destination's addressing space.
+   * A fromMe author is filled later from `creds.me`. A phone-number sender in
+   * a `@lid` chat uses the stored `lid-mapping` only. There is no network
+   * lookup. A 1:1 chat with no mapping uses the destination LID.
+   */
+  private async quotedParticipant(message: OutboundMessage): Promise<string | undefined> {
+    if (message.replyFromMe) return undefined;
+    const sender = message.quote?.participant?.trim();
+    if (!message.chatId.endsWith("@lid") || !sender?.endsWith("@s.whatsapp.net")) return sender;
+    const mapped = await this.lidForPn(sender);
+    if (mapped) return mapped;
+    return message.chatId;
+  }
+
+  /** `creds.me.id` and `creds.me.lid`, when auth has them. */
+  private selfForQuote(): AdapterSelf | undefined {
+    const self: AdapterSelf = {};
+    if (this.meId) self.id = this.meId;
+    if (this.meLid) self.lid = this.meLid;
+    if (!self.id && !self.lid) return undefined;
+    return self;
+  }
+
+  /**
    * LID already stored for this phone-number JID.
    * Reads `lid-mapping` from the auth keys only. A missing entry stays undefined.
    * A cache miss stays undefined so the caller does not start a network lookup.
@@ -1002,9 +1066,11 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
         text: quoteText,
         fromMe: message.replyFromMe === true,
       };
-      const participant = message.quote.participant?.trim();
+      const participant = await this.quotedParticipant(message);
       if (participant) quote.participant = participant;
       input.quote = quote;
+      const self = this.selfForQuote();
+      if (self) input.self = self;
     }
     if (message.mentions !== undefined) input.mentions = [...message.mentions];
     if (message.media) {

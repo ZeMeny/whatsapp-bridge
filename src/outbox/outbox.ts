@@ -542,8 +542,9 @@ export class Outbox {
   }
 
   /**
-   * The quoted row may be stored under the LID we send to, under the phone
-   * JID the outbox kept, or under some other chat that shares the message id.
+   * The quoted row may be stored under the LID we send to, or under the phone
+   * JID the outbox kept. A copy in any other chat is a miss: quoting it with
+   * this destination would look like a same-chat reply.
    */
   private lookupReply(
     account: string,
@@ -553,11 +554,8 @@ export class Outbox {
   ): StoredMessage | undefined {
     const onDestination = this.options.db.getMessage(account, destination, replyTo);
     if (onDestination) return onDestination;
-    if (chatId !== destination) {
-      const onChat = this.options.db.getMessage(account, chatId, replyTo);
-      if (onChat) return onChat;
-    }
-    return this.options.db.findMessageById(account, replyTo);
+    if (chatId === destination) return undefined;
+    return this.options.db.getMessage(account, chatId, replyTo);
   }
 
   /** A missing quote is sent without one. The log has no JID and no body. */

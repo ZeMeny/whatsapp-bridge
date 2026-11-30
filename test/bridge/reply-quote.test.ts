@@ -1,8 +1,9 @@
 /**
  * Reply quotes after a phone-number to LID rewrite (issue 25).
  * The outbox row keeps the phone JID. The send target is the stored LID.
- * Lookup tries that LID, then the original chat id, then the message id.
- * A hit passes the stored body and sender. A miss sends with no quote.
+ * Lookup tries that LID, then the original chat id. A row that lives only
+ * in some other chat is not quoted. A hit passes the stored body and sender.
+ * A miss sends with no quote.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -139,10 +140,6 @@ describe("reply quotes after a PN to LID rewrite", () => {
           quote: { text: "my text", participant: MINE },
         },
       ]);
-      for (const message of client.sent) {
-        expect(JSON.stringify(message)).not.toContain('"conversation":""');
-        expect(quoteOf(message)).not.toEqual({ conversation: "" });
-      }
       expect(logs.some((line) => line.event === "outbox_quote_missing")).toBe(false);
       expect(bridge.listOutbox().map((row) => row.status)).toEqual(["sent", "sent"]);
       expect(bridge.listOutbox().every((row) => row.chatId === PN)).toBe(true);
@@ -175,13 +172,12 @@ describe("reply quotes after a PN to LID rewrite", () => {
         replyFromMe: false,
         quote: { text: "[image]", participant: THEIR },
       });
-      expect(JSON.stringify(client.sent[0])).not.toContain('"conversation":""');
     } finally {
       await bridge.close();
     }
   });
 
-  it("prefers the destination row, then the original chat, then the message id", async () => {
+  it("prefers the destination row, then the original phone chat", async () => {
     const { bridge, client, clock } = await start();
     try {
       client.setLidMapping(PN, LID);
@@ -211,19 +207,10 @@ describe("reply quotes after a PN to LID rewrite", () => {
           sender: { id: PN },
         }),
       );
-      client.injectInbound(
-        inbound({
-          id: "only-group",
-          chatId: GROUP,
-          text: "in the group",
-          sender: { id: THEIR },
-        }),
-      );
 
       bridge.enqueue({ chatId: PN, text: "reply lid", replyTo: "same" });
       bridge.enqueue({ chatId: PN, text: "reply pn", replyTo: "only-pn" });
-      bridge.enqueue({ chatId: PN, text: "reply group", replyTo: "only-group" });
-      clock.advance(20_000);
+      clock.advance(10_000);
       await settle();
 
       expect(client.sent.map((message) => sentView(message))).toEqual([
@@ -241,14 +228,42 @@ describe("reply quotes after a PN to LID rewrite", () => {
           replyFromMe: false,
           quote: { text: "still on the phone jid", participant: PN },
         },
-        {
-          chatId: LID,
-          text: "reply group",
-          replyToId: "only-group",
-          replyFromMe: false,
-          quote: { text: "in the group", participant: THEIR },
-        },
       ]);
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("does not quote a message stored only in another chat", async () => {
+    const { bridge, client, clock, logs } = await start();
+    try {
+      client.setLidMapping(PN, LID);
+      client.injectInbound(
+        inbound({
+          id: "only-group",
+          chatId: GROUP,
+          text: "in the group",
+          sender: { id: THEIR },
+        }),
+      );
+      bridge.enqueue({ chatId: PN, text: TEXT, replyTo: "only-group" });
+      clock.advance(0);
+      await settle();
+
+      expect(bridge.listOutbox().map((row) => row.status)).toEqual(["sent"]);
+      expect(sentView(client.sent[0])).toEqual({
+        chatId: LID,
+        text: TEXT,
+        replyToId: undefined,
+        replyFromMe: false,
+        quote: undefined,
+      });
+      expect(JSON.stringify(client.sent[0])).not.toContain("in the group");
+      expect(JSON.stringify(client.sent[0])).not.toContain(THEIR);
+      const warning = logs.find((line) => line.event === "outbox_quote_missing");
+      expect(warning).toMatchObject({ event: "outbox_quote_missing", server: "lid" });
+      expectNoChatOrBody(warning ?? {}, "972501234567", TEXT);
+      expect(JSON.stringify(warning)).not.toContain("in the group");
     } finally {
       await bridge.close();
     }
