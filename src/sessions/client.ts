@@ -106,12 +106,26 @@ export interface InboundMessage {
   edit?: InboundEdit;
 }
 
+/**
+ * Stored message to quote.
+ * The transport builds the protocol quote from this. An absent quote means
+ * the send goes out with no quote attached.
+ */
+export interface OutboundQuote {
+  /** Stored text, or a media placeholder when the row has no text. */
+  text: string;
+  /** Sender id stored on the quoted message, when the row has one. */
+  participant?: string;
+}
+
 export interface OutboundMessage {
   chatId: string;
   text?: string;
   replyToId?: string;
   /** True when the quoted message was sent by this account. */
   replyFromMe?: boolean;
+  /** Present only when a stored message was found for `replyToId`. */
+  quote?: OutboundQuote;
   mentions?: readonly string[];
   media?: OutboundMedia;
 }

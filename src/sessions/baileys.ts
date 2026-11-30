@@ -148,12 +148,23 @@ export interface AdapterUpsert {
   requestId?: string;
 }
 
+/** Quote the real socket turns into a Baileys quoted message. */
+export interface AdapterQuote {
+  /** Non-empty stored text or a media placeholder. */
+  text: string;
+  /** True when the quoted row was sent by this account. */
+  fromMe: boolean;
+  /** Stored sender. Omitted when the row has no sender. */
+  participant?: string;
+}
+
 export interface AdapterSendInput {
   chatId: string;
   text?: string;
   mentions?: readonly string[];
   replyToId?: string;
   replyFromMe?: boolean;
+  quote?: AdapterQuote;
   media?: {
     kind: MediaKind;
     mimetype: string;
@@ -664,6 +675,33 @@ function toBaileysContent(input: AdapterSendInput): AnyMessageContent {
 }
 
 /**
+ * Quote handed to Baileys.
+ * `key.remoteJid` is the send destination, so the library does not treat the
+ * quote as cross-chat. A reply id with no stored body is omitted. An empty
+ * `{ conversation: "" }` stub is never built.
+ */
+export function baileysQuotedMessage(input: AdapterSendInput): WAMessage | undefined {
+  const quote = input.quote;
+  const id = input.replyToId?.trim() ?? "";
+  const text = quote?.text ?? "";
+  if (!quote || id === "" || text.trim() === "") return undefined;
+  const participant = quote.participant?.trim();
+  const quoted: WAMessage = {
+    key: {
+      remoteJid: input.chatId,
+      id,
+      fromMe: quote.fromMe === true,
+    },
+    message: { conversation: text },
+  };
+  if (participant) {
+    quoted.key.participant = participant;
+    quoted.participant = participant;
+  }
+  return quoted;
+}
+
+/**
  * Build the real socket. Not called unless `allowRealSocket` is set.
  * History sync is off. The library default would pull full history and mark us online.
  */
@@ -696,16 +734,7 @@ function openBaileysSocket(
   });
   return {
     async sendMessage(input) {
-      const quoted = input.replyToId
-        ? ({
-            key: {
-              remoteJid: input.chatId,
-              id: input.replyToId,
-              fromMe: input.replyFromMe === true,
-            },
-            message: { conversation: "" },
-          } as WAMessage)
-        : undefined;
+      const quoted = baileysQuotedMessage(input);
       const sent = await sock.sendMessage(
         input.chatId,
         toBaileysContent(input),
@@ -967,6 +996,16 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     if (message.text !== undefined) input.text = message.text;
     if (message.replyToId !== undefined) input.replyToId = message.replyToId;
     if (message.replyFromMe) input.replyFromMe = true;
+    const quoteText = message.quote?.text ?? "";
+    if (message.quote && message.replyToId !== undefined && quoteText.trim() !== "") {
+      const quote: AdapterQuote = {
+        text: quoteText,
+        fromMe: message.replyFromMe === true,
+      };
+      const participant = message.quote.participant?.trim();
+      if (participant) quote.participant = participant;
+      input.quote = quote;
+    }
     if (message.mentions !== undefined) input.mentions = [...message.mentions];
     if (message.media) {
       input.media = {

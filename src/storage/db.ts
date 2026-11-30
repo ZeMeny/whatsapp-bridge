@@ -154,6 +154,20 @@ export class BridgeDb {
     return row ? mapRow(row) : undefined;
   }
 
+  /**
+   * Newest stored copy of this id for the account, in any chat.
+   * Used when a reply names a message that was not stored under the send chat.
+   */
+  findMessageById(account: string, id: string): StoredMessage | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE account = ? AND msg_id = ?
+         ORDER BY timestamp DESC, chat_id ASC LIMIT 1`,
+      )
+      .get(account, id) as MessageRow | undefined;
+    return row ? mapRow(row) : undefined;
+  }
+
   listMessages(query: MessageQuery): StoredMessage[] {
     const rows = this.db
       .prepare(

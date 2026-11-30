@@ -16,7 +16,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TransportError,
   type InboundMessage,
-  type OutboundMessage,
   type WhatsAppClient,
 } from "../../src/sessions/client.js";
 import {
@@ -1561,14 +1560,14 @@ describe("BaileysWhatsAppClient", () => {
       replyToId: "quoted-1",
       replyFromMe: false,
       quote: { text: "stored body", participant: sender },
-    } as OutboundMessage);
+    });
     await client.send({
       chatId: destination,
       text: "reply",
       replyToId: "quoted-mine",
       replyFromMe: true,
       quote: { text: "my earlier text", participant: sender },
-    } as OutboundMessage);
+    });
 
     const built = await Promise.all((sockets[0]?.sent ?? []).map((input) => quotedMessage(input)));
     expect(built).toEqual([

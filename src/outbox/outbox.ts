@@ -4,14 +4,20 @@ import { extname } from "node:path";
 import type { Clock } from "../clock.js";
 import type { AppConfig } from "../config/load.js";
 import { ingestMessage } from "../ingest/ingest.js";
-import type { InboundMessage, MediaKind, WhatsAppClient } from "../sessions/client.js";
+import type {
+  InboundMessage,
+  MediaKind,
+  OutboundMessage,
+  OutboundQuote,
+  WhatsAppClient,
+} from "../sessions/client.js";
 import {
   failedBeforeSend,
   failureReason,
   isTransientConnectionFailure,
 } from "../sessions/failure-reason.js";
 import type { HebcalCalendar } from "../shabbat/hebcal.js";
-import { BridgeDb, type OutboxRow, type OutboxStatus } from "../storage/db.js";
+import { BridgeDb, type OutboxRow, type OutboxStatus, type StoredMessage } from "../storage/db.js";
 
 export type EnqueueResult = { rejected: "shabbat" } | { id: string; status: OutboxStatus };
 
@@ -499,24 +505,14 @@ export class Outbox {
     const file = row.mediaPath ? await readOutboundMedia(row.mediaPath) : undefined;
     this.assertActive(row.id);
     const media = file ? { ...file, caption: row.text } : undefined;
-    const quoted = row.replyTo
-      ? this.options.db.getMessage(
-          this.options.account ?? this.options.config.account.name,
-          row.chatId,
-          row.replyTo,
-        )
+    const account = this.options.account ?? this.options.config.account.name;
+    const stored = row.replyTo
+      ? this.lookupReply(account, destination, row.chatId, row.replyTo)
       : undefined;
-    const replyFromMe = quoted?.fromMe === true;
+    if (row.replyTo && !stored) this.logQuoteMissing(row, destination);
     let id: string;
     try {
-      const sent = await this.options.client.send({
-        chatId: destination,
-        text: row.text,
-        replyToId: row.replyTo,
-        replyFromMe,
-        mentions: row.mentions,
-        media,
-      });
+      const sent = await this.options.client.send(outboundPayload(row, destination, media, stored));
       id = sent.id;
     } catch (error) {
       if (failedBeforeSend(error)) throw new SendDeferred(error);
@@ -544,6 +540,81 @@ export class Outbox {
   private assertActive(id: string): void {
     if (this.sendAbandoned.has(id)) throw new SendAbandoned();
   }
+
+  /**
+   * The quoted row may be stored under the LID we send to, under the phone
+   * JID the outbox kept, or under some other chat that shares the message id.
+   */
+  private lookupReply(
+    account: string,
+    destination: string,
+    chatId: string,
+    replyTo: string,
+  ): StoredMessage | undefined {
+    const onDestination = this.options.db.getMessage(account, destination, replyTo);
+    if (onDestination) return onDestination;
+    if (chatId !== destination) {
+      const onChat = this.options.db.getMessage(account, chatId, replyTo);
+      if (onChat) return onChat;
+    }
+    return this.options.db.findMessageById(account, replyTo);
+  }
+
+  /** A missing quote is sent without one. The log has no JID and no body. */
+  private logQuoteMissing(row: OutboxRow, destination: string): void {
+    this.options.logger?.warn?.({
+      event: "outbox_quote_missing",
+      id: row.id,
+      server: jidServer(destination),
+    });
+  }
+}
+
+const QUOTE_PLACEHOLDER: Record<MediaKind, string> = {
+  image: "[image]",
+  audio: "[audio]",
+  video: "[video]",
+  document: "[document]",
+  sticker: "[sticker]",
+};
+
+/**
+ * A found row attaches a real quote. A miss leaves `replyToId` unset so the
+ * transport does not build an empty stub. A send with no reply keeps
+ * `replyFromMe` false, which is what the queue already passed.
+ */
+function outboundPayload(
+  row: OutboxRow,
+  destination: string,
+  media: OutboundMessage["media"],
+  stored: StoredMessage | undefined,
+): OutboundMessage {
+  const message: OutboundMessage = {
+    chatId: destination,
+    text: row.text,
+    replyToId: stored ? row.replyTo : undefined,
+    replyFromMe: stored?.fromMe === true,
+    mentions: row.mentions,
+    media,
+  };
+  if (stored) message.quote = outboundQuote(stored);
+  return message;
+}
+
+function outboundQuote(message: StoredMessage): OutboundQuote {
+  const quote: OutboundQuote = { text: quoteBody(message) };
+  const participant = message.sender?.id.trim();
+  if (participant) quote.participant = participant;
+  return quote;
+}
+
+/** Stored text, a caption, or a short placeholder. Never an empty string. */
+function quoteBody(message: StoredMessage): string {
+  if (message.text !== undefined && message.text.trim() !== "") return message.text;
+  const caption = message.media?.caption;
+  if (caption !== undefined && caption.trim() !== "") return caption;
+  if (message.media) return QUOTE_PLACEHOLDER[message.media.kind];
+  return "[message]";
 }
 
 function jidServer(jid: string): string {

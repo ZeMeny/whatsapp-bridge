@@ -1,10 +1,8 @@
 /**
  * Reply quotes after a phone-number to LID rewrite (issue 25).
  * The outbox row keeps the phone JID. The send target is the stored LID.
- * The quoted message is stored under that LID, so a lookup on the phone JID
- * misses and the adapter must not be given an empty stub quote.
- * These cases fail until the lookup uses the destination, then the original
- * chat, then the message id, and the send carries the stored body and sender.
+ * Lookup tries that LID, then the original chat id, then the message id.
+ * A hit passes the stored body and sender. A miss sends with no quote.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
