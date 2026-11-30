@@ -1,4 +1,4 @@
-import { stat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { stat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
@@ -10,6 +10,7 @@ import {
   BufferJSON,
   CompanionWebClientType,
   DisconnectReason,
+  generateWAMessage,
   getCompanionWebClientType,
 } from "baileys";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +21,7 @@ import {
 } from "../../src/sessions/client.js";
 import {
   BaileysWhatsAppClient,
+  baileysQuotedMessage,
   linkSocketConfig,
   QR_WINDOW_MS,
   type AccountNotice,
@@ -193,6 +195,30 @@ function message(overrides: Partial<AdapterMessage> = {}): AdapterMessage {
     message: { conversation: "Can I swap with Sam this week?" },
     ...overrides,
   };
+}
+
+function silentLogger(): {
+  level: string;
+  child: (obj: Record<string, unknown>) => ReturnType<typeof silentLogger>;
+  trace: () => void;
+  debug: () => void;
+  info: () => void;
+  warn: () => void;
+  error: () => void;
+} {
+  const logger = {
+    level: "silent",
+    child(obj: Record<string, unknown>) {
+      void obj;
+      return logger;
+    },
+    trace() {},
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+  };
+  return logger;
 }
 
 async function expectTransportCode(
@@ -1522,6 +1548,142 @@ describe("BaileysWhatsAppClient", () => {
       ["theirs", undefined],
     ]);
     await client.disconnect();
+  });
+
+  it("builds same-chat contextInfo for an inbound quote and a fromMe quote", async () => {
+    const root = await mkdtemp(join(tmpdir(), "wab-quote-"));
+    roots.push(root);
+    const authDir = join(root, "auth");
+    await mkdir(authDir, { recursive: true });
+    const phone = "972500000000:1@s.whatsapp.net";
+    const ownLid = "999000111:4@lid";
+    await writeFile(
+      join(authDir, "creds.json"),
+      JSON.stringify({ registered: true, me: { id: phone, lid: ownLid } }),
+    );
+    const sockets: MockSocket[] = [];
+    const client = new BaileysWhatsAppClient({
+      authDir,
+      qrPngPath: join(root, "qr.png"),
+      socketFactory: () => {
+        const socket = new MockSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+
+    const destination = "1234567890@lid";
+    const sender = "555666777@lid";
+    const peerPn = "972501234567@s.whatsapp.net";
+    await client.send({
+      chatId: destination,
+      text: "reply",
+      replyToId: "quoted-1",
+      replyFromMe: false,
+      quote: { text: "stored body", participant: sender },
+    });
+    await client.send({
+      chatId: destination,
+      text: "reply",
+      replyToId: "quoted-mine",
+      replyFromMe: true,
+      quote: { text: "my earlier text", participant: sender },
+    });
+    await client.send({
+      chatId: destination,
+      text: "reply",
+      replyToId: "quoted-pn",
+      replyFromMe: false,
+      quote: { text: "from the phone jid", participant: peerPn },
+    });
+    await writeFile(join(authDir, "lid-mapping-972501234567.json"), JSON.stringify("555666777"));
+    await client.send({
+      chatId: destination,
+      text: "reply",
+      replyToId: "quoted-mapped",
+      replyFromMe: false,
+      quote: { text: "mapped phone", participant: peerPn },
+    });
+    await client.send({
+      chatId: peerPn,
+      text: "reply",
+      replyToId: "quoted-own-pn",
+      replyFromMe: true,
+      quote: { text: "mine on the phone chat" },
+    });
+
+    const seen = [];
+    for (const input of sockets[0]?.sent ?? []) {
+      const quoted = baileysQuotedMessage(input);
+      const generated = await generateWAMessage(
+        input.chatId,
+        { text: input.text ?? "" },
+        {
+          quoted,
+          // Production sendMessage passes creds.me.id here. The quote must not
+          // inherit that phone JID when the chat is a LID.
+          userJid: phone,
+          logger: silentLogger(),
+          upload: async () => {
+            throw new Error("media upload is not used for a text quote");
+          },
+        },
+      );
+      const info = generated.message?.extendedTextMessage?.contextInfo;
+      seen.push({
+        participant: info?.participant,
+        stanzaId: info?.stanzaId,
+        conversation: info?.quotedMessage?.conversation,
+        remoteJid: info?.remoteJid ?? undefined,
+      });
+    }
+    expect(seen).toEqual([
+      {
+        participant: sender,
+        stanzaId: "quoted-1",
+        conversation: "stored body",
+        remoteJid: undefined,
+      },
+      {
+        participant: "999000111@lid",
+        stanzaId: "quoted-mine",
+        conversation: "my earlier text",
+        remoteJid: undefined,
+      },
+      {
+        participant: destination,
+        stanzaId: "quoted-pn",
+        conversation: "from the phone jid",
+        remoteJid: undefined,
+      },
+      {
+        participant: sender,
+        stanzaId: "quoted-mapped",
+        conversation: "mapped phone",
+        remoteJid: undefined,
+      },
+      {
+        participant: "972500000000@s.whatsapp.net",
+        stanzaId: "quoted-own-pn",
+        conversation: "mine on the phone chat",
+        remoteJid: undefined,
+      },
+    ]);
+    await client.disconnect();
+  });
+
+  it("does not attach an empty stub when a reply id has no stored quote", () => {
+    expect(
+      baileysQuotedMessage({
+        chatId: "1234567890@lid",
+        text: "reply",
+        replyToId: "missing",
+        replyFromMe: false,
+      }),
+    ).toBeUndefined();
   });
 
   it("downloads media from disk after the in-memory cache is gone", async () => {
