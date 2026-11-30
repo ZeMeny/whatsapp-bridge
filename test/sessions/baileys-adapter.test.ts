@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TransportError,
   type InboundMessage,
+  type OutboundMessage,
   type WhatsAppClient,
 } from "../../src/sessions/client.js";
 import {
@@ -193,6 +194,29 @@ function message(overrides: Partial<AdapterMessage> = {}): AdapterMessage {
     message: { conversation: "Can I swap with Sam this week?" },
     ...overrides,
   };
+}
+
+async function quotedMessage(input: AdapterSendInput | undefined): Promise<
+  | {
+      key?: {
+        remoteJid?: string | null;
+        id?: string | null;
+        fromMe?: boolean | null;
+        participant?: string | null;
+      };
+      participant?: string | null;
+      message?: { conversation?: string | null };
+    }
+  | undefined
+> {
+  const mod = await import("../../src/sessions/baileys.js");
+  const build = (
+    mod as unknown as {
+      baileysQuotedMessage?: (value: AdapterSendInput) => Awaited<ReturnType<typeof quotedMessage>>;
+    }
+  ).baileysQuotedMessage;
+  if (!build || !input) return undefined;
+  return build(input);
 }
 
 async function expectTransportCode(
@@ -1522,6 +1546,77 @@ describe("BaileysWhatsAppClient", () => {
       ["theirs", undefined],
     ]);
     await client.disconnect();
+  });
+
+  it("builds a LID quote with the stored sender and the destination remoteJid", async () => {
+    const { client, sockets } = await setup({ registered: true });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    const destination = "1234567890@lid";
+    const sender = "555666777@lid";
+    await client.send({
+      chatId: destination,
+      text: "reply",
+      replyToId: "quoted-1",
+      replyFromMe: false,
+      quote: { text: "stored body", participant: sender },
+    } as OutboundMessage);
+    await client.send({
+      chatId: destination,
+      text: "reply",
+      replyToId: "quoted-mine",
+      replyFromMe: true,
+      quote: { text: "my earlier text", participant: sender },
+    } as OutboundMessage);
+
+    const built = await Promise.all((sockets[0]?.sent ?? []).map((input) => quotedMessage(input)));
+    expect(built).toEqual([
+      {
+        key: {
+          remoteJid: destination,
+          id: "quoted-1",
+          fromMe: false,
+          participant: sender,
+        },
+        participant: sender,
+        message: { conversation: "stored body" },
+      },
+      {
+        key: {
+          remoteJid: destination,
+          id: "quoted-mine",
+          fromMe: true,
+          participant: sender,
+        },
+        participant: sender,
+        message: { conversation: "my earlier text" },
+      },
+    ]);
+    for (const quote of built) {
+      expect(quote?.message).not.toEqual({ conversation: "" });
+    }
+    await client.disconnect();
+  });
+
+  it("does not attach an empty stub when a reply id has no stored quote", async () => {
+    const mod = await import("../../src/sessions/baileys.js");
+    const build = (
+      mod as unknown as {
+        baileysQuotedMessage?: (
+          input: AdapterSendInput,
+        ) => { message?: { conversation?: string } } | undefined;
+      }
+    ).baileysQuotedMessage;
+    expect(typeof build).toBe("function");
+    expect(
+      build?.({
+        chatId: "1234567890@lid",
+        text: "reply",
+        replyToId: "missing",
+        replyFromMe: false,
+      }),
+    ).toBeUndefined();
   });
 
   it("downloads media from disk after the in-memory cache is gone", async () => {
