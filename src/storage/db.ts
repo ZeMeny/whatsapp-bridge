@@ -265,9 +265,10 @@ export class BridgeDb {
     return rows.map(mapRow);
   }
 
+  /** Newest message someone else sent. A fromMe echo does not count. */
   lastInboundAt(account: string): string | null {
     const row = this.db
-      .prepare("SELECT MAX(timestamp) AS ts FROM messages WHERE account = ?")
+      .prepare("SELECT MAX(timestamp) AS ts FROM messages WHERE account = ? AND from_me = 0")
       .get(account) as { ts: string | null };
     return row.ts;
   }
