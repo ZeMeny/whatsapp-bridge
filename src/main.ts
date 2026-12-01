@@ -22,6 +22,7 @@ const client = new BaileysWhatsAppClient({
   authDir: paths.authDir,
   qrPngPath: paths.qrPngPath,
   allowRealSocket,
+  ...(config.account.wa_version ? { waVersion: config.account.wa_version } : {}),
   logger: {
     info(obj) {
       logger.info(obj);

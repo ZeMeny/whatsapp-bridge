@@ -14,6 +14,17 @@ const configSchema = z.object({
     name: z.string(),
     phone: z.string(),
     session_dir: z.string(),
+    /**
+     * Optional WA Web version `[major, minor, revision]`.
+     * When set, the socket uses this tuple and does not look up web.whatsapp.com.
+     */
+    wa_version: z
+      .tuple([
+        z.number().int().nonnegative(),
+        z.number().int().nonnegative(),
+        z.number().int().nonnegative(),
+      ])
+      .optional(),
   }),
   shabbat: z.object({
     enabled: z.boolean(),
