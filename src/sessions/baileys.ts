@@ -86,6 +86,7 @@ export const LAST_KNOWN_GOOD_WA_VERSION: [number, number, number] = [2, 3000, 10
 export const WA_VERSION_FETCH_TIMEOUT_MS = 5_000;
 
 type WaVersionSource = "live" | "pinned" | "config";
+type WaVersionFallbackReason = "timeout" | "not_latest" | "error" | "invalid";
 
 /**
  * How long each QR ref lives after `wab pair`.
@@ -775,12 +776,6 @@ function isWaVersion(value: unknown): value is [number, number, number] {
   );
 }
 
-/**
- * Revision for one socket open.
- * A configured tuple wins. Otherwise the live web revision is used when the
- * lookup reports it as current. A failure, a timeout, or a stale result uses
- * the pin, never the revision bundled with Baileys.
- */
 /** Resolves when `signal` aborts. A lookup that never settles cannot outlive this. */
 function whenAborted(signal: AbortSignal): Promise<undefined> {
   if (signal.aborted) return Promise.resolve(undefined);
@@ -789,21 +784,46 @@ function whenAborted(signal: AbortSignal): Promise<undefined> {
   });
 }
 
+/**
+ * Revision for one socket open.
+ * A configured tuple wins. Otherwise the live web revision is used when the
+ * lookup reports it as current. A failure, a timeout, or a stale result uses
+ * the pin, never the revision bundled with Baileys.
+ * `reason` is a short label for a pinned fallback. It is never an error message.
+ */
 async function resolveWaWebVersion(
   override: readonly [number, number, number] | undefined,
-): Promise<{ version: [number, number, number]; source: WaVersionSource }> {
+): Promise<{
+  version: [number, number, number];
+  source: WaVersionSource;
+  reason?: WaVersionFallbackReason;
+}> {
   if (override) return { version: waVersionTuple(override), source: "config" };
   const signal = AbortSignal.timeout(WA_VERSION_FETCH_TIMEOUT_MS);
-  // The helper forwards `signal` to fetch and returns isLatest:false on failure.
-  // The race still ends the wait if that promise never settles.
+  let failed: "timeout" | "error" | undefined;
   const result = await Promise.race([
-    fetchLatestWaWebVersion({ signal }).catch(() => undefined),
-    whenAborted(signal),
+    fetchLatestWaWebVersion({ signal }).then(
+      (value) => value,
+      () => {
+        failed = signal.aborted ? "timeout" : "error";
+        return undefined;
+      },
+    ),
+    whenAborted(signal).then(() => {
+      failed = "timeout";
+      return undefined;
+    }),
   ]);
-  if (result?.isLatest && isWaVersion(result.version)) {
-    return { version: waVersionTuple(result.version), source: "live" };
-  }
-  return { version: waVersionTuple(LAST_KNOWN_GOOD_WA_VERSION), source: "pinned" };
+  const pinned = (reason: WaVersionFallbackReason) => ({
+    version: waVersionTuple(LAST_KNOWN_GOOD_WA_VERSION),
+    source: "pinned" as const,
+    reason,
+  });
+  if (signal.aborted || failed === "timeout") return pinned("timeout");
+  if (failed === "error" || result === undefined) return pinned("error");
+  if (!result.isLatest) return pinned("not_latest");
+  if (!isWaVersion(result.version)) return pinned("invalid");
+  return { version: waVersionTuple(result.version), source: "live" };
 }
 
 /**
@@ -829,7 +849,12 @@ async function openBaileysSocket(
   });
   const link = linkSocketConfig(purpose);
   const resolved = await resolveWaWebVersion(waVersion);
-  log?.info({ event: "wa_version", version: resolved.version, source: resolved.source });
+  log?.info({
+    event: "wa_version",
+    version: resolved.version,
+    source: resolved.source,
+    ...(resolved.reason ? { reason: resolved.reason } : {}),
+  });
   const sock = makeWASocket({
     auth,
     logger,

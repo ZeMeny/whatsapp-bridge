@@ -44,7 +44,6 @@ const clients: BaileysWhatsAppClient[] = [];
 const connectionListeners: ConnectionListener[] = [];
 
 afterEach(async () => {
-  vi.unstubAllGlobals();
   fetchLatestWaWebVersion.mockReset();
   makeWASocket.mockReset();
   connectionListeners.splice(0);
@@ -146,7 +145,12 @@ describe("WA Web version passed to the socket", () => {
     expect(socketConfig(0).version).not.toEqual(BUNDLED);
     const version = socketConfig(0).version as [number, number, number];
     expect(version[2]).not.toBe(1043857760);
-    expect(logs).toContainEqual({ event: "wa_version", version: PINNED, source: "pinned" });
+    expect(logs).toContainEqual({
+      event: "wa_version",
+      version: PINNED,
+      source: "pinned",
+      reason: "not_latest",
+    });
   });
 
   it("aborts a hanging version lookup after about 5 seconds and still opens with the pinned revision", async () => {
@@ -167,7 +171,12 @@ describe("WA Web version passed to the socket", () => {
     expect(elapsed).toBeLessThan(10_000);
     expect(socketConfig(0).version).toEqual(PINNED);
     expect(socketConfig(0).version).not.toEqual(BUNDLED);
-    expect(logs).toContainEqual({ event: "wa_version", version: PINNED, source: "pinned" });
+    expect(logs).toContainEqual({
+      event: "wa_version",
+      version: PINNED,
+      source: "pinned",
+      reason: "timeout",
+    });
   }, 15_000);
 
   it("uses the pinned revision when the lookup throws", async () => {
@@ -177,7 +186,27 @@ describe("WA Web version passed to the socket", () => {
 
     expect(socketConfig(0).version).toEqual(PINNED);
     expect(socketConfig(0).version).not.toEqual(BUNDLED);
-    expect(logs).toContainEqual({ event: "wa_version", version: PINNED, source: "pinned" });
+    expect(logs).toContainEqual({
+      event: "wa_version",
+      version: PINNED,
+      source: "pinned",
+      reason: "error",
+    });
+    expect(JSON.stringify(logs)).not.toContain("lookup failed");
+  });
+
+  it("uses the pinned revision when a latest version is not three integers", async () => {
+    fetchLatestWaWebVersion.mockResolvedValue({ version: [2, 3000], isLatest: true });
+
+    const { logs } = await openClient();
+
+    expect(socketConfig(0).version).toEqual(PINNED);
+    expect(logs).toContainEqual({
+      event: "wa_version",
+      version: PINNED,
+      source: "pinned",
+      reason: "invalid",
+    });
   });
 
   it("uses a configured version and does not look one up", async () => {
