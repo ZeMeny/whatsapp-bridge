@@ -17,6 +17,10 @@ The example account is `main`, the example phone is `+972500000000`, and the exa
 
 Do not run a live link from CI. Deployment-specific notes live in a separate private repo.
 
+## WhatsApp Web revision
+
+Every socket open, including a reconnect, looks up the current WhatsApp Web revision and passes that version to Baileys. The lookup is aborted after 5 seconds. If it does not report a current revision, the bridge uses `2.3000.1056658690` instead of the revision shipped with Baileys, which WhatsApp rejects. Set `account.wa_version` to `[major, minor, revision]` to force a version and skip the lookup. Restart the process to pick up a change. The linked session stays.
+
 ## Verify
 
 Node 24 is required.

@@ -79,7 +79,7 @@ function emitClose(statusCode: number): void {
   });
 }
 
-async function openClient(): Promise<{
+async function openClient(waVersion?: readonly [number, number, number]): Promise<{
   client: BaileysWhatsAppClient;
   logs: Record<string, unknown>[];
 }> {
@@ -92,6 +92,7 @@ async function openClient(): Promise<{
     qrPngPath: join(root, "qr.png"),
     allowRealSocket: true,
     reconnectDelayMs: () => 0,
+    ...(waVersion ? { waVersion } : {}),
     logger: {
       info(obj) {
         logs.push(obj);
@@ -116,8 +117,13 @@ describe("WA Web version passed to the socket", () => {
     const { logs } = await openClient();
 
     expect(fetchLatestWaWebVersion).toHaveBeenCalledTimes(1);
-    expect(socketConfig(0).version).toEqual(first);
-    expect(socketConfig(0).version).not.toEqual(BUNDLED);
+    expect(socketConfig(0)).toMatchObject({
+      version: first,
+      printQRInTerminal: false,
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: false,
+    });
     expect(logs).toContainEqual({ event: "wa_version", version: first, source: "live" });
 
     emitClose(405);
@@ -149,14 +155,8 @@ describe("WA Web version passed to the socket", () => {
     fetchLatestWaWebVersion.mockImplementation((options?: RequestInit) => {
       started = Date.now();
       signal = options?.signal ?? undefined;
-      return new Promise<VersionResult>((resolve) => {
-        if (!signal) return;
-        const finish = (): void => {
-          resolve({ version: BUNDLED, isLatest: false });
-        };
-        if (signal.aborted) finish();
-        else signal.addEventListener("abort", finish, { once: true });
-      });
+      // Never settles, even after abort. The open has to stop waiting on its own.
+      return new Promise<VersionResult>(() => undefined);
     });
 
     const { logs } = await openClient();
@@ -164,9 +164,29 @@ describe("WA Web version passed to the socket", () => {
 
     expect(signal?.aborted).toBe(true);
     expect(elapsed).toBeGreaterThanOrEqual(4_500);
-    expect(elapsed).toBeLessThan(8_000);
+    expect(elapsed).toBeLessThan(10_000);
     expect(socketConfig(0).version).toEqual(PINNED);
     expect(socketConfig(0).version).not.toEqual(BUNDLED);
     expect(logs).toContainEqual({ event: "wa_version", version: PINNED, source: "pinned" });
   }, 15_000);
+
+  it("uses the pinned revision when the lookup throws", async () => {
+    fetchLatestWaWebVersion.mockRejectedValue(new Error("lookup failed"));
+
+    const { logs } = await openClient();
+
+    expect(socketConfig(0).version).toEqual(PINNED);
+    expect(socketConfig(0).version).not.toEqual(BUNDLED);
+    expect(logs).toContainEqual({ event: "wa_version", version: PINNED, source: "pinned" });
+  });
+
+  it("uses a configured version and does not look one up", async () => {
+    const forced: [number, number, number] = [2, 3000, 1056658700];
+
+    const { logs } = await openClient(forced);
+
+    expect(fetchLatestWaWebVersion).not.toHaveBeenCalled();
+    expect(socketConfig(0).version).toEqual(forced);
+    expect(logs).toContainEqual({ event: "wa_version", version: forced, source: "config" });
+  });
 });

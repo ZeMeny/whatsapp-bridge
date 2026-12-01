@@ -7,6 +7,7 @@ account:
   name: main
   phone: "+972500000000"
   session_dir: accounts/main/auth
+  # wa_version: [2, 3000, 1056658690] # optional; skips the live WA Web lookup
 shabbat:
   enabled: true
   source:

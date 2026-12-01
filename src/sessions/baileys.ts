@@ -6,8 +6,12 @@
  * `allowRealSocket` so unit tests and CI never dial WhatsApp.
  *
  * Pinned to baileys 7.0.0-rc14, which is past the GHSA-qvv5-jq5g-4cgg fix in
- * 7.0.0-rc12. The socket uses the version shipped with that package and does
- * not ask GitHub for a newer protocol version.
+ * 7.0.0-rc12. The socket does not use the WA Web revision shipped with that
+ * package: WhatsApp rejects 2.3000.1043857760 with status 405. Each open
+ * resolves a revision from web.whatsapp.com and falls back to
+ * {@link LAST_KNOWN_GOOD_WA_VERSION} when that lookup is not current.
+ * `fetchLatestBaileysVersion` is not used. It reports the rejected revision
+ * as latest.
  */
 
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -16,6 +20,7 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestWaWebVersion,
   jidNormalizedUser,
   useMultiFileAuthState,
   type AnyMessageContent,
@@ -69,6 +74,18 @@ export { QR_WINDOW_MS } from "./qr.js";
  * same custom name does not break a QR scan.
  */
 export const BAILEYS_BROWSER = Browsers.ubuntu("Chrome");
+
+/**
+ * WA Web revision known to be accepted after WhatsApp started rejecting
+ * 2.3000.1043857760 with status 405 on 2026-11-30.
+ * Observed live from web.whatsapp.com on 2026-12-01.
+ */
+export const LAST_KNOWN_GOOD_WA_VERSION: [number, number, number] = [2, 3000, 1056658690];
+
+/** Bound for the live revision lookup so a socket open, including a reconnect, cannot hang. */
+export const WA_VERSION_FETCH_TIMEOUT_MS = 5_000;
+
+type WaVersionSource = "live" | "pinned" | "config";
 
 /**
  * How long each QR ref lives after `wab pair`.
@@ -246,6 +263,11 @@ export interface BaileysClientOptions {
    * Ignored when `socketFactory` is set.
    */
   allowRealSocket?: boolean;
+  /**
+   * WA Web version passed to the socket instead of the live lookup.
+   * Set from `account.wa_version`. Three non-negative integers.
+   */
+  waVersion?: readonly [number, number, number];
   /** Structured logs. Connection events use `info`. Baileys warnings use `warn` when set. */
   logger?: {
     info: (obj: Record<string, unknown>) => void;
@@ -741,18 +763,63 @@ function selfParticipant(chatId: string, self: AdapterSelf | undefined): string 
   return normalizedUser(self?.id);
 }
 
+function waVersionTuple(version: readonly [number, number, number]): [number, number, number] {
+  return [version[0], version[1], version[2]];
+}
+
+function isWaVersion(value: unknown): value is [number, number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    value.every((part) => typeof part === "number" && Number.isInteger(part) && part >= 0)
+  );
+}
+
+/**
+ * Revision for one socket open.
+ * A configured tuple wins. Otherwise the live web revision is used when the
+ * lookup reports it as current. A failure, a timeout, or a stale result uses
+ * the pin, never the revision bundled with Baileys.
+ */
+/** Resolves when `signal` aborts. A lookup that never settles cannot outlive this. */
+function whenAborted(signal: AbortSignal): Promise<undefined> {
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    signal.addEventListener("abort", () => resolve(undefined), { once: true });
+  });
+}
+
+async function resolveWaWebVersion(
+  override: readonly [number, number, number] | undefined,
+): Promise<{ version: [number, number, number]; source: WaVersionSource }> {
+  if (override) return { version: waVersionTuple(override), source: "config" };
+  const signal = AbortSignal.timeout(WA_VERSION_FETCH_TIMEOUT_MS);
+  // The helper forwards `signal` to fetch and returns isLatest:false on failure.
+  // The race still ends the wait if that promise never settles.
+  const result = await Promise.race([
+    fetchLatestWaWebVersion({ signal }).catch(() => undefined),
+    whenAborted(signal),
+  ]);
+  if (result?.isLatest && isWaVersion(result.version)) {
+    return { version: waVersionTuple(result.version), source: "live" };
+  }
+  return { version: waVersionTuple(LAST_KNOWN_GOOD_WA_VERSION), source: "pinned" };
+}
+
 /**
  * Build the real socket. Not called unless `allowRealSocket` is set.
  * History sync is off. The library default would pull full history and mark us online.
+ * The WA Web revision is resolved on every call, so a reconnect does not keep a rejected one.
  */
-function openBaileysSocket(
+async function openBaileysSocket(
   auth: AuthenticationState,
   purpose: LinkPurpose,
   log?: {
     info: (obj: Record<string, unknown>) => void;
     warn?: (obj: Record<string, unknown>) => void;
   },
-): AdapterSocket {
+  waVersion?: readonly [number, number, number],
+): Promise<AdapterSocket> {
   const logger = createBaileysLogger({
     warn(obj) {
       if (!log) return;
@@ -761,9 +828,12 @@ function openBaileysSocket(
     },
   });
   const link = linkSocketConfig(purpose);
+  const resolved = await resolveWaWebVersion(waVersion);
+  log?.info({ event: "wa_version", version: resolved.version, source: resolved.source });
   const sock = makeWASocket({
     auth,
     logger,
+    version: resolved.version,
     browser: link.browser,
     printQRInTerminal: false,
     ...(link.qrTimeout !== undefined ? { qrTimeout: link.qrTimeout } : {}),
@@ -1259,7 +1329,12 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     if (!this.options.allowRealSocket || !this.baileysAuth) {
       throw new TransportError("not_connected", "Refusing to open a WhatsApp socket");
     }
-    return openBaileysSocket(this.baileysAuth, this.linkPurpose, this.options.logger);
+    return openBaileysSocket(
+      this.baileysAuth,
+      this.linkPurpose,
+      this.options.logger,
+      this.options.waVersion,
+    );
   }
 
   /**
