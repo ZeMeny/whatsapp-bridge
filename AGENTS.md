@@ -21,7 +21,6 @@ npm run typecheck
 - `test/` - vitest tests. They do not open a WhatsApp socket.
 - `scripts/run.sh` - restart loop used on the box. A lock stops a second copy.
 - `docs/` - approved SPEC and PLAN, copied as approved.
-- `.cursor/skills/` - agent skills copied from `ZeMeny/meny-ai-skills`. Skills that are not part of this bridge were omitted.
 - `config.example.yaml` - committed config shape, no secrets.
 - `secrets.example.json` - shape of the local secrets file. The real `secrets.json` stays out of git.
 
@@ -31,12 +30,11 @@ npm run typecheck
 - Prettier formats. ESLint lints. `npm run lint` runs both.
 - Import specifiers use the `.js` extension that NodeNext emits.
 
-## PR workflow
+## Dev process
 
-- One branch per task. Do not push feature work to `main`.
-- Small, focused commits. Open a PR with a summary and test notes.
-- CI must pass before review.
-- The owner merges. Agents do not merge.
+Follow the meny-ai-skills Cursor plugin (`github.com/ZeMeny/meny-ai-skills`), with `dev-loop` as the orchestrator. If those skills are not in your skill list (API-launched cloud agents), read them from `~/.cursor/plugins/cache/zemeny-meny-ai-skills/*/*/skills/<name>/SKILL.md` before starting. If they cannot be found there either, stop and report rather than guess.
+
+Anything touching deploy, message sending, or security is ZeMeny-merge.
 
 ## Definition of done
 
@@ -49,5 +47,4 @@ npm run typecheck
 - Commit secrets, tokens, session or auth state, the database, or media
 - Add dependencies without noting why in the PR
 - Connect to WhatsApp from CI, deploy from this repo, or commit a session or a live deployment runbook here
-- Skip a plan stage, or merge without the owner's approval
 - Log message text or secrets
