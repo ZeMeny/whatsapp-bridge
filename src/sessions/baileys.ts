@@ -25,6 +25,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   type AnyMessageContent,
   type AuthenticationState,
+  type GroupMetadata,
   type WAMessage,
 } from "baileys";
 import {
@@ -51,12 +52,14 @@ import {
   type OutboundMessage,
   type PresenceUpdate,
   type QuotedMessage,
+  type SendProgress,
   type SendResult,
   type Unsubscribe,
   type WhatsAppClient,
   type WhatsAppClientEvents,
 } from "./client.js";
 import { disconnectCode, failureReason, redactLogText } from "./failure-reason.js";
+import { GroupMetadataCache, resolveGroupMetadata } from "./group-metadata.js";
 import { ensurePrivateDir, restrictTree } from "../permissions.js";
 import { QR_WINDOW_MS, QrWindow, deleteQrPng, type AccountNotice } from "./qr.js";
 
@@ -215,6 +218,8 @@ export interface AdapterSocket {
   requestPairingCode(phoneDigits: string): Promise<string>;
   downloadMedia(message: AdapterMessage): Promise<Uint8Array>;
   listGroups?(): Promise<readonly { id: string; name: string }[]>;
+  /** Cheap IQ. Rejects when no reply is matched. Test sockets may omit it. */
+  probe?(): Promise<void>;
   end(): void;
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void;
   onUpsert(listener: (upsert: AdapterUpsert) => void): void;
@@ -636,12 +641,23 @@ function redactLogValue(value: unknown, depth: number): unknown {
 }
 
 /**
+ * Baileys logs this immediately before `sendNode` of the message stanza.
+ * The text has a device count and no message body.
+ */
+export function isOutgoingMessageLog(msg: unknown): boolean {
+  return typeof msg === "string" && /^sending message to \d+ devices$/.test(msg);
+}
+
+/**
  * Baileys logger at warn. trace, debug, and info are dropped.
  * Warn and error records are redacted before they reach the bridge log.
+ * A debug line that announces the outgoing message stanza notifies `onMessageStanza`
+ * and is still not written.
  */
 export function createBaileysLogger(
   sink: { warn(obj: Record<string, unknown>): void },
   bindings: Record<string, unknown> = {},
+  onMessageStanza?: () => void,
 ): BaileysLogger {
   const write = (level: "warn" | "error", obj: unknown, msg?: string): void => {
     const record: Record<string, unknown> = { ...bindings };
@@ -663,13 +679,14 @@ export function createBaileysLogger(
       const merged = isRecord(redacted) ? { ...bindings, ...redacted } : { ...bindings };
       delete merged.event;
       delete merged.level;
-      return createBaileysLogger(sink, merged);
+      return createBaileysLogger(sink, merged, onMessageStanza);
     },
     trace() {
       return undefined;
     },
-    debug() {
-      return undefined;
+    debug(obj, msg) {
+      const text = typeof msg === "string" ? msg : typeof obj === "string" ? obj : undefined;
+      if (isOutgoingMessageLog(text)) onMessageStanza?.();
     },
     info() {
       return undefined;
@@ -839,14 +856,22 @@ async function openBaileysSocket(
     warn?: (obj: Record<string, unknown>) => void;
   },
   waVersion?: readonly [number, number, number],
+  cache: GroupMetadataCache<GroupMetadata> = new GroupMetadataCache<GroupMetadata>(),
+  onMessageStanza?: () => void,
 ): Promise<AdapterSocket> {
-  const logger = createBaileysLogger({
-    warn(obj) {
-      if (!log) return;
-      if (log.warn) log.warn(obj);
-      else log.info(obj);
+  const logger = createBaileysLogger(
+    {
+      warn(obj) {
+        if (!log) return;
+        if (log.warn) log.warn(obj);
+        else log.info(obj);
+      },
     },
-  });
+    {},
+    onMessageStanza,
+  );
+  let loadGroup: (jid: string) => Promise<GroupMetadata> = () =>
+    Promise.reject(new Error("group metadata is not ready"));
   const link = linkSocketConfig(purpose);
   const resolved = await resolveWaWebVersion(waVersion);
   log?.info({
@@ -866,6 +891,17 @@ async function openBaileysSocket(
     shouldSyncHistoryMessage: () => false,
     markOnlineOnConnect: false,
     generateHighQualityLinkPreview: false,
+    cachedGroupMetadata: (jid) => resolveGroupMetadata(jid, cache, loadGroup),
+  });
+  loadGroup = (jid) => sock.groupMetadata(jid);
+  sock.ev.on("groups.upsert", (groups) => {
+    for (const group of groups) cache.remember(group);
+  });
+  sock.ev.on("groups.update", (updates) => {
+    for (const update of updates) cache.applyUpdate(update);
+  });
+  sock.ev.on("group-participants.update", (update) => {
+    cache.applyParticipants(update.id, update.action, update.participants);
   });
   return {
     async sendMessage(input) {
@@ -936,6 +972,12 @@ async function openBaileysSocket(
       const groups = await sock.groupFetchAllParticipating();
       return Object.values(groups).map((group) => ({ id: group.id, name: group.subject }));
     },
+    async probe() {
+      const me = auth.creds.me?.id;
+      if (!me) throw new Error("probe has no account");
+      const found = await sock.onWhatsApp(me);
+      if (!found) throw new Error("probe was not answered");
+    },
   };
 }
 
@@ -984,6 +1026,9 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mediaCache = new Map<string, AdapterMessage>();
+  private readonly groupCache = new GroupMetadataCache<GroupMetadata>();
+  /** In-flight sends waiting to learn that the message stanza was handed off. */
+  private readonly sendNodeMarks = new Set<() => void>();
   private readonly qr: QrWindow;
   private readonly listeners: ListenerMap = {
     message: new Set(),
@@ -1148,7 +1193,16 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     }
   }
 
-  async send(message: OutboundMessage): Promise<SendResult> {
+  async probe(): Promise<void> {
+    this.requireConnected();
+    const socket = this.requireSocket();
+    if (!socket.probe) {
+      throw new TransportError("not_connected", "WhatsApp client cannot probe");
+    }
+    await socket.probe();
+  }
+
+  async send(message: OutboundMessage, progress?: SendProgress): Promise<SendResult> {
     assertOutboundMessage(message);
     this.requireConnected();
     const input: AdapterSendInput = { chatId: message.chatId };
@@ -1177,6 +1231,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
         caption: message.media.caption,
       };
     }
+    const mark = (): void => progress?.markSendNode();
+    this.sendNodeMarks.add(mark);
     try {
       const result = await this.requireSocket().sendMessage(input);
       if (result.id.trim() === "") {
@@ -1192,7 +1248,13 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
           message.media?.caption,
         ]),
       );
+    } finally {
+      this.sendNodeMarks.delete(mark);
     }
+  }
+
+  private noteMessageStanza(): void {
+    for (const mark of this.sendNodeMarks) mark();
   }
 
   async setPresence(update: PresenceUpdate): Promise<void> {
@@ -1359,6 +1421,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       this.linkPurpose,
       this.options.logger,
       this.options.waVersion,
+      this.groupCache,
+      () => this.noteMessageStanza(),
     );
   }
 

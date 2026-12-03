@@ -1,15 +1,15 @@
 /**
  * Connected-but-deaf socket (#29, #30).
  *
- * A group send that never leaves groupMetadata must be retried once, and /health
- * must record the unanswered IQ. A socket that stays `connected` while a liveness
- * probe gets no reply must leave /health at 503 and exit so run.sh can start a
- * new process. An in-process reconnect did not recover the 2026-12-03 incident.
- * These cases fail until that behavior exists.
+ * A group send that never leaves groupMetadata is retried once, and /health
+ * records the unanswered IQ. Two consecutive liveness probes with no reply
+ * set liveness to deaf, return 503, and exit so run.sh can start a new process.
+ * One miss is degraded and does not exit. An in-process reconnect did not
+ * recover the 2026-12-03 incident.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
-import { Bridge } from "../../src/bridge.js";
+import { Bridge, LIVENESS_PROBE_INTERVAL_MS, LIVENESS_PROBE_TIMEOUT_MS } from "../../src/bridge.js";
 import type { ManualClock } from "../../src/clock.js";
 import { FakeWhatsAppClient } from "../../src/sessions/fake.js";
 import {
@@ -26,11 +26,6 @@ import {
 const GROUP = "120363012345678901@g.us";
 const TEXT = "See you Monday";
 const SEND_TIMEOUT_MS = 5_000;
-
-/** First probe is one interval after connect, then every interval. The clock drives both. */
-const LIVENESS_PROBE_INTERVAL_MS = 60_000;
-/** An unanswered probe is deaf after this long. One miss exits the process. */
-const LIVENESS_PROBE_TIMEOUT_MS = 15_000;
 
 afterEach(cleanupDirs);
 
@@ -100,7 +95,11 @@ async function reconnect(client: FakeWhatsAppClient, clock: ManualClock): Promis
   client.emitConnection({ state: "disconnected" });
   client.emitConnection({ state: "connecting" });
   client.emitConnection({ state: "connected" });
-  clock.advance(120_000);
+  // The retry waits out the reconnect backoff, then the send timeout is armed
+  // on a microtask. Settle between those jumps so the second hang can fail.
+  clock.advance(1_000);
+  await settle();
+  clock.advance(SEND_TIMEOUT_MS);
   await settle();
 }
 
@@ -181,7 +180,7 @@ describe("deaf socket", () => {
     }
   });
 
-  it("returns 503 and exits when a connected socket does not answer the liveness probe", async () => {
+  it("marks liveness degraded after one missed probe and does not exit", async () => {
     const exit = captureExit();
     const { bridge, client, clock } = await start({ holdProbes: true });
     try {
@@ -195,11 +194,70 @@ describe("deaf socket", () => {
       }).toEqual({
         probeCalls: 1,
         state: "connected",
+        exits: [],
+        health: {
+          status: 200,
+          state: "connected",
+          liveness: "degraded",
+          lastIqFailureAt: null,
+        },
+      });
+    } finally {
+      exit.restore();
+      await bridge.close();
+    }
+  });
+
+  it("returns 503 and exits after two consecutive missed probes", async () => {
+    const exit = captureExit();
+    const { bridge, client, clock } = await start({ holdProbes: true });
+    try {
+      clock.advance(2 * LIVENESS_PROBE_INTERVAL_MS + LIVENESS_PROBE_TIMEOUT_MS);
+      await settle();
+      expect({
+        probeCalls: client.probeCalls,
+        state: client.getState(),
+        exits: exit.exits,
+        health: await health(bridge),
+      }).toEqual({
+        probeCalls: 2,
+        state: "connected",
         exits: [1],
         health: {
           status: 503,
           state: "connected",
           liveness: "deaf",
+          lastIqFailureAt: null,
+        },
+      });
+    } finally {
+      exit.restore();
+      await bridge.close();
+    }
+  });
+
+  it("clears a single miss when the next probe is answered", async () => {
+    const exit = captureExit();
+    const { bridge, client, clock } = await start({ holdProbes: true });
+    try {
+      clock.advance(LIVENESS_PROBE_INTERVAL_MS + LIVENESS_PROBE_TIMEOUT_MS);
+      await settle();
+      expect((await health(bridge)).liveness).toBe("degraded");
+      client.releaseProbes();
+      await settle();
+      clock.advance(LIVENESS_PROBE_INTERVAL_MS);
+      await settle();
+      expect({
+        probeCalls: client.probeCalls,
+        exits: exit.exits,
+        health: await health(bridge),
+      }).toEqual({
+        probeCalls: 2,
+        exits: [],
+        health: {
+          status: 200,
+          state: "connected",
+          liveness: "ok",
           lastIqFailureAt: null,
         },
       });

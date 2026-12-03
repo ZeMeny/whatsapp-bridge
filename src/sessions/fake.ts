@@ -34,6 +34,7 @@ import {
   type MarkReadInput,
   type OutboundMessage,
   type PresenceUpdate,
+  type SendProgress,
   type SendResult,
   type Unsubscribe,
   type WhatsAppClient,
@@ -118,7 +119,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.emitConnection({ state: "disconnected" });
   }
 
-  async send(message: OutboundMessage): Promise<SendResult> {
+  async send(message: OutboundMessage, progress?: SendProgress): Promise<SendResult> {
     assertOutboundMessage(message);
     this.requireConnected();
     const fault = this.sendFault?.(message);
@@ -130,6 +131,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
         held.push({ resolve, reject });
       });
     }
+    progress?.markSendNode();
     this.sent.push(copy(message));
     if (this.heldSends) {
       const held = this.heldSends;
@@ -202,13 +204,14 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   }
 
   /**
-   * Cheap liveness IQ. Resolves when the receive path answered.
-   * {@link holdProbes} leaves the call pending, which is an unanswered IQ.
+   * Cheap liveness IQ. A free probe resolves before the caller continues, so a
+   * test clock can jump past it without counting a miss. {@link holdProbes}
+   * leaves the call pending, which is an unanswered IQ.
    */
-  async probe(): Promise<void> {
+  probe(): Promise<void> {
     this.requireConnected();
     this.probeCalls += 1;
-    if (!this.holdProbe) return;
+    if (!this.holdProbe) return resolvedNow();
     const held = this.heldProbes;
     return new Promise((resolve, reject) => {
       held.push({ resolve, reject });
@@ -218,6 +221,13 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   /** Later {@link probe} calls stay pending. */
   holdProbes(): void {
     this.holdProbe = true;
+  }
+
+  /** Answer every held probe and let the next one resolve immediately. */
+  releaseProbes(): void {
+    this.holdProbe = false;
+    const held = this.heldProbes.splice(0);
+    for (const waiter of held) waiter.resolve();
   }
 
   /** Complete the oldest {@link holdSends} call. `id` overrides the generated id. */
@@ -366,4 +376,14 @@ function mediaKey(chatId: string, messageId: string): string {
 
 function thrown(fault: unknown): Error {
   return fault instanceof Error ? fault : new Error("WhatsApp client request failed");
+}
+
+/** Runs `then` before returning, unlike a native Promise. */
+function resolvedNow(): Promise<void> {
+  return {
+    then(onFulfilled?: ((value: void) => unknown) | null) {
+      onFulfilled?.();
+      return resolvedNow();
+    },
+  } as Promise<void>;
 }

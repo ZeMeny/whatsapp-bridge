@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createBaileysLogger } from "../../src/sessions/baileys.js";
+import { createBaileysLogger, isOutgoingMessageLog } from "../../src/sessions/baileys.js";
 
 describe("Baileys logger", () => {
   it("logs warn and error only, with message text, keys, and phone numbers removed", () => {
@@ -53,6 +53,27 @@ describe("Baileys logger", () => {
     });
     expect(String(lines[1]?.msg)).toContain("[redacted]");
     expect(String(lines[1]?.msg)).not.toContain("1234567890");
+  });
+
+  it("notices the message-stanza debug line and does not write it", () => {
+    const lines: Record<string, unknown>[] = [];
+    const seen: string[] = [];
+    const logger = createBaileysLogger(
+      {
+        warn(obj) {
+          lines.push(obj);
+        },
+      },
+      {},
+      () => seen.push("stanza"),
+    );
+    logger.debug({ msgId: "3EB0A1B2C3D4" }, "sending message to 2 devices");
+    logger.debug({ msgId: "3EB0A1B2C3D4" }, "device enumeration complete");
+    logger.child({}).debug("sending message to 1 devices");
+    expect(seen).toEqual(["stanza", "stanza"]);
+    expect(lines).toEqual([]);
+    expect(isOutgoingMessageLog("sending message to 0 devices")).toBe(true);
+    expect(isOutgoingMessageLog("sending message to two devices")).toBe(false);
   });
 
   it("redacts spaced phone numbers and stanza bodies", () => {

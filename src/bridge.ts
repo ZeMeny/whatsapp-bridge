@@ -2,7 +2,7 @@ import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Server } from "node:http";
 import { createApiServer } from "./api/server.js";
-import { healthStatus, type HealthReport } from "./api/health.js";
+import { healthStatus, type HealthReport, type Liveness } from "./api/health.js";
 import { ChatDirectory } from "./chats/directory.js";
 import { resolveChat, type ChatResolution } from "./chats/resolve.js";
 import type { Clock } from "./clock.js";
@@ -41,6 +41,13 @@ export interface BridgeHandle {
  * One local bridge: WhatsApp client, storage, routing, Shabbat, outbox, and the localhost API.
  * The client is injected so tests use the in-memory fake and CI never dials WhatsApp.
  */
+/** First liveness probe is one interval after connect, then every interval. The injected clock drives both. */
+export const LIVENESS_PROBE_INTERVAL_MS = 60_000;
+/** An unanswered probe counts as a miss after this long. */
+export const LIVENESS_PROBE_TIMEOUT_MS = 15_000;
+/** Two consecutive misses exit the process. One miss is `degraded` and stays up. */
+export const LIVENESS_MISSES = 2;
+
 export class Bridge {
   readonly qrPath: string;
   private readonly startedAt: number;
@@ -51,6 +58,12 @@ export class Bridge {
   private cancelNameRetry: (() => void) | undefined;
   private readonly unsubscribers: Unsubscribe[] = [];
   private previousState: ConnectionState = "disconnected";
+  private liveness: Liveness = "ok";
+  private missedProbes = 0;
+  private lastIqFailureAt: string | null = null;
+  private probeStopped = false;
+  private cancelProbeTimer: (() => void) | undefined;
+  private cancelProbeTimeout: (() => void) | undefined;
   private readonly qr: QrWindow;
   private server: Server | undefined;
 
@@ -131,6 +144,7 @@ export class Bridge {
       client: options.client,
     });
     const log = await openLog(options.logger, join(options.dataDir, "logs"), clock.now());
+    const started: { bridge?: Bridge } = {};
     const outbox = new Outbox({
       db,
       clock,
@@ -138,6 +152,9 @@ export class Bridge {
       calendar,
       client: options.client,
       logger: log,
+      onIqTimeout: () => {
+        started.bridge?.rememberIqTimeout(new Date(clock.now()).toISOString());
+      },
       onFailed: (row) => {
         void dispatcher.deliver(config.routing.default, {
           type: "outbox.failed",
@@ -162,6 +179,7 @@ export class Bridge {
       log,
       apiToken,
     );
+    started.bridge = bridge;
     bridge.bindClient();
     bridge.server = createApiServer(bridge);
     await new Promise<void>((resolve) => {
@@ -179,6 +197,11 @@ export class Bridge {
   }
 
   async close(): Promise<void> {
+    this.probeStopped = true;
+    this.cancelProbeTimer?.();
+    this.cancelProbeTimeout?.();
+    this.cancelProbeTimer = undefined;
+    this.cancelProbeTimeout = undefined;
     this.clearNameRetry();
     for (const stop of this.unsubscribers) stop();
     this.unsubscribers.length = 0;
@@ -222,6 +245,8 @@ export class Bridge {
     const webhook = this.dispatcher.snapshot(now);
     return {
       state: this.client.getState(),
+      liveness: this.liveness,
+      last_iq_failure_at: this.lastIqFailureAt,
       last_inbound_at: this.db.lastInboundAt(this.config.account.name),
       last_outbound_at: this.db.lastOutboundAt(),
       outbox_pending: this.db.countOutbox("queued") + this.db.countOutbox("sending"),
@@ -236,6 +261,85 @@ export class Bridge {
 
   healthCode(): 200 | 503 {
     return healthStatus(this.health(), this.dispatcher.webhookFailingFor(this.clock.now()));
+  }
+
+  private rememberIqTimeout(at: string): void {
+    this.lastIqFailureAt = at;
+  }
+
+  /** Arm the next probe. A connected event and each probe start call this. */
+  private scheduleProbe(): void {
+    if (this.probeStopped) return;
+    this.cancelProbeTimer?.();
+    this.cancelProbeTimer = this.clock.setTimer(() => {
+      this.cancelProbeTimer = undefined;
+      this.beginProbe();
+    }, LIVENESS_PROBE_INTERVAL_MS);
+  }
+
+  /**
+   * One probe. The timeout is armed only when the IQ is still pending after
+   * `probe()` returns, so a probe that resolves immediately is not a miss
+   * when the test clock jumps forward.
+   */
+  private beginProbe(): void {
+    this.scheduleProbe();
+    if (this.probeStopped || this.client.getState() !== "connected") return;
+    let settled = false;
+    let sync = true;
+    const apply = (result: "ok" | "miss"): void => {
+      if (settled || this.probeStopped) return;
+      settled = true;
+      this.cancelProbeTimeout?.();
+      this.cancelProbeTimeout = undefined;
+      this.finishProbe(result);
+    };
+    let pending: Promise<void>;
+    try {
+      pending = this.client.probe();
+    } catch {
+      sync = false;
+      apply("miss");
+      return;
+    }
+    pending.then(
+      () => {
+        if (sync) {
+          settled = true;
+          this.finishProbe("ok");
+          return;
+        }
+        apply("ok");
+      },
+      () => {
+        if (sync) {
+          settled = true;
+          this.finishProbe("miss");
+          return;
+        }
+        apply("miss");
+      },
+    );
+    sync = false;
+    if (settled) return;
+    this.cancelProbeTimeout = this.clock.setTimer(() => apply("miss"), LIVENESS_PROBE_TIMEOUT_MS);
+  }
+
+  private finishProbe(result: "ok" | "miss"): void {
+    if (result === "ok") {
+      this.missedProbes = 0;
+      this.liveness = "ok";
+      return;
+    }
+    this.missedProbes += 1;
+    if (this.missedProbes >= LIVENESS_MISSES) {
+      this.liveness = "deaf";
+      this.log.info({ event: "liveness_exit", misses: this.missedProbes });
+      process.exit(1);
+      return;
+    }
+    this.liveness = "degraded";
+    this.log.info({ event: "liveness", liveness: "degraded", misses: this.missedProbes });
   }
 
   listChats(query: string): { chatId: string; name: string | null }[] {
@@ -349,9 +453,18 @@ export class Bridge {
         this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
         if (update.state === "connected") {
           this.nameAttempt = 0;
+          this.missedProbes = 0;
+          if (this.liveness !== "deaf") this.liveness = "ok";
+          this.cancelProbeTimeout?.();
+          this.cancelProbeTimeout = undefined;
+          this.scheduleProbe();
           void this.resolveNames();
         } else {
           this.clearNameRetry();
+          this.cancelProbeTimer?.();
+          this.cancelProbeTimeout?.();
+          this.cancelProbeTimer = undefined;
+          this.cancelProbeTimeout = undefined;
         }
         if (update.state === "connected" && previous === "needs_relink") {
           void deleteQrPng(this.qrPath);

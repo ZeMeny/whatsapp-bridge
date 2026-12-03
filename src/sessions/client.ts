@@ -135,6 +135,14 @@ export interface SendResult {
   id: string;
 }
 
+/**
+ * Set when the message stanza is handed to the socket.
+ * A groupMetadata or usync hang leaves this unset, so the outbox may retry.
+ */
+export interface SendProgress {
+  markSendNode(): void;
+}
+
 export type AccountPresence = "available" | "unavailable";
 export type ChatPresence = "composing" | "paused" | "recording";
 
@@ -344,7 +352,13 @@ export interface WhatsAppClient {
    * Send one message. Rejects with `not_connected` unless the state is `connected`,
    * and with `invalid_message` when the payload has no chat or neither text nor media.
    */
-  send(message: OutboundMessage): Promise<SendResult>;
+  send(message: OutboundMessage, progress?: SendProgress): Promise<SendResult>;
+
+  /**
+   * One cheap IQ. Resolves when a reply is matched.
+   * A hang or a rejection means the receive path did not answer.
+   */
+  probe(): Promise<void>;
 
   /**
    * LID already stored for a phone-number JID (`@s.whatsapp.net`).
