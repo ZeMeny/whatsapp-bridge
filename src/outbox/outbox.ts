@@ -65,8 +65,10 @@ class SendAbandoned extends Error {
  * The rate limit spaces sends and does not drop them. Typing is skipped inside the quiet window.
  * Typing presence is best-effort. A transient disconnect before the send waits for reconnect,
  * at most twice per row. The count is stored on the row. A failure from the send itself stays failed.
- * A send that outlives `outbox.send_timeout_ms` before the message stanza is written is retried once
- * after reconnect. A timeout after that stanza fails and is not retried. A row left `sending`
+ * A send that outlives `outbox.send_timeout_ms` before the message stanza is written stays
+ * owned by that call. A later stanza is the only send and the row is `sent`. A later
+ * rejection with no stanza is retried once after reconnect. A timeout after the stanza
+ * fails and is not retried. A row left `sending`
  * across a restart fails the same way. Within one chat, an older queued row blocks newer ones.
  * Other chats are not blocked.
  */
@@ -78,6 +80,10 @@ export class Outbox {
   private readonly deadlines = new Map<string, number>();
   /** Sends whose timeout already won. A later result must not change the row. */
   private readonly sendAbandoned = new Set<string>();
+  /** Pre-sendNode timeouts still waiting for the original call to settle. */
+  private readonly timedOutBeforeNode = new Set<string>();
+  /** In-flight attempts. Exit requeues the ones that have not claimed a stanza. */
+  private readonly inflight = new Map<string, SendNodeTracker>();
   /** Server of the JID handed to the socket, keyed by outbox id. */
   private readonly sendServer = new Map<string, string>();
 
@@ -102,6 +108,27 @@ export class Outbox {
     this.options.client.on("connection", (update) => {
       if (update.state === "connected") this.releaseReconnectWait();
     });
+  }
+
+  /**
+   * The process is exiting. A call that has not claimed the stanza is barred from
+   * writing it and put back to `queued`, so the next process can send it once.
+   * A call that already claimed the stanza stays `sending`; resume will not send it again.
+   */
+  prepareForExit(): void {
+    for (const [id, progress] of this.inflight) {
+      if (progress.reachedSendNode()) continue;
+      progress.supersede();
+      this.sendAbandoned.add(id);
+      this.timedOutBeforeNode.delete(id);
+      const row = this.options.db.getOutbox(id);
+      if (!row || row.status !== "sending") continue;
+      this.options.db.updateOutbox(id, {
+        status: "queued",
+        sentAt: undefined,
+        error: undefined,
+      });
+    }
   }
 
   /**
@@ -202,6 +229,7 @@ export class Outbox {
       this.arm(Math.min(this.delayUntilAllowed(), this.soonestDeadline(now)));
     }
     const progress = trackSendNode();
+    this.inflight.set(next.id, progress);
     const cancelTimeout = this.armSendTimeout(next, progress);
     try {
       const destination = await this.destinationFor(next.chatId);
@@ -218,6 +246,7 @@ export class Outbox {
         this.forgetSend(next.id);
         return;
       }
+      this.timedOutBeforeNode.delete(next.id);
       this.storeOutbound(next, sent);
       this.options.db.updateOutbox(next.id, { status: "sent", attempts: 0 });
       this.logSend("outbox_sent", next);
@@ -239,8 +268,16 @@ export class Outbox {
         this.deferUntilReconnect(current, error.cause);
         return;
       }
+      if (!progress.reachedSendNode() && this.timedOutBeforeNode.has(next.id)) {
+        this.timedOutBeforeNode.delete(next.id);
+        this.forgetSend(next.id);
+        this.deferUntilReconnect(current, new BeforeSendNodeError("send timed out"));
+        return;
+      }
       this.fail(current, error);
       this.forgetSend(next.id);
+    } finally {
+      this.inflight.delete(next.id);
     }
   }
 
@@ -381,14 +418,14 @@ export class Outbox {
       if (finished || fired) return;
       cancelTimer = this.options.clock.setTimer(() => {
         fired = true;
-        this.sendAbandoned.add(row.id);
         const current = this.options.db.getOutbox(row.id);
         if (!current || current.status !== "sending") return;
         if (!progress.reachedSendNode()) {
+          this.timedOutBeforeNode.add(row.id);
           this.options.onIqTimeout?.();
-          this.deferUntilReconnect(current, new BeforeSendNodeError("send timed out"));
           return;
         }
+        this.sendAbandoned.add(row.id);
         this.fail(current, new Error("send timed out"));
       }, this.sendTimeoutMs());
     });
@@ -421,6 +458,7 @@ export class Outbox {
   /** Drop per-send bookkeeping once the send has settled. */
   private forgetSend(id: string): void {
     this.sendAbandoned.delete(id);
+    this.timedOutBeforeNode.delete(id);
     this.sendServer.delete(id);
   }
 
@@ -632,16 +670,24 @@ function quoteBody(message: StoredMessage): string {
 
 interface SendNodeTracker extends SendProgress {
   reachedSendNode(): boolean;
+  /** The in-flight call must not write a stanza after this. */
+  supersede(): void;
 }
 
 function trackSendNode(): SendNodeTracker {
   let reached = false;
+  let closed = false;
   return {
-    markSendNode() {
+    claimSendNode() {
+      if (closed || reached) return false;
       reached = true;
+      return true;
     },
     reachedSendNode() {
       return reached;
+    },
+    supersede() {
+      closed = true;
     },
   };
 }

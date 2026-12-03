@@ -31,17 +31,22 @@ while true; do
   set +e
   # shellcheck disable=SC2086
   $CHILD
+  status=$?
   set -e
   now=$(date +%s)
   uptime=$((now - started))
-  if [ "$uptime" -ge "$STABLE" ]; then
+  # A clean stop after a stable run returns to the base delay.
+  # A crash backs off even when the process stayed up, so a liveness exit cannot spin every 5s.
+  if [ "$status" -eq 0 ] && [ "$uptime" -ge "$STABLE" ]; then
     backoff=$DELAY
   fi
   sleep "$backoff"
-  if [ "$uptime" -lt "$STABLE" ] && [ "$backoff" -lt 30 ]; then
-    backoff=$((backoff * 2))
-    if [ "$backoff" -gt 30 ]; then
-      backoff=30
+  if [ "$status" -ne 0 ] || [ "$uptime" -lt "$STABLE" ]; then
+    if [ "$backoff" -lt 30 ]; then
+      backoff=$((backoff * 2))
+      if [ "$backoff" -gt 30 ]; then
+        backoff=30
+      fi
     fi
   fi
 done

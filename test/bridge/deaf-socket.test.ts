@@ -121,6 +121,8 @@ describe("deaf socket", () => {
       client.rejectGroupMetadata(new Error("timed out waiting for message"));
       await settle();
       await reconnect(client, clock);
+      client.rejectGroupMetadata(new Error("timed out waiting for message"));
+      await settle();
 
       const row = bridge.listOutbox()[0];
       expect({
@@ -139,11 +141,125 @@ describe("deaf socket", () => {
         health: {
           status: 200,
           state: "connected",
-          liveness: "ok",
+          liveness: "degraded",
           lastIqFailureAt: expect.any(String) as unknown as string,
         },
       });
     } finally {
+      await bridge.close();
+    }
+  });
+
+  it("sends once when metadata resolves after the timeout", async () => {
+    const { bridge, client, clock } = await start({ holdMetadata: true });
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      clock.advance(SEND_TIMEOUT_MS);
+      await settle();
+      expect({ status: statuses(bridge), sendNode: client.sent.length }).toEqual({
+        status: ["sending"],
+        sendNode: 0,
+      });
+
+      client.releaseGroupMetadata("only-once");
+      await settle();
+      expect({ status: statuses(bridge), sendNode: client.sent.length }).toEqual({
+        status: ["sent"],
+        sendNode: 1,
+      });
+
+      await reconnect(client, clock);
+      expect({ status: statuses(bridge), sendNode: client.sent.length }).toEqual({
+        status: ["sent"],
+        sendNode: 1,
+      });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("requeues an unsent row on exit and does not let the old call send", async () => {
+    const exit = captureExit();
+    const { bridge, client, clock } = await start({ holdMetadata: true });
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      expect(statuses(bridge)).toEqual(["sending"]);
+
+      client.emitConnection({ state: "disconnected" });
+      client.emitConnection({ state: "connected" });
+      expect({ exits: exit.exits, liveness: (await health(bridge)).liveness }).toEqual({
+        exits: [],
+        liveness: "degraded",
+      });
+
+      client.emitConnection({ state: "disconnected" });
+      expect(exit.exits).toEqual([1]);
+      expect(statuses(bridge)).toEqual(["queued"]);
+      client.releaseGroupMetadata("too-late");
+      await settle();
+      expect({ status: statuses(bridge), sendNode: client.sent.length }).toEqual({
+        status: ["queued"],
+        sendNode: 0,
+      });
+    } finally {
+      exit.restore();
+      await bridge.close();
+    }
+  });
+
+  it("exits when the socket closes twice before a probe can run", async () => {
+    const exit = captureExit();
+    const { bridge, client } = await start();
+    try {
+      client.emitConnection({ state: "disconnected" });
+      client.emitConnection({ state: "connected" });
+      expect({ exits: exit.exits, health: await health(bridge) }).toEqual({
+        exits: [],
+        health: {
+          status: 200,
+          state: "connected",
+          liveness: "degraded",
+          lastIqFailureAt: null,
+        },
+      });
+      client.emitConnection({ state: "disconnected" });
+      expect({ exits: exit.exits, liveness: (await health(bridge)).liveness }).toEqual({
+        exits: [1],
+        liveness: "deaf",
+      });
+    } finally {
+      exit.restore();
+      await bridge.close();
+    }
+  });
+
+  it("does not count a fast probe rejection as a miss", async () => {
+    const exit = captureExit();
+    const { bridge, client, clock } = await start();
+    try {
+      client.failProbes(new Error("usync rejected"));
+      clock.advance(2 * LIVENESS_PROBE_INTERVAL_MS);
+      await settle();
+      expect({
+        probeCalls: client.probeCalls,
+        exits: exit.exits,
+        health: await health(bridge),
+      }).toEqual({
+        probeCalls: 2,
+        exits: [],
+        health: {
+          status: 200,
+          state: "connected",
+          liveness: "ok",
+          lastIqFailureAt: null,
+        },
+      });
+    } finally {
+      exit.restore();
       await bridge.close();
     }
   });

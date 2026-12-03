@@ -136,11 +136,12 @@ export interface SendResult {
 }
 
 /**
- * Set when the message stanza is handed to the socket.
- * A groupMetadata or usync hang leaves this unset, so the outbox may retry.
+ * Claim the right to write this attempt's message stanza.
+ * Returns false when the attempt was superseded or already claimed, and the
+ * caller must not write the stanza. A groupMetadata hang leaves it unclaimed.
  */
 export interface SendProgress {
-  markSendNode(): void;
+  claimSendNode(): boolean;
 }
 
 export type AccountPresence = "available" | "unavailable";

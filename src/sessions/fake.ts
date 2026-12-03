@@ -79,9 +79,14 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private heldSends:
     { resolve: (result: SendResult) => void; reject: (error: Error) => void }[] | undefined;
   private heldGroupMetadata:
-    { resolve: (result: SendResult) => void; reject: (error: Error) => void }[] | undefined;
+    | {
+        finish: (id?: string) => void;
+        reject: (error: Error) => void;
+      }[]
+    | undefined;
   private heldPaused: (() => void)[] | undefined;
   private holdProbe = false;
+  private probeFault: Error | undefined;
   private readonly heldProbes: {
     resolve: () => void;
     reject: (error: Error) => void;
@@ -128,10 +133,23 @@ export class FakeWhatsAppClient implements WhatsAppClient {
       this.groupMetadataQueries.push(message.chatId);
       const held = this.heldGroupMetadata;
       return new Promise((resolve, reject) => {
-        held.push({ resolve, reject });
+        held.push({
+          finish: (explicitId?: string) => {
+            if (progress && !progress.claimSendNode()) {
+              reject(new Error("send superseded"));
+              return;
+            }
+            this.sent.push(copy(message));
+            this.nextId += 1;
+            resolve({ id: explicitId ?? `fake-${this.nextId}` });
+          },
+          reject,
+        });
       });
     }
-    progress?.markSendNode();
+    if (progress && !progress.claimSendNode()) {
+      throw new Error("send superseded");
+    }
     this.sent.push(copy(message));
     if (this.heldSends) {
       const held = this.heldSends;
@@ -198,6 +216,16 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     held.reject(error);
   }
 
+  /**
+   * The oldest held groupMetadata call may write the stanza.
+   * A superseded attempt rejects and is not added to {@link sent}.
+   */
+  releaseGroupMetadata(id?: string): void {
+    const held = this.heldGroupMetadata?.shift();
+    if (!held) throw new Error("no held group metadata");
+    held.finish(id);
+  }
+
   /** Leave `paused` presence pending after it is recorded. */
   holdPaused(): void {
     this.heldPaused = [];
@@ -211,11 +239,20 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   probe(): Promise<void> {
     this.requireConnected();
     this.probeCalls += 1;
+    if (this.probeFault) return rejectedNow(this.probeFault);
     if (!this.holdProbe) return resolvedNow();
     const held = this.heldProbes;
     return new Promise((resolve, reject) => {
       held.push({ resolve, reject });
     });
+  }
+
+  /** Later {@link probe} calls reject immediately. That is not a timeout. */
+  failProbes(error: Error): void {
+    this.holdProbe = false;
+    this.probeFault = error;
+    const held = this.heldProbes.splice(0);
+    for (const waiter of held) waiter.reject(error);
   }
 
   /** Later {@link probe} calls stay pending. */
@@ -383,6 +420,18 @@ function resolvedNow(): Promise<void> {
   return {
     then(onFulfilled?: ((value: void) => unknown) | null) {
       onFulfilled?.();
+      return resolvedNow();
+    },
+  } as Promise<void>;
+}
+
+function rejectedNow(error: Error): Promise<void> {
+  return {
+    then(
+      _onFulfilled?: ((value: void) => unknown) | null,
+      onRejected?: ((reason: unknown) => unknown) | null,
+    ) {
+      onRejected?.(error);
       return resolvedNow();
     },
   } as Promise<void>;

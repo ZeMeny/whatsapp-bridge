@@ -641,23 +641,40 @@ function redactLogValue(value: unknown, depth: number): unknown {
 }
 
 /**
- * Baileys logs this immediately before `sendNode` of the message stanza.
- * The text has a device count and no message body.
+ * Destination of a message stanza, read from the opening tag only.
+ * Baileys `binaryNodeToString` quotes attributes with single quotes.
+ * The body is not inspected and must not be logged.
  */
-export function isOutgoingMessageLog(msg: unknown): boolean {
-  return typeof msg === "string" && /^sending message to \d+ devices$/.test(msg);
+export function messageStanzaDestination(xml: string): string | undefined {
+  const end = xml.indexOf(">");
+  const open = (end >= 0 ? xml.slice(0, end) : xml).trimStart();
+  if (!open.startsWith("<message")) return undefined;
+  const match = /\bto='([^']+)'/.exec(open) ?? /\bto="([^"]+)"/.exec(open);
+  return match?.[1];
+}
+
+/**
+ * `sendNode` traces the stanza before it encodes or writes it.
+ * A message stanza whose claim returns false throws, so the write does not happen.
+ * Any other stanza is ignored.
+ */
+export function deliverStanza(xml: string, claim: (destination: string) => boolean): void {
+  const to = messageStanzaDestination(xml);
+  if (!to) return;
+  if (!claim(to)) throw new Error("send superseded");
 }
 
 /**
  * Baileys logger at warn. trace, debug, and info are dropped.
  * Warn and error records are redacted before they reach the bridge log.
- * A debug line that announces the outgoing message stanza notifies `onMessageStanza`
- * and is still not written.
+ * `sendNode` traces every stanza when `level` is `trace`. That trace is how a
+ * per-send claim sees the message tag before the bytes are written. The xml is
+ * not forwarded to the bridge log.
  */
 export function createBaileysLogger(
   sink: { warn(obj: Record<string, unknown>): void },
   bindings: Record<string, unknown> = {},
-  onMessageStanza?: () => void,
+  onStanza?: (destination: string) => boolean,
 ): BaileysLogger {
   const write = (level: "warn" | "error", obj: unknown, msg?: string): void => {
     const record: Record<string, unknown> = { ...bindings };
@@ -679,14 +696,16 @@ export function createBaileysLogger(
       const merged = isRecord(redacted) ? { ...bindings, ...redacted } : { ...bindings };
       delete merged.event;
       delete merged.level;
-      return createBaileysLogger(sink, merged, onMessageStanza);
+      return createBaileysLogger(sink, merged, onStanza);
     },
-    trace() {
+    trace(obj, msg) {
+      if (!onStanza || msg !== "xml send" || !isRecord(obj)) return;
+      const xml = obj.xml;
+      if (typeof xml !== "string") return;
+      deliverStanza(xml, onStanza);
+    },
+    debug() {
       return undefined;
-    },
-    debug(obj, msg) {
-      const text = typeof msg === "string" ? msg : typeof obj === "string" ? obj : undefined;
-      if (isOutgoingMessageLog(text)) onMessageStanza?.();
     },
     info() {
       return undefined;
@@ -857,7 +876,7 @@ async function openBaileysSocket(
   },
   waVersion?: readonly [number, number, number],
   cache: GroupMetadataCache<GroupMetadata> = new GroupMetadataCache<GroupMetadata>(),
-  onMessageStanza?: () => void,
+  onStanza?: (destination: string) => boolean,
 ): Promise<AdapterSocket> {
   const logger = createBaileysLogger(
     {
@@ -868,8 +887,9 @@ async function openBaileysSocket(
       },
     },
     {},
-    onMessageStanza,
+    onStanza,
   );
+  logger.level = "trace";
   let loadGroup: (jid: string) => Promise<GroupMetadata> = () =>
     Promise.reject(new Error("group metadata is not ready"));
   const link = linkSocketConfig(purpose);
@@ -1027,8 +1047,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mediaCache = new Map<string, AdapterMessage>();
   private readonly groupCache = new GroupMetadataCache<GroupMetadata>();
-  /** In-flight sends waiting to learn that the message stanza was handed off. */
-  private readonly sendNodeMarks = new Set<() => void>();
+  /** In-flight sends. Each one claims only a message stanza addressed to its chat. */
+  private readonly stanzaClaims = new Set<(destination: string) => boolean>();
   private readonly qr: QrWindow;
   private readonly listeners: ListenerMap = {
     message: new Set(),
@@ -1231,8 +1251,11 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
         caption: message.media.caption,
       };
     }
-    const mark = (): void => progress?.markSendNode();
-    this.sendNodeMarks.add(mark);
+    const claim = (destination: string): boolean => {
+      if (destination !== message.chatId) return true;
+      return progress?.claimSendNode() ?? true;
+    };
+    this.stanzaClaims.add(claim);
     try {
       const result = await this.requireSocket().sendMessage(input);
       if (result.id.trim() === "") {
@@ -1249,12 +1272,15 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
         ]),
       );
     } finally {
-      this.sendNodeMarks.delete(mark);
+      this.stanzaClaims.delete(claim);
     }
   }
 
-  private noteMessageStanza(): void {
-    for (const mark of this.sendNodeMarks) mark();
+  private claimStanza(destination: string): boolean {
+    for (const claim of this.stanzaClaims) {
+      if (!claim(destination)) return false;
+    }
+    return true;
   }
 
   async setPresence(update: PresenceUpdate): Promise<void> {
@@ -1422,7 +1448,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       this.options.logger,
       this.options.waVersion,
       this.groupCache,
-      () => this.noteMessageStanza(),
+      (destination) => this.claimStanza(destination),
     );
   }
 

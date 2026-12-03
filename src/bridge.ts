@@ -60,6 +60,11 @@ export class Bridge {
   private previousState: ConnectionState = "disconnected";
   private liveness: Liveness = "ok";
   private missedProbes = 0;
+  /** Connections that closed before any probe on that socket was answered. */
+  private unprobedDrops = 0;
+  private probeOkThisSocket = false;
+  private socketUp = false;
+  private probeEpoch = 0;
   private lastIqFailureAt: string | null = null;
   private probeStopped = false;
   private cancelProbeTimer: (() => void) | undefined;
@@ -285,28 +290,36 @@ export class Bridge {
   private beginProbe(): void {
     this.scheduleProbe();
     if (this.probeStopped || this.client.getState() !== "connected") return;
+    const epoch = this.probeEpoch;
     let settled = false;
     let sync = true;
     const apply = (result: "ok" | "miss"): void => {
-      if (settled || this.probeStopped) return;
+      if (settled || this.probeStopped || epoch !== this.probeEpoch) return;
       settled = true;
       this.cancelProbeTimeout?.();
       this.cancelProbeTimeout = undefined;
       this.finishProbe(result);
+    };
+    const ignoreRejection = (): void => {
+      if (settled || this.probeStopped || epoch !== this.probeEpoch) return;
+      settled = true;
+      this.cancelProbeTimeout?.();
+      this.cancelProbeTimeout = undefined;
+      this.log.warn?.({ event: "liveness_probe_rejected" });
     };
     let pending: Promise<void>;
     try {
       pending = this.client.probe();
     } catch {
       sync = false;
-      apply("miss");
+      ignoreRejection();
       return;
     }
     pending.then(
       () => {
         if (sync) {
           settled = true;
-          this.finishProbe("ok");
+          if (epoch === this.probeEpoch) this.finishProbe("ok");
           return;
         }
         apply("ok");
@@ -314,10 +327,10 @@ export class Bridge {
       () => {
         if (sync) {
           settled = true;
-          this.finishProbe("miss");
+          if (epoch === this.probeEpoch) this.log.warn?.({ event: "liveness_probe_rejected" });
           return;
         }
-        apply("miss");
+        ignoreRejection();
       },
     );
     sync = false;
@@ -328,18 +341,48 @@ export class Bridge {
   private finishProbe(result: "ok" | "miss"): void {
     if (result === "ok") {
       this.missedProbes = 0;
+      this.unprobedDrops = 0;
+      this.probeOkThisSocket = true;
       this.liveness = "ok";
       return;
     }
     this.missedProbes += 1;
     if (this.missedProbes >= LIVENESS_MISSES) {
-      this.liveness = "deaf";
-      this.log.info({ event: "liveness_exit", misses: this.missedProbes });
-      process.exit(1);
+      this.exitDeaf("probe_timeout");
       return;
     }
     this.liveness = "degraded";
     this.log.info({ event: "liveness", liveness: "degraded", misses: this.missedProbes });
+  }
+
+  /** A socket closed before its probe could be answered. Two of those exit. */
+  private noteUnprobedDrop(): void {
+    this.unprobedDrops += 1;
+    if (this.unprobedDrops >= LIVENESS_MISSES) {
+      this.exitDeaf("closed_before_probe");
+      return;
+    }
+    this.liveness = "degraded";
+    this.log.info({
+      event: "liveness",
+      liveness: "degraded",
+      reason: "closed_before_probe",
+      drops: this.unprobedDrops,
+    });
+  }
+
+  private bumpProbeEpoch(): void {
+    this.probeEpoch += 1;
+    this.cancelProbeTimeout?.();
+    this.cancelProbeTimeout = undefined;
+  }
+
+  private exitDeaf(reason: string): void {
+    if (this.probeStopped) return;
+    this.liveness = "deaf";
+    this.log.info({ event: "liveness_exit", reason });
+    this.outbox.prepareForExit();
+    process.exit(1);
   }
 
   listChats(query: string): { chatId: string; name: string | null }[] {
@@ -453,18 +496,26 @@ export class Bridge {
         this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
         if (update.state === "connected") {
           this.nameAttempt = 0;
-          this.missedProbes = 0;
-          if (this.liveness !== "deaf") this.liveness = "ok";
-          this.cancelProbeTimeout?.();
-          this.cancelProbeTimeout = undefined;
+          this.socketUp = true;
+          this.probeOkThisSocket = false;
+          this.bumpProbeEpoch();
           this.scheduleProbe();
           void this.resolveNames();
         } else {
           this.clearNameRetry();
+          const leftSocket = this.socketUp;
+          this.socketUp = false;
           this.cancelProbeTimer?.();
-          this.cancelProbeTimeout?.();
           this.cancelProbeTimer = undefined;
-          this.cancelProbeTimeout = undefined;
+          this.bumpProbeEpoch();
+          if (
+            leftSocket &&
+            !this.probeStopped &&
+            !this.probeOkThisSocket &&
+            update.state !== "needs_relink"
+          ) {
+            this.noteUnprobedDrop();
+          }
         }
         if (update.state === "connected" && previous === "needs_relink") {
           void deleteQrPng(this.qrPath);
