@@ -62,7 +62,7 @@ The steps are in the deploy repo. One restart, no re-link. Leave the on-box conf
 
 `ZeMeny/whatsapp-bridge-deploy` (private) holds the personal config without secrets, the routing in force, the runbook (`docs/DEPLOY.md` there), the watchdog note (`docs/WATCHDOG.md` there), and the decisions log. Those two documents are not in this repository. Webhook URLs and header values stay out.
 
-This repo keeps a generic [SPEC.md](SPEC.md) and a short [PLAN.md](PLAN.md). The README and `AGENTS.md` describe the generic program. `AGENTS.md` says the owner merges.
+This repo keeps a generic [SPEC.md](SPEC.md) and a short [PLAN.md](PLAN.md). The README and `AGENTS.md` describe the generic program. Development follows the meny-ai-skills Cursor plugin (`github.com/ZeMeny/meny-ai-skills`), with `dev-loop` as the orchestrator. See the Dev process section in `AGENTS.md`. Anything touching deploy, message sending, or security is ZeMeny-merge.
 
 Never committed, in either repo: `secrets.json`, API tokens, webhook URLs and sender keys, Baileys auth and creds, QR images, `bridge.db`, downloaded media, logs, and the Hebcal cache.
 

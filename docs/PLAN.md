@@ -43,4 +43,4 @@ npm run lint
 npm run typecheck
 ```
 
-CI does not connect to WhatsApp. The owner merges.
+CI does not connect to WhatsApp. Development follows the meny-ai-skills Cursor plugin (`github.com/ZeMeny/meny-ai-skills`), with `dev-loop` as the orchestrator. See the Dev process section in `AGENTS.md`. Anything touching deploy, message sending, or security is ZeMeny-merge.
