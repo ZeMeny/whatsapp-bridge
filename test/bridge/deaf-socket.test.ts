@@ -1,11 +1,11 @@
 /**
  * Connected-but-deaf socket (#29, #30).
  *
- * A group send that never leaves groupMetadata is retried once, and /health
- * records the unanswered IQ. Two consecutive liveness probes with no reply
- * set liveness to deaf, return 503, and exit so run.sh can start a new process.
- * One miss is degraded and does not exit. An in-process reconnect did not
- * recover the 2026-12-03 incident.
+ * A group send that never leaves groupMetadata fails when the outbox timeout
+ * fires, and /health records the unanswered IQ. It is not retried. Two
+ * consecutive liveness probes with no reply set liveness to deaf, return 503,
+ * and exit so run.sh can start a new process. One miss is degraded and does
+ * not exit. An in-process reconnect did not recover the 2026-12-03 incident.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
@@ -91,20 +91,8 @@ function captureExit(): { exits: number[]; restore: () => void } {
   };
 }
 
-async function reconnect(client: FakeWhatsAppClient, clock: ManualClock): Promise<void> {
-  client.emitConnection({ state: "disconnected" });
-  client.emitConnection({ state: "connecting" });
-  client.emitConnection({ state: "connected" });
-  // The retry waits out the reconnect backoff, then the send timeout is armed
-  // on a microtask. Settle between those jumps so the second hang can fail.
-  clock.advance(1_000);
-  await settle();
-  clock.advance(SEND_TIMEOUT_MS);
-  await settle();
-}
-
 describe("deaf socket", () => {
-  it("retries a groupMetadata hang once, records it on /health, and does not call sendNode", async () => {
+  it("fails a groupMetadata hang on timeout, records it on /health, and does not retry", async () => {
     const { bridge, client, clock } = await start({ holdMetadata: true });
     try {
       bridge.enqueue({ chatId: GROUP, text: TEXT });
@@ -113,74 +101,48 @@ describe("deaf socket", () => {
       expect({
         status: statuses(bridge),
         metadataQueries: client.groupMetadataQueries.length,
-        sendNode: client.sent.length,
-      }).toEqual({ status: ["sending"], metadataQueries: 1, sendNode: 0 });
+        sent: client.sent.length,
+      }).toEqual({ status: ["sending"], metadataQueries: 1, sent: 0 });
 
       clock.advance(SEND_TIMEOUT_MS);
       await settle();
-      client.rejectGroupMetadata(new Error("timed out waiting for message"));
-      await settle();
-      await reconnect(client, clock);
-      client.rejectGroupMetadata(new Error("timed out waiting for message"));
-      await settle();
-
       const row = bridge.listOutbox()[0];
       expect({
         status: statuses(bridge),
         error: row?.error,
         attempts: row?.attempts ?? 0,
         metadataQueries: client.groupMetadataQueries.length,
-        sendNode: client.sent.length,
         health: await health(bridge),
       }).toEqual({
         status: ["failed"],
         error: "send timed out",
-        attempts: 1,
-        metadataQueries: 2,
-        sendNode: 0,
+        attempts: 0,
+        metadataQueries: 1,
         health: {
           status: 200,
           state: "connected",
-          liveness: "degraded",
+          liveness: "ok",
           lastIqFailureAt: expect.any(String) as unknown as string,
         },
       });
+
+      client.rejectGroupMetadata(new Error("timed out waiting for message"));
+      await settle();
+      client.emitConnection({ state: "disconnected" });
+      client.emitConnection({ state: "connecting" });
+      client.emitConnection({ state: "connected" });
+      clock.advance(120_000);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        metadataQueries: client.groupMetadataQueries.length,
+      }).toEqual({ status: ["failed"], metadataQueries: 1 });
     } finally {
       await bridge.close();
     }
   });
 
-  it("sends once when metadata resolves after the timeout", async () => {
-    const { bridge, client, clock } = await start({ holdMetadata: true });
-    try {
-      bridge.enqueue({ chatId: GROUP, text: TEXT });
-      clock.advance(0);
-      await settle();
-      clock.advance(SEND_TIMEOUT_MS);
-      await settle();
-      expect({ status: statuses(bridge), sendNode: client.sent.length }).toEqual({
-        status: ["sending"],
-        sendNode: 0,
-      });
-
-      client.releaseGroupMetadata("only-once");
-      await settle();
-      expect({ status: statuses(bridge), sendNode: client.sent.length }).toEqual({
-        status: ["sent"],
-        sendNode: 1,
-      });
-
-      await reconnect(client, clock);
-      expect({ status: statuses(bridge), sendNode: client.sent.length }).toEqual({
-        status: ["sent"],
-        sendNode: 1,
-      });
-    } finally {
-      await bridge.close();
-    }
-  });
-
-  it("requeues an unsent row on exit and does not let the old call send", async () => {
+  it("fails a sending row on exit and does not send it again", async () => {
     const exit = captureExit();
     const { bridge, client, clock } = await start({ holdMetadata: true });
     try {
@@ -198,13 +160,19 @@ describe("deaf socket", () => {
 
       client.emitConnection({ state: "disconnected" });
       expect(exit.exits).toEqual([1]);
-      expect(statuses(bridge)).toEqual(["queued"]);
+      expect(statuses(bridge)).toEqual(["failed"]);
+      expect(bridge.listOutbox()[0]?.error).toBe("interrupted by exit");
       client.releaseGroupMetadata("too-late");
       await settle();
-      expect({ status: statuses(bridge), sendNode: client.sent.length }).toEqual({
-        status: ["queued"],
-        sendNode: 0,
-      });
+      client.emitConnection({ state: "disconnected" });
+      client.emitConnection({ state: "connecting" });
+      client.emitConnection({ state: "connected" });
+      clock.advance(120_000);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        metadataQueries: client.groupMetadataQueries.length,
+      }).toEqual({ status: ["failed"], metadataQueries: 1 });
     } finally {
       exit.restore();
       await bridge.close();
@@ -286,38 +254,6 @@ describe("deaf socket", () => {
       expect(client.groupMetadataQueries).toHaveLength(2);
       expect(client.sent).toHaveLength(1);
       expect(statuses(bridge)).toEqual(["sent", "sending"]);
-    } finally {
-      await bridge.close();
-    }
-  });
-
-  it("does not retry a hang that already reached sendNode", async () => {
-    const { bridge, client, clock } = await start();
-    client.holdSends();
-    try {
-      bridge.enqueue({ chatId: GROUP, text: TEXT });
-      clock.advance(0);
-      await settle();
-      expect(client.sent).toHaveLength(1);
-
-      clock.advance(SEND_TIMEOUT_MS);
-      await settle();
-      client.rejectSend(new Error("timed out waiting for message"));
-      await settle();
-      await reconnect(client, clock);
-
-      const row = bridge.listOutbox()[0];
-      expect({
-        status: statuses(bridge),
-        error: row?.error,
-        attempts: row?.attempts ?? 0,
-        sendNode: client.sent.length,
-      }).toEqual({
-        status: ["failed"],
-        error: "send timed out",
-        attempts: 0,
-        sendNode: 1,
-      });
     } finally {
       await bridge.close();
     }

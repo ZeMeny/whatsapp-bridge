@@ -1,6 +1,6 @@
 # PLAN: Deaf socket recovery
 
-Issues: [#29](https://github.com/ZeMeny/whatsapp-bridge/issues/29), [#30](https://github.com/ZeMeny/whatsapp-bridge/issues/30). Status: **approved, with one change: two consecutive missed probes are required before `deaf`, HTTP 503, and `process.exit(1)`. One miss sets `degraded` and does not restart.**
+Issues: [#29](https://github.com/ZeMeny/whatsapp-bridge/issues/29), [#30](https://github.com/ZeMeny/whatsapp-bridge/issues/30). Status: **approved, then simplified: a timed-out send is failed and is not retried. One miss sets `degraded`. Two consecutive missed probes set `deaf`, HTTP 503, and `process.exit(1)`.**
 
 ## What happened
 
@@ -26,9 +26,9 @@ This is not "the auth object was stale, so reload it." Reload already happens. T
 
 Given the fake in `test/bridge/deaf-socket.test.ts`:
 
-1. A group send held in `groupMetadata` never reaches sendNode (`sent` stays empty). After `outbox.send_timeout_ms` the original call still owns the row. If that call later writes the stanza, the row is `sent` and nothing sends again. If it ends with no stanza, exactly one retry runs after `connected`. A second hang that also ends with no stanza stays `failed` with `attempts === 1`, two metadata queries, and `sent.length === 0`. The 30s outbox cap stays. `/health` stays 200 while probes succeed, and `last_iq_failure_at` is an ISO timestamp.
-2. A hang that already reached sendNode (`holdSends`, message already on `sent`) stays `failed` with `attempts === 0` and is not retried. This is the existing issue 21 rule.
-3. While `connected`, the bridge calls `client.probe()` every 60s, the first call one interval after connect. The injected `Clock` arms both the interval and the 15s budget. Only a timeout is a miss. A fast rejection is logged and does not change the streak. One miss sets `liveness` to `"degraded"`, keeps HTTP 200, and does not exit. A second consecutive miss sets `liveness` to `"deaf"`, returns HTTP 503 with `state` still `"connected"`, and calls `process.exit(1)`. A socket that closes twice before any probe on that socket is answered exits the same way, so a 408 sooner than the first probe cannot reset the streak. It does not open another socket in this process. A later answered probe clears the streak back to `"ok"`. Before exit, a row still inside `groupMetadata` is put back to `queued` and barred from writing a stanza. A row that already claimed the stanza stays `sending`, and resume does not send it again.
+1. A group send held in `groupMetadata` does not appear on `sent` until that call finishes. After `outbox.send_timeout_ms` the row is `failed`, `attempts` stays 0, and it is not retried. A later rejection of that call does not change the row and does not send again. `/health` stays 200 while probes succeed, and `last_iq_failure_at` is an ISO timestamp. This is the existing issue 21 rule: a timeout is a final failure.
+2. While `connected`, the bridge calls `client.probe()` every 60s, the first call one interval after connect. The injected `Clock` arms both the interval and the 15s budget. Only a timeout is a miss. A fast rejection is logged and does not change the streak. One miss sets `liveness` to `"degraded"`, keeps HTTP 200, and does not exit. A second consecutive miss sets `liveness` to `"deaf"`, returns HTTP 503 with `state` still `"connected"`, and calls `process.exit(1)`. A socket that closes twice before any probe on that socket is answered exits the same way, so a 408 sooner than the first probe cannot reset the streak. It does not open another socket in this process. A later answered probe clears the streak back to `"ok"`. Before exit, a row still in `sending` is marked `failed`, not `queued`. The next process does not send it. A human decides.
+3. Only one send to a chat is in flight. A second queued row for that chat waits until the first call settles.
 4. A probe that resolves keeps HTTP 200, `liveness` `"ok"`, and does not exit. Three intervals with a live probe produce three calls. Inbound silence alone does not exit and does not change the status code. `last_inbound_at` stays the database value it already is.
 
 ## Steps
@@ -37,17 +37,16 @@ Given the fake in `test/bridge/deaf-socket.test.ts`:
 - [x] Add `probe()` on `WhatsAppClient`. The Baileys adapter sends one cheap IQ (`onWhatsApp` for this account) and resolves only when a reply is matched. The bridge bounds it with the 15s clock timer.
 - [x] Run the probe from the bridge on the injected clock. One miss sets `degraded`. Two consecutive misses set `deaf` and `process.exit(1)`. `run.sh` restarts the child. Do not call `scheduleReconnect` as the cure.
 - [x] Extend `HealthReport` with `liveness` (`"ok"` | `"degraded"` | `"deaf"`) and `last_iq_failure_at` (ISO string or null). `healthStatus` returns 503 when liveness is `"deaf"`. `degraded` and a recorded IQ failure stay 200.
-- [x] Count a pre-sendNode timeout as an IQ failure (`last_iq_failure_at`). The original call keeps the row until it settles. A later stanza is the only send. A later rejection with no stanza is retried once. The signal is `sendNode`'s own trace of that message stanza, matched to the chat, and a superseded claim throws before the bytes are written. A timeout after the stanza stays a final failure.
-- [x] Pass `cachedGroupMetadata` into `makeWASocket`. Fill it from `groups.upsert`, `groups.update`, and group participant events, and from a successful `groupMetadata`. A warm cache must not issue a live metadata IQ. A miss still does the live IQ, and that IQ is covered by the pre-sendNode retry and the probe.
+- [x] A send timeout fails the row and records `last_iq_failure_at`. It is not retried. On exit, a row still `sending` is marked `failed`.
+- [x] Pass `cachedGroupMetadata` into `makeWASocket`. Fill it from `groups.upsert`, `groups.update`, and group participant events, and from a successful `groupMetadata`. A warm cache must not issue a live metadata IQ. A miss still does the live IQ. The probe is what decides the socket is deaf.
 
 ## Files
 
 - `test/bridge/deaf-socket.test.ts` — contract. Already added.
 - `src/sessions/fake.ts` — test double only (`holdGroupMetadata`, `probe`). Already added.
 - `src/sessions/client.ts` — optional `probe()`.
-- `src/sessions/baileys.ts` — `probe()`, `cachedGroupMetadata`, a sendNode-not-called signal.
-- `src/sessions/failure-reason.ts` — pre-sendNode counts as `failedBeforeSend`.
-- `src/outbox/outbox.ts` — record the IQ failure; keep the 30s cap; do not retry after sendNode.
+- `src/sessions/baileys.ts` — `probe()`, `cachedGroupMetadata`.
+- `src/outbox/outbox.ts` — record the IQ failure; keep the 30s cap; do not retry a timeout; one send in flight per chat; fail a `sending` row on exit.
 - `src/api/health.ts`, `src/bridge.ts` — liveness fields, probe loop, `process.exit(1)`.
 - `docs/SPEC.md` health paragraph — `liveness` and `last_iq_failure_at`, and 503 when deaf. Update it in the fix PR so the spec matches the code.
 
@@ -57,8 +56,7 @@ No new dependency. CI must not open a WhatsApp socket.
 
 - A single slow probe sets `degraded` and does not restart. Two consecutive 15s misses do. A probe that later succeeds clears the streak.
 - Inbound age is a poor alarm. This account can be quiet, and `last_inbound_at` was already correct during the outage. The probe is what separates quiet from deaf.
-- `process.exit(1)` drops an in-flight send. Before exit, a call that has not claimed the stanza is barred from writing and put back to `queued`. A call that already claimed it stays `sending`, and resume fails it instead of sending again. `run.sh` backs off on any non-zero exit, including a liveness exit after a long run, so a probe that keeps failing cannot restart every 5s. A clean stop after a stable run still returns to the base delay.
-- Retrying without a sendNode signal can double-send. The signal has to be false only when the stanza was not written.
+- `process.exit(1)` drops an in-flight send. Before exit, a row still `sending` is marked `failed`, so the next process does not send it. The hung call is not aborted. A late success can still write that one stanza; the row stays `failed` and is not sent again. `run.sh` backs off on any non-zero exit, including a liveness exit after a long run, so a probe that keeps failing cannot restart every 5s. A clean stop after a stable run still returns to the base delay.
 - A warm group cache can be stale after a membership change. Refresh it from group events. A miss falls back to the live IQ. Do not skip the probe because the cache was warm.
 - `shouldSyncHistoryMessage: () => false` makes Baileys warn that initial LID mappings are skipped. That setting is the same on a cold start, so it does not explain why only a new process recovered. Leave it alone here.
 - Do not relink, and do not delete the auth directory, as part of this recovery.

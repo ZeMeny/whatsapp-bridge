@@ -135,15 +135,6 @@ export interface SendResult {
   id: string;
 }
 
-/**
- * Claim the right to write this attempt's message stanza.
- * Returns false when the attempt was superseded or already claimed, and the
- * caller must not write the stanza. A groupMetadata hang leaves it unclaimed.
- */
-export interface SendProgress {
-  claimSendNode(): boolean;
-}
-
 export type AccountPresence = "available" | "unavailable";
 export type ChatPresence = "composing" | "paused" | "recording";
 
@@ -353,7 +344,7 @@ export interface WhatsAppClient {
    * Send one message. Rejects with `not_connected` unless the state is `connected`,
    * and with `invalid_message` when the payload has no chat or neither text nor media.
    */
-  send(message: OutboundMessage, progress?: SendProgress): Promise<SendResult>;
+  send(message: OutboundMessage): Promise<SendResult>;
 
   /**
    * One cheap IQ. Resolves when a reply is matched.

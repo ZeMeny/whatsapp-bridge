@@ -9,11 +9,9 @@ import type {
   MediaKind,
   OutboundMessage,
   OutboundQuote,
-  SendProgress,
   WhatsAppClient,
 } from "../sessions/client.js";
 import {
-  BeforeSendNodeError,
   failedBeforeSend,
   failureReason,
   isTransientConnectionFailure,
@@ -65,11 +63,9 @@ class SendAbandoned extends Error {
  * The rate limit spaces sends and does not drop them. Typing is skipped inside the quiet window.
  * Typing presence is best-effort. A transient disconnect before the send waits for reconnect,
  * at most twice per row. The count is stored on the row. A failure from the send itself stays failed.
- * A send that outlives `outbox.send_timeout_ms` before the message stanza is written stays
- * owned by that call. A later stanza is the only send and the row is `sent`. A later
- * rejection with no stanza is retried once after reconnect. A timeout after the stanza
- * fails and is not retried. A row left `sending`
- * across a restart fails the same way. Within one chat, an older queued row blocks newer ones.
+ * A send that outlives `outbox.send_timeout_ms` is failed and is not retried.
+ * A row left `sending` on exit is failed the same way, so a restart does not send it.
+ * Within one chat, only one send is in flight. An older queued row still blocks newer ones.
  * Other chats are not blocked.
  */
 export class Outbox {
@@ -78,12 +74,10 @@ export class Outbox {
   /** Rows that must see a connected event, or the fallback deadline, before another attempt. */
   private readonly awaitingReconnect = new Set<string>();
   private readonly deadlines = new Map<string, number>();
-  /** Sends whose timeout already won. A later result must not change the row. */
+  /** Sends whose timeout or exit already won. A later result must not change the row. */
   private readonly sendAbandoned = new Set<string>();
-  /** Pre-sendNode timeouts still waiting for the original call to settle. */
-  private readonly timedOutBeforeNode = new Set<string>();
-  /** In-flight attempts. Exit requeues the ones that have not claimed a stanza. */
-  private readonly inflight = new Map<string, SendNodeTracker>();
+  /** Chats with a send call that has not settled, including one already marked failed. */
+  private readonly inflightChats = new Set<string>();
   /** Server of the JID handed to the socket, keyed by outbox id. */
   private readonly sendServer = new Map<string, string>();
 
@@ -111,23 +105,13 @@ export class Outbox {
   }
 
   /**
-   * The process is exiting. A call that has not claimed the stanza is barred from
-   * writing it and put back to `queued`, so the next process can send it once.
-   * A call that already claimed the stanza stays `sending`; resume will not send it again.
+   * The process is exiting. A row still in `sending` is marked failed so the
+   * next process does not send it. A human decides whether to send again.
    */
   prepareForExit(): void {
-    for (const [id, progress] of this.inflight) {
-      if (progress.reachedSendNode()) continue;
-      progress.supersede();
-      this.sendAbandoned.add(id);
-      this.timedOutBeforeNode.delete(id);
-      const row = this.options.db.getOutbox(id);
-      if (!row || row.status !== "sending") continue;
-      this.options.db.updateOutbox(id, {
-        status: "queued",
-        sentAt: undefined,
-        error: undefined,
-      });
+    for (const row of this.options.db.listOutbox("sending")) {
+      this.sendAbandoned.add(row.id);
+      this.fail(row, new Error("interrupted by exit"));
     }
   }
 
@@ -225,17 +209,16 @@ export class Outbox {
     this.sentAt.push(now);
     this.sentAt = this.sentAt.filter((at) => now - at < 60_000);
     this.options.db.updateOutbox(next.id, { status: "sending", sentAt });
+    this.inflightChats.add(next.chatId);
     if (this.options.db.listOutbox("queued").length > 0) {
       this.arm(Math.min(this.delayUntilAllowed(), this.soonestDeadline(now)));
     }
-    const progress = trackSendNode();
-    this.inflight.set(next.id, progress);
-    const cancelTimeout = this.armSendTimeout(next, progress);
+    const cancelTimeout = this.armSendTimeout(next);
     try {
       const destination = await this.destinationFor(next.chatId);
       this.noteServer(next, destination);
       this.logSend("outbox_send_start", next);
-      const sent = await this.sendRow(next, destination, progress);
+      const sent = await this.sendRow(next, destination);
       cancelTimeout();
       if (this.sendAbandoned.has(next.id)) {
         this.forgetSend(next.id);
@@ -246,7 +229,6 @@ export class Outbox {
         this.forgetSend(next.id);
         return;
       }
-      this.timedOutBeforeNode.delete(next.id);
       this.storeOutbound(next, sent);
       this.options.db.updateOutbox(next.id, { status: "sent", attempts: 0 });
       this.logSend("outbox_sent", next);
@@ -268,16 +250,10 @@ export class Outbox {
         this.deferUntilReconnect(current, error.cause);
         return;
       }
-      if (!progress.reachedSendNode() && this.timedOutBeforeNode.has(next.id)) {
-        this.timedOutBeforeNode.delete(next.id);
-        this.forgetSend(next.id);
-        this.deferUntilReconnect(current, new BeforeSendNodeError("send timed out"));
-        return;
-      }
       this.fail(current, error);
       this.forgetSend(next.id);
     } finally {
-      this.inflight.delete(next.id);
+      this.inflightChats.delete(next.chatId);
       this.poke();
     }
   }
@@ -312,7 +288,7 @@ export class Outbox {
     const busy = new Set(this.options.db.listOutbox("sending").map((row) => row.chatId));
     const ready: OutboxRow[] = [];
     for (const head of this.heads(queued)) {
-      if (busy.has(head.chatId)) continue;
+      if (busy.has(head.chatId) || this.inflightChats.has(head.chatId)) continue;
       if (this.awaitingReconnect.has(head.id)) continue;
       const due = head.notBefore ? Date.parse(head.notBefore) : now;
       if (due > now) continue;
@@ -434,7 +410,7 @@ export class Outbox {
    * The timer is armed on a microtask so a clock jump that starts the send does not
    * expire it before the send promise can settle. A later `advance` still fires it.
    */
-  private armSendTimeout(row: OutboxRow, progress: SendNodeTracker): () => void {
+  private armSendTimeout(row: OutboxRow): () => void {
     let fired = false;
     let finished = false;
     let cancelTimer: (() => void) | undefined;
@@ -442,14 +418,10 @@ export class Outbox {
       if (finished || fired) return;
       cancelTimer = this.options.clock.setTimer(() => {
         fired = true;
+        this.sendAbandoned.add(row.id);
         const current = this.options.db.getOutbox(row.id);
         if (!current || current.status !== "sending") return;
-        if (!progress.reachedSendNode()) {
-          this.timedOutBeforeNode.add(row.id);
-          this.options.onIqTimeout?.();
-          return;
-        }
-        this.sendAbandoned.add(row.id);
+        this.options.onIqTimeout?.();
         this.fail(current, new Error("send timed out"));
       }, this.sendTimeoutMs());
     });
@@ -482,7 +454,6 @@ export class Outbox {
   /** Drop per-send bookkeeping once the send has settled. */
   private forgetSend(id: string): void {
     this.sendAbandoned.delete(id);
-    this.timedOutBeforeNode.delete(id);
     this.sendServer.delete(id);
   }
 
@@ -559,7 +530,6 @@ export class Outbox {
   private async sendRow(
     row: OutboxRow,
     destination: string,
-    progress: SendProgress,
   ): Promise<{ id: string; chatId: string }> {
     this.assertActive(row.id);
     const typing = this.options.config.rate_limit.typing;
@@ -586,10 +556,7 @@ export class Outbox {
     if (row.replyTo && !stored) this.logQuoteMissing(row, destination);
     let id: string;
     try {
-      const sent = await this.options.client.send(
-        outboundPayload(row, destination, media, stored),
-        progress,
-      );
+      const sent = await this.options.client.send(outboundPayload(row, destination, media, stored));
       id = sent.id;
     } catch (error) {
       if (failedBeforeSend(error)) throw new SendDeferred(error);
@@ -690,30 +657,6 @@ function quoteBody(message: StoredMessage): string {
   if (caption !== undefined && caption.trim() !== "") return caption;
   if (message.media) return QUOTE_PLACEHOLDER[message.media.kind];
   return "[message]";
-}
-
-interface SendNodeTracker extends SendProgress {
-  reachedSendNode(): boolean;
-  /** The in-flight call must not write a stanza after this. */
-  supersede(): void;
-}
-
-function trackSendNode(): SendNodeTracker {
-  let reached = false;
-  let closed = false;
-  return {
-    claimSendNode() {
-      if (closed) return false;
-      reached = true;
-      return true;
-    },
-    reachedSendNode() {
-      return reached;
-    },
-    supersede() {
-      closed = true;
-    },
-  };
 }
 
 function jidServer(jid: string): string {

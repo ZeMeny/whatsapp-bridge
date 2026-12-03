@@ -34,7 +34,6 @@ import {
   type MarkReadInput,
   type OutboundMessage,
   type PresenceUpdate,
-  type SendProgress,
   type SendResult,
   type Unsubscribe,
   type WhatsAppClient,
@@ -124,7 +123,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.emitConnection({ state: "disconnected" });
   }
 
-  async send(message: OutboundMessage, progress?: SendProgress): Promise<SendResult> {
+  async send(message: OutboundMessage): Promise<SendResult> {
     assertOutboundMessage(message);
     this.requireConnected();
     const fault = this.sendFault?.(message);
@@ -135,10 +134,6 @@ export class FakeWhatsAppClient implements WhatsAppClient {
       return new Promise((resolve, reject) => {
         held.push({
           finish: (explicitId?: string) => {
-            if (progress && !progress.claimSendNode()) {
-              reject(new Error("send superseded"));
-              return;
-            }
             this.sent.push(copy(message));
             this.nextId += 1;
             resolve({ id: explicitId ?? `fake-${this.nextId}` });
@@ -146,9 +141,6 @@ export class FakeWhatsAppClient implements WhatsAppClient {
           reject,
         });
       });
-    }
-    if (progress && !progress.claimSendNode()) {
-      throw new Error("send superseded");
     }
     this.sent.push(copy(message));
     if (this.heldSends) {

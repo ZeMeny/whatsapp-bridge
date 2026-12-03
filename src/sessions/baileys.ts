@@ -14,7 +14,6 @@
  * as latest.
  */
 
-import "./register-send-node-hook.js";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import makeWASocket, {
@@ -53,7 +52,6 @@ import {
   type OutboundMessage,
   type PresenceUpdate,
   type QuotedMessage,
-  type SendProgress,
   type SendResult,
   type Unsubscribe,
   type WhatsAppClient,
@@ -846,7 +844,6 @@ async function openBaileysSocket(
   },
   waVersion?: readonly [number, number, number],
   cache: GroupMetadataCache<GroupMetadata> = new GroupMetadataCache<GroupMetadata>(),
-  allowFrame?: (frame: { tag?: string; attrs?: { to?: string } }) => boolean,
 ): Promise<AdapterSocket> {
   const logger = createBaileysLogger({
     warn(obj) {
@@ -879,9 +876,6 @@ async function openBaileysSocket(
     cachedGroupMetadata: (jid) => resolveGroupMetadata(jid, cache, loadGroup),
   });
   loadGroup = (jid) => sock.groupMetadata(jid);
-  const gate = (sock as { sendNodeGate?: { claim: ((frame: { tag?: string }) => boolean) | null } })
-    .sendNodeGate;
-  if (gate) gate.claim = (frame) => (allowFrame ? allowFrame(frame) : true);
   sock.ev.on("groups.upsert", (groups) => {
     for (const group of groups) cache.remember(group);
   });
@@ -1015,8 +1009,6 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mediaCache = new Map<string, AdapterMessage>();
   private readonly groupCache = new GroupMetadataCache<GroupMetadata>();
-  /** In-flight sends. Each one claims only a message stanza addressed to its chat. */
-  private readonly stanzaClaims = new Set<(destination: string) => boolean>();
   private readonly qr: QrWindow;
   private readonly listeners: ListenerMap = {
     message: new Set(),
@@ -1190,7 +1182,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     await socket.probe();
   }
 
-  async send(message: OutboundMessage, progress?: SendProgress): Promise<SendResult> {
+  async send(message: OutboundMessage): Promise<SendResult> {
     assertOutboundMessage(message);
     this.requireConnected();
     const input: AdapterSendInput = { chatId: message.chatId };
@@ -1219,11 +1211,6 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
         caption: message.media.caption,
       };
     }
-    const claim = (destination: string): boolean => {
-      if (destination !== message.chatId) return true;
-      return progress?.claimSendNode() ?? true;
-    };
-    this.stanzaClaims.add(claim);
     try {
       const result = await this.requireSocket().sendMessage(input);
       if (result.id.trim() === "") {
@@ -1239,19 +1226,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
           message.media?.caption,
         ]),
       );
-    } finally {
-      this.stanzaClaims.delete(claim);
     }
-  }
-
-  private allowFrame(frame: { tag?: string; attrs?: { to?: string } }): boolean {
-    if (frame.tag !== "message") return true;
-    const to = frame.attrs?.to;
-    if (!to) return true;
-    for (const claim of this.stanzaClaims) {
-      if (!claim(to)) return false;
-    }
-    return true;
   }
 
   async setPresence(update: PresenceUpdate): Promise<void> {
@@ -1419,7 +1394,6 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       this.options.logger,
       this.options.waVersion,
       this.groupCache,
-      (frame) => this.allowFrame(frame),
     );
   }
 

@@ -135,24 +135,9 @@ export function isTransientConnectionFailure(error: unknown): boolean {
 }
 
 /**
- * The outbox timer won before the message stanza was written.
- * Safe to retry once. The message text is the same as a post-send timeout;
- * the class is the signal, not the wording.
- */
-export class BeforeSendNodeError extends Error {
-  constructor(message = "send timed out") {
-    super(message);
-    this.name = "BeforeSendNodeError";
-  }
-}
-
-/**
- * `send` rejected before the message stanza was written.
- * `not_connected` is that case. {@link BeforeSendNodeError} is a hang or a
- * rejection after `send` was entered but before sendNode. A later failure
- * once the stanza may have gone out is not this case.
+ * `send` rejected before `sendMessage`.
+ * A later 408 or 428 from `sendMessage` is not this case: the message may already be delivered.
  */
 export function failedBeforeSend(error: unknown): boolean {
-  if (error instanceof BeforeSendNodeError) return true;
   return error instanceof TransportError && error.code === "not_connected";
 }
