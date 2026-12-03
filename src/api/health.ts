@@ -1,7 +1,12 @@
 import type { ConnectionState } from "../sessions/client.js";
 
+/** `deaf` is two missed probes. `degraded` is one. `ok` is a probe that was answered, or none yet. */
+export type Liveness = "ok" | "degraded" | "deaf";
+
 export interface HealthReport {
   state: ConnectionState;
+  liveness: Liveness;
+  last_iq_failure_at: string | null;
   last_inbound_at: string | null;
   last_outbound_at: string | null;
   outbox_pending: number;
@@ -13,9 +18,13 @@ export interface HealthReport {
   version: string;
 }
 
-/** 503 when the account needs a new link, or a webhook has been failing for more than an hour. */
+/**
+ * 503 when the account needs a new link, the socket is deaf, or a webhook has
+ * been failing for more than an hour. One missed probe (`degraded`) stays 200.
+ */
 export function healthStatus(report: HealthReport, webhookFailingMs: number): 200 | 503 {
   if (report.state === "needs_relink") return 503;
+  if (report.liveness === "deaf") return 503;
   if (webhookFailingMs > 60 * 60 * 1000) return 503;
   return 200;
 }

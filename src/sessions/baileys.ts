@@ -25,6 +25,7 @@ import makeWASocket, {
   useMultiFileAuthState,
   type AnyMessageContent,
   type AuthenticationState,
+  type GroupMetadata,
   type WAMessage,
 } from "baileys";
 import {
@@ -57,6 +58,7 @@ import {
   type WhatsAppClientEvents,
 } from "./client.js";
 import { disconnectCode, failureReason, redactLogText } from "./failure-reason.js";
+import { GroupMetadataCache, resolveGroupMetadata } from "./group-metadata.js";
 import { ensurePrivateDir, restrictTree } from "../permissions.js";
 import { QR_WINDOW_MS, QrWindow, deleteQrPng, type AccountNotice } from "./qr.js";
 
@@ -215,6 +217,8 @@ export interface AdapterSocket {
   requestPairingCode(phoneDigits: string): Promise<string>;
   downloadMedia(message: AdapterMessage): Promise<Uint8Array>;
   listGroups?(): Promise<readonly { id: string; name: string }[]>;
+  /** Cheap IQ. Rejects when no reply is matched. Test sockets may omit it. */
+  probe?(): Promise<void>;
   end(): void;
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void;
   onUpsert(listener: (upsert: AdapterUpsert) => void): void;
@@ -839,6 +843,7 @@ async function openBaileysSocket(
     warn?: (obj: Record<string, unknown>) => void;
   },
   waVersion?: readonly [number, number, number],
+  cache: GroupMetadataCache<GroupMetadata> = new GroupMetadataCache<GroupMetadata>(),
 ): Promise<AdapterSocket> {
   const logger = createBaileysLogger({
     warn(obj) {
@@ -847,6 +852,8 @@ async function openBaileysSocket(
       else log.info(obj);
     },
   });
+  let loadGroup: (jid: string) => Promise<GroupMetadata> = () =>
+    Promise.reject(new Error("group metadata is not ready"));
   const link = linkSocketConfig(purpose);
   const resolved = await resolveWaWebVersion(waVersion);
   log?.info({
@@ -866,6 +873,17 @@ async function openBaileysSocket(
     shouldSyncHistoryMessage: () => false,
     markOnlineOnConnect: false,
     generateHighQualityLinkPreview: false,
+    cachedGroupMetadata: (jid) => resolveGroupMetadata(jid, cache, loadGroup),
+  });
+  loadGroup = (jid) => sock.groupMetadata(jid);
+  sock.ev.on("groups.upsert", (groups) => {
+    for (const group of groups) cache.remember(group);
+  });
+  sock.ev.on("groups.update", (updates) => {
+    for (const update of updates) cache.applyUpdate(update);
+  });
+  sock.ev.on("group-participants.update", (update) => {
+    cache.applyParticipants(update.id, update.action, update.participants);
   });
   return {
     async sendMessage(input) {
@@ -936,6 +954,12 @@ async function openBaileysSocket(
       const groups = await sock.groupFetchAllParticipating();
       return Object.values(groups).map((group) => ({ id: group.id, name: group.subject }));
     },
+    async probe() {
+      const me = auth.creds.me?.id;
+      if (!me) throw new Error("probe has no account");
+      const found = await sock.onWhatsApp(me);
+      if (!found) throw new Error("probe was not answered");
+    },
   };
 }
 
@@ -984,6 +1008,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mediaCache = new Map<string, AdapterMessage>();
+  private readonly groupCache = new GroupMetadataCache<GroupMetadata>();
   private readonly qr: QrWindow;
   private readonly listeners: ListenerMap = {
     message: new Set(),
@@ -1146,6 +1171,15 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     } catch {
       return undefined;
     }
+  }
+
+  async probe(): Promise<void> {
+    this.requireConnected();
+    const socket = this.requireSocket();
+    if (!socket.probe) {
+      throw new TransportError("not_connected", "WhatsApp client cannot probe");
+    }
+    await socket.probe();
   }
 
   async send(message: OutboundMessage): Promise<SendResult> {
@@ -1359,6 +1393,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       this.linkPurpose,
       this.options.logger,
       this.options.waVersion,
+      this.groupCache,
     );
   }
 

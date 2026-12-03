@@ -9,9 +9,13 @@
  * Stored values are copies, so a test can mutate the object it passed in.
  * {@link failPresence} and {@link failSend} throw instead of recording a call.
  * {@link holdSends} records the message and leaves {@link send} pending until
- * {@link releaseSend} or {@link rejectSend}. {@link holdPaused} leaves a
- * `paused` presence pending until {@link releasePaused}. {@link setLidMapping}
- * is the stored PN-to-LID mapping returned by {@link lidForPn}.
+ * {@link releaseSend} or {@link rejectSend}. That records a sendNode: the
+ * message is already on {@link FakeWhatsAppClient.sent}.
+ * {@link holdGroupMetadata} is the earlier hang. A group send waits in
+ * groupMetadata and never reaches sendNode, so it is not added to `sent`.
+ * {@link holdPaused} leaves a `paused` presence pending until {@link releasePaused}.
+ * {@link probe} is the cheap liveness IQ. {@link holdProbes} leaves it pending.
+ * {@link setLidMapping} is the stored PN-to-LID mapping returned by {@link lidForPn}.
  */
 
 import {
@@ -51,8 +55,15 @@ function copy<T>(value: T): T {
 }
 
 export class FakeWhatsAppClient implements WhatsAppClient {
-  /** Messages accepted by {@link send}, in call order. */
+  /**
+   * Messages that reached sendNode, in call order.
+   * A group send held in groupMetadata is not listed here.
+   */
   readonly sent: OutboundMessage[] = [];
+  /** Group ids whose send stopped in groupMetadata, before sendNode. */
+  readonly groupMetadataQueries: string[] = [];
+  /** How many times {@link probe} was called. */
+  probeCalls = 0;
   /** Presence updates accepted by {@link setPresence}, in call order. */
   readonly presence: PresenceUpdate[] = [];
   /** Read receipts accepted by {@link markRead}, in call order. */
@@ -66,7 +77,19 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private nextId = 0;
   private heldSends:
     { resolve: (result: SendResult) => void; reject: (error: Error) => void }[] | undefined;
+  private heldGroupMetadata:
+    | {
+        finish: (id?: string) => void;
+        reject: (error: Error) => void;
+      }[]
+    | undefined;
   private heldPaused: (() => void)[] | undefined;
+  private holdProbe = false;
+  private probeFault: Error | undefined;
+  private readonly heldProbes: {
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }[] = [];
   private readonly lidByPn = new Map<string, string>();
   private presenceFault: ((update: PresenceUpdate) => unknown) | undefined;
   private sendFault: ((message: OutboundMessage) => unknown) | undefined;
@@ -105,6 +128,20 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.requireConnected();
     const fault = this.sendFault?.(message);
     if (fault !== undefined) throw thrown(fault);
+    if (this.heldGroupMetadata && message.chatId.endsWith("@g.us")) {
+      this.groupMetadataQueries.push(message.chatId);
+      const held = this.heldGroupMetadata;
+      return new Promise((resolve, reject) => {
+        held.push({
+          finish: (explicitId?: string) => {
+            this.sent.push(copy(message));
+            this.nextId += 1;
+            resolve({ id: explicitId ?? `fake-${this.nextId}` });
+          },
+          reject,
+        });
+      });
+    }
     this.sent.push(copy(message));
     if (this.heldSends) {
       const held = this.heldSends;
@@ -155,9 +192,71 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.heldSends = [];
   }
 
+  /**
+   * Group sends stop in groupMetadata and never reach sendNode.
+   * The chat id is recorded on {@link groupMetadataQueries} and omitted from {@link sent}.
+   * {@link rejectGroupMetadata} fails the oldest one. A 1:1 send is unchanged.
+   */
+  holdGroupMetadata(): void {
+    this.heldGroupMetadata = [];
+  }
+
+  /** Reject the oldest {@link holdGroupMetadata} call. sendNode was not called. */
+  rejectGroupMetadata(error: Error): void {
+    const held = this.heldGroupMetadata?.shift();
+    if (!held) throw new Error("no held group metadata");
+    held.reject(error);
+  }
+
+  /**
+   * The oldest held groupMetadata call may write the stanza.
+   * A superseded attempt rejects and is not added to {@link sent}.
+   */
+  releaseGroupMetadata(id?: string): void {
+    const held = this.heldGroupMetadata?.shift();
+    if (!held) throw new Error("no held group metadata");
+    held.finish(id);
+  }
+
   /** Leave `paused` presence pending after it is recorded. */
   holdPaused(): void {
     this.heldPaused = [];
+  }
+
+  /**
+   * Cheap liveness IQ. A free probe resolves before the caller continues, so a
+   * test clock can jump past it without counting a miss. {@link holdProbes}
+   * leaves the call pending, which is an unanswered IQ.
+   */
+  probe(): Promise<void> {
+    this.requireConnected();
+    this.probeCalls += 1;
+    if (this.probeFault) return rejectedNow(this.probeFault);
+    if (!this.holdProbe) return resolvedNow();
+    const held = this.heldProbes;
+    return new Promise((resolve, reject) => {
+      held.push({ resolve, reject });
+    });
+  }
+
+  /** Later {@link probe} calls reject immediately. That is not a timeout. */
+  failProbes(error: Error): void {
+    this.holdProbe = false;
+    this.probeFault = error;
+    const held = this.heldProbes.splice(0);
+    for (const waiter of held) waiter.reject(error);
+  }
+
+  /** Later {@link probe} calls stay pending. */
+  holdProbes(): void {
+    this.holdProbe = true;
+  }
+
+  /** Answer every held probe and let the next one resolve immediately. */
+  releaseProbes(): void {
+    this.holdProbe = false;
+    const held = this.heldProbes.splice(0);
+    for (const waiter of held) waiter.resolve();
   }
 
   /** Complete the oldest {@link holdSends} call. `id` overrides the generated id. */
@@ -306,4 +405,26 @@ function mediaKey(chatId: string, messageId: string): string {
 
 function thrown(fault: unknown): Error {
   return fault instanceof Error ? fault : new Error("WhatsApp client request failed");
+}
+
+/** Runs `then` before returning, unlike a native Promise. */
+function resolvedNow(): Promise<void> {
+  return {
+    then(onFulfilled?: ((value: void) => unknown) | null) {
+      onFulfilled?.();
+      return resolvedNow();
+    },
+  } as Promise<void>;
+}
+
+function rejectedNow(error: Error): Promise<void> {
+  return {
+    then(
+      _onFulfilled?: ((value: void) => unknown) | null,
+      onRejected?: ((reason: unknown) => unknown) | null,
+    ) {
+      onRejected?.(error);
+      return resolvedNow();
+    },
+  } as Promise<void>;
 }

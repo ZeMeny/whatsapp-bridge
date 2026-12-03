@@ -352,8 +352,10 @@ describe("localhost API and CLI", () => {
       });
       expect(response.status).toBe(202);
     }
-    clock.advance(10 * 60 * 1000);
-    await settle();
+    for (let step = 0; step < 80 && client.sent.length < 20; step += 1) {
+      clock.advance(4_000);
+      await settle();
+    }
     expect(client.sent).toHaveLength(20);
     const sentAt = bridge
       .listOutbox("sent")

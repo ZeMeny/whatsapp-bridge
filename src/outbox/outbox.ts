@@ -63,8 +63,9 @@ class SendAbandoned extends Error {
  * The rate limit spaces sends and does not drop them. Typing is skipped inside the quiet window.
  * Typing presence is best-effort. A transient disconnect before the send waits for reconnect,
  * at most twice per row. The count is stored on the row. A failure from the send itself stays failed.
- * A send that outlives `outbox.send_timeout_ms` fails and is not retried. A row left `sending`
- * across a restart fails the same way. Within one chat, an older queued row blocks newer ones.
+ * A send that outlives `outbox.send_timeout_ms` is failed and is not retried.
+ * A row left `sending` on exit is failed the same way, so a restart does not send it.
+ * Within one chat, only one send is in flight. An older queued row still blocks newer ones.
  * Other chats are not blocked.
  */
 export class Outbox {
@@ -73,8 +74,10 @@ export class Outbox {
   /** Rows that must see a connected event, or the fallback deadline, before another attempt. */
   private readonly awaitingReconnect = new Set<string>();
   private readonly deadlines = new Map<string, number>();
-  /** Sends whose timeout already won. A later result must not change the row. */
+  /** Sends whose timeout or exit already won. A later result must not change the row. */
   private readonly sendAbandoned = new Set<string>();
+  /** Chats with a send call that has not settled, including one already marked failed. */
+  private readonly inflightChats = new Set<string>();
   /** Server of the JID handed to the socket, keyed by outbox id. */
   private readonly sendServer = new Map<string, string>();
 
@@ -88,6 +91,8 @@ export class Outbox {
       jitterMs?: number;
       account?: string;
       onFailed?: (row: { id: string; chatId: string }) => void;
+      /** A pre-sendNode timeout. The bridge records it on /health. */
+      onIqTimeout?: () => void;
       logger?: {
         info?: (obj: Record<string, unknown>) => void;
         warn?: (obj: Record<string, unknown>) => void;
@@ -97,6 +102,17 @@ export class Outbox {
     this.options.client.on("connection", (update) => {
       if (update.state === "connected") this.releaseReconnectWait();
     });
+  }
+
+  /**
+   * The process is exiting. A row still in `sending` is marked failed so the
+   * next process does not send it. A human decides whether to send again.
+   */
+  prepareForExit(): void {
+    for (const row of this.options.db.listOutbox("sending")) {
+      this.sendAbandoned.add(row.id);
+      this.fail(row, new Error("interrupted by exit"));
+    }
   }
 
   /**
@@ -193,6 +209,7 @@ export class Outbox {
     this.sentAt.push(now);
     this.sentAt = this.sentAt.filter((at) => now - at < 60_000);
     this.options.db.updateOutbox(next.id, { status: "sending", sentAt });
+    this.inflightChats.add(next.chatId);
     if (this.options.db.listOutbox("queued").length > 0) {
       this.arm(Math.min(this.delayUntilAllowed(), this.soonestDeadline(now)));
     }
@@ -235,7 +252,31 @@ export class Outbox {
       }
       this.fail(current, error);
       this.forgetSend(next.id);
+    } finally {
+      this.inflightChats.delete(next.chatId);
+      this.poke();
     }
+  }
+
+  /**
+   * Start the next due row as soon as the one in flight settles.
+   * A clock timer alone would miss it when the test clock has already moved on.
+   */
+  private poke(): void {
+    const now = this.options.clock.now();
+    const next = this.chooseRow(this.options.db.listOutbox("queued"), now);
+    if (!next) {
+      this.armWake(now);
+      return;
+    }
+    const wait = Math.min(this.delayUntilAllowed(), this.soonestDeadline(now));
+    if (wait > 0) {
+      this.arm(wait);
+      return;
+    }
+    queueMicrotask(() => {
+      void this.tick();
+    });
   }
 
   /**
@@ -244,8 +285,10 @@ export class Outbox {
    * Among the chats that are ready, the earliest notBefore (or creation time) goes first.
    */
   private chooseRow(queued: OutboxRow[], now: number): OutboxRow | undefined {
+    const busy = new Set(this.options.db.listOutbox("sending").map((row) => row.chatId));
     const ready: OutboxRow[] = [];
     for (const head of this.heads(queued)) {
+      if (busy.has(head.chatId) || this.inflightChats.has(head.chatId)) continue;
       if (this.awaitingReconnect.has(head.id)) continue;
       const due = head.notBefore ? Date.parse(head.notBefore) : now;
       if (due > now) continue;
@@ -378,6 +421,7 @@ export class Outbox {
         this.sendAbandoned.add(row.id);
         const current = this.options.db.getOutbox(row.id);
         if (!current || current.status !== "sending") return;
+        this.options.onIqTimeout?.();
         this.fail(current, new Error("send timed out"));
       }, this.sendTimeoutMs());
     });

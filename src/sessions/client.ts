@@ -347,6 +347,12 @@ export interface WhatsAppClient {
   send(message: OutboundMessage): Promise<SendResult>;
 
   /**
+   * One cheap IQ. Resolves when a reply is matched.
+   * A hang or a rejection means the receive path did not answer.
+   */
+  probe(): Promise<void>;
+
+  /**
    * LID already stored for a phone-number JID (`@s.whatsapp.net`).
    * Undefined when this account has no mapping. A missing mapping is not a
    * reason to query the network; callers keep the phone-number JID.

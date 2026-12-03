@@ -217,7 +217,7 @@ Deployment-specific notes live in a separate private repo. Do not copy `config.e
 
 JSON logs (pino) with daily rotation and 14 days. Info logs record ids, chat, and status, without message text and without secrets. Baileys warnings, a presence warning, and an outbox failure reason omit phone numbers, stanza bodies, and session keys.
 
-`GET /health` returns `state`, `last_inbound_at`, `last_outbound_at`, `outbox_pending`, `held_shabbat`, `webhook_failures_24h`, `last_webhook_ok_at`, `hebcal_cache_age`, `uptime`, and `version`. HTTP 200 when the account is up. HTTP 503 when the state is `needs_relink` or a webhook has been failing for more than an hour.
+`GET /health` returns `state`, `liveness` (`ok`, `degraded`, or `deaf`), `last_iq_failure_at`, `last_inbound_at`, `last_outbound_at`, `outbox_pending`, `held_shabbat`, `webhook_failures_24h`, `last_webhook_ok_at`, `hebcal_cache_age`, `uptime`, and `version`. HTTP 200 when the account is up, including `degraded` (one missed liveness probe). HTTP 503 when the state is `needs_relink`, `liveness` is `deaf`, or a webhook has been failing for more than an hour. `deaf` is two consecutive probes with no reply. The process then exits so the restart loop can start a new one. A quiet inbound period alone does not change the status.
 
 `account.logged_out` and `outbox.failed` are sent to the default webhook.
 
