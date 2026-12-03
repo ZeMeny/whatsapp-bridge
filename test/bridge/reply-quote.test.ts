@@ -123,6 +123,8 @@ describe("reply quotes after a PN to LID rewrite", () => {
       bridge.enqueue({ chatId: PN, text: "reply to me", replyTo: "from-me" });
       clock.advance(10_000);
       await settle();
+      clock.advance(4_000);
+      await settle();
 
       expect(client.sent.map((message) => sentView(message))).toEqual([
         {
@@ -211,6 +213,8 @@ describe("reply quotes after a PN to LID rewrite", () => {
       bridge.enqueue({ chatId: PN, text: "reply lid", replyTo: "same" });
       bridge.enqueue({ chatId: PN, text: "reply pn", replyTo: "only-pn" });
       clock.advance(10_000);
+      await settle();
+      clock.advance(4_000);
       await settle();
 
       expect(client.sent.map((message) => sentView(message))).toEqual([

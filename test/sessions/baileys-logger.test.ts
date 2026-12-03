@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  createBaileysLogger,
-  deliverStanza,
-  messageStanzaDestination,
-} from "../../src/sessions/baileys.js";
+import { createBaileysLogger } from "../../src/sessions/baileys.js";
 
 describe("Baileys logger", () => {
   it("logs warn and error only, with message text, keys, and phone numbers removed", () => {
@@ -57,43 +53,6 @@ describe("Baileys logger", () => {
     });
     expect(String(lines[1]?.msg)).toContain("[redacted]");
     expect(String(lines[1]?.msg)).not.toContain("1234567890");
-  });
-
-  it("claims only the matching chat's message stanza and does not log the body", () => {
-    const lines: Record<string, unknown>[] = [];
-    const claimed: string[] = [];
-    const group = "120363012345678901@g.us";
-    const other = "120363000000000000@g.us";
-    const body = "secret body must not be logged";
-    const logger = createBaileysLogger(
-      {
-        warn(obj) {
-          lines.push(obj);
-        },
-      },
-      {},
-      (destination) => {
-        claimed.push(destination);
-        return destination !== "blocked@g.us";
-      },
-    );
-    logger.level = "trace";
-    const message = `<message id='3EB0' to='${group}' type='text'>\n${body}\n</message>`;
-    const iq = `<iq id='1' to='${group}' type='get'/>`;
-    logger.trace({ xml: message, msg: "xml send" }, "xml send");
-    logger.trace({ xml: iq, msg: "xml send" }, "xml send");
-    logger.trace(
-      { xml: `<message id='9' to='${other}' type='text'/>`, msg: "xml send" },
-      "xml send",
-    );
-    expect(claimed).toEqual([group, other]);
-    expect(lines).toEqual([]);
-    expect(JSON.stringify(lines)).not.toContain(body);
-    expect(messageStanzaDestination(message)).toBe(group);
-    expect(messageStanzaDestination(iq)).toBeUndefined();
-    expect(() => deliverStanza(`<message to='blocked@g.us'/>`, () => false)).toThrow(
-      "send superseded",
-    );
   });
 
   it("redacts spaced phone numbers and stanza bodies", () => {

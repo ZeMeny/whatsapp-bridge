@@ -264,6 +264,33 @@ describe("deaf socket", () => {
     }
   });
 
+  it("does not start a second send to a chat while the first is unsettled", async () => {
+    const { bridge, client, clock } = await start({ holdMetadata: true });
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      bridge.enqueue({ chatId: GROUP, text: "second" });
+      clock.advance(0);
+      await settle();
+      expect(client.groupMetadataQueries).toHaveLength(1);
+      expect(statuses(bridge)).toEqual(["sending", "queued"]);
+
+      clock.advance(4_000);
+      await settle();
+      expect(client.groupMetadataQueries).toHaveLength(1);
+      expect(statuses(bridge)).toEqual(["sending", "queued"]);
+
+      client.releaseGroupMetadata("first");
+      await settle();
+      clock.advance(0);
+      await settle();
+      expect(client.groupMetadataQueries).toHaveLength(2);
+      expect(client.sent).toHaveLength(1);
+      expect(statuses(bridge)).toEqual(["sent", "sending"]);
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it("does not retry a hang that already reached sendNode", async () => {
     const { bridge, client, clock } = await start();
     client.holdSends();

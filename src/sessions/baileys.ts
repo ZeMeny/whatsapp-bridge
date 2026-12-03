@@ -14,6 +14,7 @@
  * as latest.
  */
 
+import "./register-send-node-hook.js";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import makeWASocket, {
@@ -641,40 +642,12 @@ function redactLogValue(value: unknown, depth: number): unknown {
 }
 
 /**
- * Destination of a message stanza, read from the opening tag only.
- * Baileys `binaryNodeToString` quotes attributes with single quotes.
- * The body is not inspected and must not be logged.
- */
-export function messageStanzaDestination(xml: string): string | undefined {
-  const end = xml.indexOf(">");
-  const open = (end >= 0 ? xml.slice(0, end) : xml).trimStart();
-  if (!open.startsWith("<message")) return undefined;
-  const match = /\bto='([^']+)'/.exec(open) ?? /\bto="([^"]+)"/.exec(open);
-  return match?.[1];
-}
-
-/**
- * `sendNode` traces the stanza before it encodes or writes it.
- * A message stanza whose claim returns false throws, so the write does not happen.
- * Any other stanza is ignored.
- */
-export function deliverStanza(xml: string, claim: (destination: string) => boolean): void {
-  const to = messageStanzaDestination(xml);
-  if (!to) return;
-  if (!claim(to)) throw new Error("send superseded");
-}
-
-/**
  * Baileys logger at warn. trace, debug, and info are dropped.
  * Warn and error records are redacted before they reach the bridge log.
- * `sendNode` traces every stanza when `level` is `trace`. That trace is how a
- * per-send claim sees the message tag before the bytes are written. The xml is
- * not forwarded to the bridge log.
  */
 export function createBaileysLogger(
   sink: { warn(obj: Record<string, unknown>): void },
   bindings: Record<string, unknown> = {},
-  onStanza?: (destination: string) => boolean,
 ): BaileysLogger {
   const write = (level: "warn" | "error", obj: unknown, msg?: string): void => {
     const record: Record<string, unknown> = { ...bindings };
@@ -696,13 +669,10 @@ export function createBaileysLogger(
       const merged = isRecord(redacted) ? { ...bindings, ...redacted } : { ...bindings };
       delete merged.event;
       delete merged.level;
-      return createBaileysLogger(sink, merged, onStanza);
+      return createBaileysLogger(sink, merged);
     },
-    trace(obj, msg) {
-      if (!onStanza || msg !== "xml send" || !isRecord(obj)) return;
-      const xml = obj.xml;
-      if (typeof xml !== "string") return;
-      deliverStanza(xml, onStanza);
+    trace() {
+      return undefined;
     },
     debug() {
       return undefined;
@@ -876,20 +846,15 @@ async function openBaileysSocket(
   },
   waVersion?: readonly [number, number, number],
   cache: GroupMetadataCache<GroupMetadata> = new GroupMetadataCache<GroupMetadata>(),
-  onStanza?: (destination: string) => boolean,
+  allowFrame?: (frame: { tag?: string; attrs?: { to?: string } }) => boolean,
 ): Promise<AdapterSocket> {
-  const logger = createBaileysLogger(
-    {
-      warn(obj) {
-        if (!log) return;
-        if (log.warn) log.warn(obj);
-        else log.info(obj);
-      },
+  const logger = createBaileysLogger({
+    warn(obj) {
+      if (!log) return;
+      if (log.warn) log.warn(obj);
+      else log.info(obj);
     },
-    {},
-    onStanza,
-  );
-  logger.level = "trace";
+  });
   let loadGroup: (jid: string) => Promise<GroupMetadata> = () =>
     Promise.reject(new Error("group metadata is not ready"));
   const link = linkSocketConfig(purpose);
@@ -914,6 +879,9 @@ async function openBaileysSocket(
     cachedGroupMetadata: (jid) => resolveGroupMetadata(jid, cache, loadGroup),
   });
   loadGroup = (jid) => sock.groupMetadata(jid);
+  const gate = (sock as { sendNodeGate?: { claim: ((frame: { tag?: string }) => boolean) | null } })
+    .sendNodeGate;
+  if (gate) gate.claim = (frame) => (allowFrame ? allowFrame(frame) : true);
   sock.ev.on("groups.upsert", (groups) => {
     for (const group of groups) cache.remember(group);
   });
@@ -1276,9 +1244,12 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     }
   }
 
-  private claimStanza(destination: string): boolean {
+  private allowFrame(frame: { tag?: string; attrs?: { to?: string } }): boolean {
+    if (frame.tag !== "message") return true;
+    const to = frame.attrs?.to;
+    if (!to) return true;
     for (const claim of this.stanzaClaims) {
-      if (!claim(destination)) return false;
+      if (!claim(to)) return false;
     }
     return true;
   }
@@ -1448,7 +1419,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       this.options.logger,
       this.options.waVersion,
       this.groupCache,
-      (destination) => this.claimStanza(destination),
+      (frame) => this.allowFrame(frame),
     );
   }
 

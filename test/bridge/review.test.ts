@@ -60,6 +60,8 @@ describe("review fixes", () => {
     }
     clock.advance(10_000);
     await settle();
+    clock.advance(4_000);
+    await settle();
     const replies = client.sent.filter((message) => message.replyToId !== undefined);
     expect(replies.map((message) => [message.replyToId, message.replyFromMe])).toEqual([
       ["mine", true],
@@ -103,6 +105,8 @@ describe("review fixes", () => {
     });
     expect(again.status).toBe(202);
     monday.clock.advance(5_000);
+    await settle();
+    monday.clock.advance(4_000);
     await settle();
     expect(monday.client.sent.map((message) => message.text).sort()).toEqual([
       "after shabbat",

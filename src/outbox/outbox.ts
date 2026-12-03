@@ -278,7 +278,29 @@ export class Outbox {
       this.forgetSend(next.id);
     } finally {
       this.inflight.delete(next.id);
+      this.poke();
     }
+  }
+
+  /**
+   * Start the next due row as soon as the one in flight settles.
+   * A clock timer alone would miss it when the test clock has already moved on.
+   */
+  private poke(): void {
+    const now = this.options.clock.now();
+    const next = this.chooseRow(this.options.db.listOutbox("queued"), now);
+    if (!next) {
+      this.armWake(now);
+      return;
+    }
+    const wait = Math.min(this.delayUntilAllowed(), this.soonestDeadline(now));
+    if (wait > 0) {
+      this.arm(wait);
+      return;
+    }
+    queueMicrotask(() => {
+      void this.tick();
+    });
   }
 
   /**
@@ -287,8 +309,10 @@ export class Outbox {
    * Among the chats that are ready, the earliest notBefore (or creation time) goes first.
    */
   private chooseRow(queued: OutboxRow[], now: number): OutboxRow | undefined {
+    const busy = new Set(this.options.db.listOutbox("sending").map((row) => row.chatId));
     const ready: OutboxRow[] = [];
     for (const head of this.heads(queued)) {
+      if (busy.has(head.chatId)) continue;
       if (this.awaitingReconnect.has(head.id)) continue;
       const due = head.notBefore ? Date.parse(head.notBefore) : now;
       if (due > now) continue;
@@ -679,7 +703,7 @@ function trackSendNode(): SendNodeTracker {
   let closed = false;
   return {
     claimSendNode() {
-      if (closed || reached) return false;
+      if (closed) return false;
       reached = true;
       return true;
     },
