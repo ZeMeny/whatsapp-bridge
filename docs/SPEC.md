@@ -256,4 +256,4 @@ JSON logs (pino) with daily rotation and 14 days. Info logs record ids, chat, an
 
 ## Repo
 
-This repository is `ZeMeny/whatsapp-bridge`. `AGENTS.md` and `.cursor/skills/` follow `ZeMeny/meny-ai-skills`. CI runs lint, typecheck, and vitest. One branch per task. The owner merges. Agents do not merge.
+This repository is `ZeMeny/whatsapp-bridge`. Development follows the meny-ai-skills Cursor plugin (`github.com/ZeMeny/meny-ai-skills`), with `dev-loop` as the orchestrator. See the Dev process section in `AGENTS.md`. CI runs lint, typecheck, and vitest. One branch per task. Anything touching deploy, message sending, or security is ZeMeny-merge.
