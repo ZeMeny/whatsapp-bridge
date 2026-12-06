@@ -104,11 +104,17 @@ describe("group cache warm-up on connect", () => {
     const hung = new GroupMetadataCache();
     let hungLive = 0;
     let fetches = 0;
+    let rejectHung: (error: Error) => void = () => undefined;
     const hanging = bindGroupCache(
       {
         groupFetchAllParticipating: () => {
           fetches += 1;
-          return new Promise<Readonly<Record<string, CachedGroup>>>(() => undefined);
+          if (fetches === 1) {
+            return new Promise<Readonly<Record<string, CachedGroup>>>((_resolve, reject) => {
+              rejectHung = reject;
+            });
+          }
+          return Promise.resolve({ [GROUP]: metadata(["111@s.whatsapp.net"], "After") });
         },
         groupMetadata: () => {
           hungLive += 1;
@@ -126,6 +132,36 @@ describe("group cache warm-up on connect", () => {
     expect(fetches).toBe(1);
     expect(afterTimeout.participants.map((participant) => participant.id)).toEqual([LIVE]);
     expect(logs).toEqual([{ event: "group_cache_warm_failed", reason: "timeout" }]);
+    rejectHung(new Error("late failure"));
+    await new Promise((resolve) => setImmediate(resolve));
+    await expect(hanging.listGroups()).resolves.toEqual([{ id: GROUP, name: "After" }]);
+    expect(fetches).toBe(2);
+
+    const lateCache = new GroupMetadataCache();
+    let releaseLate: (groups: Readonly<Record<string, CachedGroup>>) => void = () => undefined;
+    const late = bindGroupCache(
+      {
+        groupFetchAllParticipating: () =>
+          new Promise<Readonly<Record<string, CachedGroup>>>((resolve) => {
+            releaseLate = resolve;
+          }),
+        groupMetadata: () => Promise.resolve(metadata([LIVE])),
+      },
+      lateCache,
+      { timeoutMs: 20 },
+    );
+    await late.warm();
+    releaseLate({
+      [GROUP]: metadata(["111@s.whatsapp.net"], "Late"),
+      [OTHER]: group(OTHER, ["333@s.whatsapp.net"], "Other"),
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(lateCache.get(GROUP)).toBeUndefined();
+    expect(lateCache.get(OTHER)).toBeUndefined();
+    await expect(late.listGroups()).resolves.toEqual([
+      { id: GROUP, name: "Late" },
+      { id: OTHER, name: "Other" },
+    ]);
   });
 
   it("fetches participating groups once per connect", async () => {
