@@ -58,7 +58,7 @@ import {
   type WhatsAppClientEvents,
 } from "./client.js";
 import { disconnectCode, failureReason, redactLogText } from "./failure-reason.js";
-import { GroupMetadataCache, resolveGroupMetadata } from "./group-metadata.js";
+import { applyGroupUpdate, bindGroupCache, GroupMetadataCache } from "./group-metadata.js";
 import { ensurePrivateDir, restrictTree } from "../permissions.js";
 import { QR_WINDOW_MS, QrWindow, deleteQrPng, type AccountNotice } from "./qr.js";
 
@@ -844,6 +844,7 @@ async function openBaileysSocket(
   },
   waVersion?: readonly [number, number, number],
   cache: GroupMetadataCache<GroupMetadata> = new GroupMetadataCache<GroupMetadata>(),
+  stillCurrent: () => boolean = () => true,
 ): Promise<AdapterSocket> {
   const logger = createBaileysLogger({
     warn(obj) {
@@ -852,8 +853,12 @@ async function openBaileysSocket(
       else log.info(obj);
     },
   });
-  let loadGroup: (jid: string) => Promise<GroupMetadata> = () =>
-    Promise.reject(new Error("group metadata is not ready"));
+  let bound: ReturnType<typeof bindGroupCache<GroupMetadata>> = {
+    cachedGroupMetadata: () => Promise.reject(new Error("group metadata is not ready")),
+    listGroups: () => Promise.resolve([]),
+    warm: () => Promise.resolve(),
+    fetchBaseline: () => undefined,
+  };
   const link = linkSocketConfig(purpose);
   const resolved = await resolveWaWebVersion(waVersion);
   log?.info({
@@ -873,16 +878,20 @@ async function openBaileysSocket(
     shouldSyncHistoryMessage: () => false,
     markOnlineOnConnect: false,
     generateHighQualityLinkPreview: false,
-    cachedGroupMetadata: (jid) => resolveGroupMetadata(jid, cache, loadGroup),
+    cachedGroupMetadata: (jid) => bound.cachedGroupMetadata(jid),
   });
-  loadGroup = (jid) => sock.groupMetadata(jid);
+  bound = bindGroupCache(sock, cache, { log, stillCurrent });
   sock.ev.on("groups.upsert", (groups) => {
+    if (!stillCurrent()) return;
     for (const group of groups) cache.remember(group);
   });
   sock.ev.on("groups.update", (updates) => {
-    for (const update of updates) cache.applyUpdate(update);
+    if (!stillCurrent()) return;
+    const baseline = bound.fetchBaseline();
+    for (const update of updates) applyGroupUpdate(cache, update, baseline);
   });
   sock.ev.on("group-participants.update", (update) => {
+    if (!stillCurrent()) return;
     cache.applyParticipants(update.id, update.action, update.participants);
   });
   return {
@@ -929,6 +938,9 @@ async function openBaileysSocket(
     },
     onConnection(listener) {
       sock.ev.on("connection.update", (update) => {
+        // Start the shared participating-groups fetch before the session
+        // reports connected, so the chat directory joins the same IQ.
+        if (update.connection === "open") void bound.warm();
         listener({
           connection: update.connection,
           qr: update.qr,
@@ -950,9 +962,8 @@ async function openBaileysSocket(
         listener();
       });
     },
-    async listGroups() {
-      const groups = await sock.groupFetchAllParticipating();
-      return Object.values(groups).map((group) => ({ id: group.id, name: group.subject }));
+    listGroups() {
+      return bound.listGroups();
     },
     async probe() {
       const me = auth.creds.me?.id;
@@ -1009,6 +1020,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mediaCache = new Map<string, AdapterMessage>();
   private readonly groupCache = new GroupMetadataCache<GroupMetadata>();
+  /** Bumped each time a socket is opened. An older warm must not write this cache. */
+  private groupEpoch = 0;
   private readonly qr: QrWindow;
   private readonly listeners: ListenerMap = {
     message: new Set(),
@@ -1388,12 +1401,15 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     if (!this.options.allowRealSocket || !this.baileysAuth) {
       throw new TransportError("not_connected", "Refusing to open a WhatsApp socket");
     }
+    this.groupEpoch += 1;
+    const epoch = this.groupEpoch;
     return openBaileysSocket(
       this.baileysAuth,
       this.linkPurpose,
       this.options.logger,
       this.options.waVersion,
       this.groupCache,
+      () => this.groupEpoch === epoch,
     );
   }
 
