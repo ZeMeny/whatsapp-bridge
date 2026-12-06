@@ -148,7 +148,10 @@ export async function resolveGroupMetadata<T extends CachedGroup>(
   return loaded;
 }
 
-/** How long a connect warm-up waits. The fetch itself is not aborted. */
+/**
+ * How long a connect warm-up waits. The IQ is not aborted, but a result that
+ * arrives after this wait is not stored.
+ */
 export const GROUP_CACHE_WARM_TIMEOUT_MS = 10_000;
 
 interface ParticipatingGroups<T extends CachedGroup> {
@@ -178,9 +181,10 @@ export interface BoundGroupCache<T extends CachedGroup> {
 /**
  * One participating-groups fetch per socket.
  * `warm` and `listGroups` share it. Each group is stored with `remember`
- * unless this socket is no longer current, or that id was written after the
- * IQ started. An empty or failed fetch is not kept, so a later directory
- * retry can try again. `listGroups` still returns this binding's own list.
+ * unless this socket is no longer current, the warm-up wait already elapsed,
+ * or that id was written after the IQ started. An empty or failed fetch is
+ * not kept, so a later directory retry can try again. `listGroups` still
+ * returns this binding's own list.
  */
 export function bindGroupCache<T extends CachedGroup>(
   source: ParticipatingGroups<T>,
@@ -191,9 +195,13 @@ export function bindGroupCache<T extends CachedGroup>(
   let current: Promise<Readonly<Record<string, T>>> | undefined;
   let warming: Promise<void> | undefined;
   let fetchBaseline: number | undefined;
+  let attempt = 0;
+  /** Attempt whose warm-up wait elapsed. A later result from it is not stored. */
+  let abandoned = 0;
 
   const loadParticipating = (): Promise<Readonly<Record<string, T>>> => {
     if (current) return current;
+    const attemptId = ++attempt;
     const started = cache.revision();
     fetchBaseline = started;
     const run = new Promise<Readonly<Record<string, T>>>((resolve, reject) => {
@@ -207,7 +215,7 @@ export function bindGroupCache<T extends CachedGroup>(
         (groups) => {
           try {
             const list = Object.values(groups);
-            if (options?.stillCurrent?.() !== false) {
+            if (attemptId !== abandoned && options?.stillCurrent?.() !== false) {
               for (const group of list) {
                 if (!cache.writtenAfter(group.id, started)) cache.remember(group);
               }
@@ -270,7 +278,10 @@ export function bindGroupCache<T extends CachedGroup>(
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<void>((resolve) => {
         timer = setTimeout(() => {
-          if (!finished) report("timeout");
+          if (!finished) {
+            abandoned = attempt;
+            report("timeout");
+          }
           resolve();
         }, timeoutMs);
       });
