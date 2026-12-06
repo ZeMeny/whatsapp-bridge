@@ -58,7 +58,7 @@ import {
   type WhatsAppClientEvents,
 } from "./client.js";
 import { disconnectCode, failureReason, redactLogText } from "./failure-reason.js";
-import { GroupMetadataCache, resolveGroupMetadata } from "./group-metadata.js";
+import { bindGroupCache, GroupMetadataCache } from "./group-metadata.js";
 import { ensurePrivateDir, restrictTree } from "../permissions.js";
 import { QR_WINDOW_MS, QrWindow, deleteQrPng, type AccountNotice } from "./qr.js";
 
@@ -852,8 +852,11 @@ async function openBaileysSocket(
       else log.info(obj);
     },
   });
-  let loadGroup: (jid: string) => Promise<GroupMetadata> = () =>
-    Promise.reject(new Error("group metadata is not ready"));
+  let bound: ReturnType<typeof bindGroupCache<GroupMetadata>> = {
+    cachedGroupMetadata: () => Promise.reject(new Error("group metadata is not ready")),
+    listGroups: () => Promise.resolve([]),
+    warm: () => Promise.resolve(),
+  };
   const link = linkSocketConfig(purpose);
   const resolved = await resolveWaWebVersion(waVersion);
   log?.info({
@@ -873,9 +876,9 @@ async function openBaileysSocket(
     shouldSyncHistoryMessage: () => false,
     markOnlineOnConnect: false,
     generateHighQualityLinkPreview: false,
-    cachedGroupMetadata: (jid) => resolveGroupMetadata(jid, cache, loadGroup),
+    cachedGroupMetadata: (jid) => bound.cachedGroupMetadata(jid),
   });
-  loadGroup = (jid) => sock.groupMetadata(jid);
+  bound = bindGroupCache(sock, cache, { log });
   sock.ev.on("groups.upsert", (groups) => {
     for (const group of groups) cache.remember(group);
   });
@@ -929,6 +932,9 @@ async function openBaileysSocket(
     },
     onConnection(listener) {
       sock.ev.on("connection.update", (update) => {
+        // Start the shared participating-groups fetch before the session
+        // reports connected, so the chat directory joins the same IQ.
+        if (update.connection === "open") void bound.warm();
         listener({
           connection: update.connection,
           qr: update.qr,
@@ -950,9 +956,8 @@ async function openBaileysSocket(
         listener();
       });
     },
-    async listGroups() {
-      const groups = await sock.groupFetchAllParticipating();
-      return Object.values(groups).map((group) => ({ id: group.id, name: group.subject }));
+    listGroups() {
+      return bound.listGroups();
     },
     async probe() {
       const me = auth.creds.me?.id;

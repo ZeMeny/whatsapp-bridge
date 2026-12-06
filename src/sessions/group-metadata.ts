@@ -1,8 +1,12 @@
+import { failureReason } from "./failure-reason.js";
+
 /**
  * Group metadata kept so a later send can skip Baileys' live `groupMetadata` IQ.
  * A hit must include participants. Baileys treats that array as fresh enough to
  * skip the query. A miss returns undefined and the caller loads it once.
- * Types stay structural so this file does not import Baileys.
+ * On connect, one participating-groups fetch fills this cache and the chat
+ * directory. A warm-up failure is logged and ignored. Types stay structural so
+ * this file does not import Baileys.
  */
 export interface CachedParticipant {
   id: string;
@@ -98,4 +102,116 @@ export async function resolveGroupMetadata<T extends CachedGroup>(
   const loaded = await load(jid);
   cache.remember(loaded);
   return loaded;
+}
+
+/** How long a connect warm-up waits. The fetch itself is not aborted. */
+export const GROUP_CACHE_WARM_TIMEOUT_MS = 10_000;
+
+interface ParticipatingGroups<T extends CachedGroup> {
+  groupMetadata(jid: string): Promise<T>;
+  groupFetchAllParticipating(): Promise<Readonly<Record<string, T>>>;
+}
+
+interface GroupCacheLog {
+  info: (obj: Record<string, unknown>) => void;
+  warn?: (obj: Record<string, unknown>) => void;
+}
+
+export interface BoundGroupCache<T extends CachedGroup> {
+  /** Baileys' group-send callback. A warm cache does not call live groupMetadata. */
+  cachedGroupMetadata(jid: string): Promise<T>;
+  /** Chat directory. Shares the warm-up's participating-groups fetch. */
+  listGroups(): Promise<readonly { id: string; name: string }[]>;
+  /**
+   * Best-effort fill when the socket opens. Never rejects.
+   * A later call on this binding waits for the same attempt.
+   */
+  warm(): Promise<void>;
+}
+
+/**
+ * One participating-groups fetch per socket.
+ * `warm` and `listGroups` share it, and each group is stored with `remember`.
+ * An empty or failed fetch is not kept, so a later directory retry can try again.
+ * Group events still update the same cache after this returns.
+ */
+export function bindGroupCache<T extends CachedGroup>(
+  source: ParticipatingGroups<T>,
+  cache: GroupMetadataCache<T>,
+  options?: { timeoutMs?: number; log?: GroupCacheLog },
+): BoundGroupCache<T> {
+  const timeoutMs = options?.timeoutMs ?? GROUP_CACHE_WARM_TIMEOUT_MS;
+  let current: Promise<Readonly<Record<string, T>>> | undefined;
+  let warming: Promise<void> | undefined;
+
+  const loadParticipating = (): Promise<Readonly<Record<string, T>>> => {
+    if (current) return current;
+    const run = new Promise<Readonly<Record<string, T>>>((resolve, reject) => {
+      try {
+        resolve(source.groupFetchAllParticipating());
+      } catch (error) {
+        reject(error);
+      }
+    }).then(
+      (groups) => {
+        const list = Object.values(groups);
+        for (const group of list) cache.remember(group);
+        if (list.length === 0 && current === run) current = undefined;
+        return groups;
+      },
+      (error: unknown) => {
+        if (current === run) current = undefined;
+        throw error;
+      },
+    );
+    current = run;
+    return run;
+  };
+
+  return {
+    cachedGroupMetadata(jid) {
+      return resolveGroupMetadata(jid, cache, (id) => source.groupMetadata(id));
+    },
+    async listGroups() {
+      const groups = await loadParticipating();
+      return Object.values(groups).map((group) => ({
+        id: group.id,
+        name: group.subject ?? "",
+      }));
+    },
+    warm() {
+      if (warming) return warming;
+      let finished = false;
+      let reported = false;
+      const report = (reason: string): void => {
+        if (reported) return;
+        reported = true;
+        const log = options?.log;
+        if (!log) return;
+        const entry = { event: "group_cache_warm_failed", reason };
+        if (log.warn) log.warn(entry);
+        else log.info(entry);
+      };
+      const run = loadParticipating().then(
+        () => {
+          finished = true;
+        },
+        (error: unknown) => {
+          finished = true;
+          report(failureReason(error, "group cache warm-up failed", []));
+        },
+      );
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          if (!finished) report("timeout");
+          resolve();
+        }, timeoutMs);
+      });
+      warming = Promise.race([run, timeout]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+      return warming;
+    },
+  };
 }

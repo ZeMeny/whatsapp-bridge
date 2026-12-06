@@ -102,7 +102,7 @@ describe("group cache warm-up on connect", () => {
       {
         groupFetchAllParticipating: () => {
           fetches += 1;
-          return new Promise(() => undefined);
+          return new Promise<Readonly<Record<string, CachedGroup>>>(() => undefined);
         },
         groupMetadata: () => {
           hungLive += 1;
@@ -130,7 +130,7 @@ describe("group cache warm-up on connect", () => {
       {
         groupFetchAllParticipating: () => {
           fetches += 1;
-          return new Promise((resolve) => {
+          return new Promise<Readonly<Record<string, CachedGroup>>>((resolve) => {
             release = resolve;
           });
         },
@@ -149,5 +149,26 @@ describe("group cache warm-up on connect", () => {
     await expect(groups.cachedGroupMetadata(GROUP)).resolves.toMatchObject({
       subject: "Directory",
     });
+  });
+
+  it("fetches participating groups again when the first list is empty", async () => {
+    let fetches = 0;
+    const groups = bindGroupCache(
+      {
+        groupFetchAllParticipating: () => {
+          fetches += 1;
+          if (fetches === 1) return Promise.resolve({});
+          return Promise.resolve({ [GROUP]: metadata(["111@s.whatsapp.net"], "Later") });
+        },
+        groupMetadata: () => Promise.reject(new Error("live lookup")),
+      },
+      new GroupMetadataCache(),
+    );
+    const listed = groups.listGroups();
+    await groups.warm();
+    await expect(listed).resolves.toEqual([]);
+    expect(fetches).toBe(1);
+    await expect(groups.listGroups()).resolves.toEqual([{ id: GROUP, name: "Later" }]);
+    expect(fetches).toBe(2);
   });
 });
