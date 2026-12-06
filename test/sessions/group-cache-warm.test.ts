@@ -227,7 +227,6 @@ describe("group cache warm-up on connect", () => {
 
   it("does not store a late warm from a socket that is no longer current", async () => {
     const cache = new GroupMetadataCache();
-    const epoch = 2;
     const newer = bindGroupCache(
       {
         groupFetchAllParticipating: () =>
@@ -237,7 +236,7 @@ describe("group cache warm-up on connect", () => {
         groupMetadata: () => Promise.reject(new Error("live lookup")),
       },
       cache,
-      { stillCurrent: () => epoch === 2 },
+      { stillCurrent: () => true },
     );
     await newer.warm();
     cache.applyParticipants(GROUP, "remove", [{ id: "222@s.whatsapp.net" }]);
@@ -252,7 +251,7 @@ describe("group cache warm-up on connect", () => {
         groupMetadata: () => Promise.reject(new Error("live lookup")),
       },
       cache,
-      { stillCurrent: () => epoch === 1 },
+      { stillCurrent: () => false },
     );
     const late = older.warm();
     releaseOld({
