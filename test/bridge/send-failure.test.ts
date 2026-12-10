@@ -42,6 +42,8 @@ class MockSocket implements AdapterSocket {
     return { id: "out-1" };
   }
 
+  async probe(): Promise<void> {}
+
   async sendPresence(): Promise<void> {}
 
   async readMessages(): Promise<void> {}
@@ -101,17 +103,19 @@ describe("outbox send failures", () => {
       bridge.enqueue({ chatId: PRIVATE, text });
       clock.advance(0);
       await settle();
+      expect(bridge.listOutbox("retrying")).toHaveLength(1);
+      clock.advance(20_000);
+      await settle();
 
       const failed = bridge.listOutbox("failed");
       expect(failed).toHaveLength(1);
-      expect(failed[0]?.error).toBe("(428) no session for [redacted] and [jid]: [redacted]");
+      expect(failed[0]?.error).toBe("retry exhausted");
       expect(failed[0]?.error).not.toContain(text);
       expect(failed[0]?.error).not.toContain("972501234567");
       expect(failed[0]?.error).not.toContain("50-123-4567");
-      expect(failed[0]?.error?.startsWith("(428) ")).toBe(true);
-      expect(failed[0]?.error).not.toBe("WhatsApp did not accept the message");
       const notice = posts.find((post) => post.body.includes("outbox.failed"));
       expect(notice?.body).not.toContain(text);
+      expect(posts.filter((post) => post.body.includes("outbox.failed"))).toHaveLength(1);
     } finally {
       await bridge.close();
     }

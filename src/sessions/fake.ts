@@ -61,6 +61,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
    * A group send held in groupMetadata is not listed here.
    */
   readonly sent: OutboundMessage[] = [];
+  /** Every `send` call, including one held before the stanza. */
+  readonly calls: OutboundMessage[] = [];
   /** Group ids whose send stopped in groupMetadata, before sendNode. */
   readonly groupMetadataQueries: string[] = [];
   /** How many times {@link probe} was called. */
@@ -77,7 +79,23 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private jids: string[] = [];
   private nextId = 0;
   private heldSends:
-    { resolve: (result: SendResult) => void; reject: (error: Error) => void }[] | undefined;
+    | {
+        resolve: (result: SendResult) => void;
+        reject: (error: Error) => void;
+        id: string;
+      }[]
+    | undefined;
+  private beforeStanza:
+    | {
+        resolve: (result: SendResult) => void;
+        reject: (error: Error) => void;
+        id: string;
+        message: OutboundMessage;
+      }[]
+    | undefined;
+  private hookEnabled = true;
+  /** An installed hook that never emits a trace is not proof of a miss. */
+  private traces = true;
   private heldGroupMetadata:
     | {
         finish: (id?: string) => void;
@@ -101,6 +119,11 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     qr: new Set(),
     frame: new Set(),
     upsert: new Set(),
+    stanza: new Set(),
+    hookTrace: new Set(),
+    ack: new Set(),
+    receipt: new Set(),
+    serverEcho: new Set(),
   };
 
   getState(): ConnectionState {
@@ -131,29 +154,59 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.requireConnected();
     const fault = this.sendFault?.(message);
     if (fault !== undefined) throw thrown(fault);
+    this.calls.push(copy(message));
+    if (this.beforeStanza) {
+      this.noteTrace();
+      const held = this.beforeStanza;
+      const id = this.resultId(message);
+      return new Promise((resolve, reject) => {
+        held.push({ resolve, reject, id, message: copy(message) });
+      });
+    }
     if (this.heldGroupMetadata && message.chatId.endsWith("@g.us")) {
+      this.noteTrace();
       this.groupMetadataQueries.push(message.chatId);
       const held = this.heldGroupMetadata;
       return new Promise((resolve, reject) => {
         held.push({
           finish: (explicitId?: string) => {
+            const id = this.resultId(message, explicitId);
+            this.noteStanza(id);
             this.sent.push(copy(message));
-            this.nextId += 1;
-            resolve({ id: explicitId ?? `fake-${this.nextId}` });
+            resolve({ id });
           },
           reject,
         });
       });
     }
+    const id = this.resultId(message);
+    this.noteStanza(id);
     this.sent.push(copy(message));
     if (this.heldSends) {
       const held = this.heldSends;
       return new Promise((resolve, reject) => {
-        held.push({ resolve, reject });
+        held.push({ resolve, reject, id });
       });
     }
-    this.nextId += 1;
-    return { id: `fake-${this.nextId}` };
+    return { id };
+  }
+
+  /** The stanza hook is installed unless a test turns it off. */
+  stanzaHookActive(): boolean {
+    return this.hookEnabled;
+  }
+
+  /** Silence from the hook is class (b): the stanza may have been written. */
+  disableStanzaHook(): void {
+    this.hookEnabled = false;
+  }
+
+  /**
+   * The hook stays installed but emits no `xml send` trace.
+   * That is not class (a): a missing trace is not proof the stanza was skipped.
+   */
+  silenceHookTrace(): void {
+    this.traces = false;
   }
 
   async setPresence(update: PresenceUpdate): Promise<void> {
@@ -193,6 +246,43 @@ export class FakeWhatsAppClient implements WhatsAppClient {
    */
   holdSends(): void {
     this.heldSends = [];
+  }
+
+  /**
+   * Later sends hang before a message stanza.
+   * The call is on {@link calls} and not on {@link sent} until it is finished.
+   */
+  holdBeforeStanza(): void {
+    this.beforeStanza = [];
+  }
+
+  /** The next send is not held before the stanza. A send already waiting stays held. */
+  releaseBeforeStanzaHold(): void {
+    if (this.beforeStanza && this.beforeStanza.length > 0) {
+      throw new Error("pre-stanza sends are still held");
+    }
+    this.beforeStanza = undefined;
+  }
+
+  /** Reject the oldest pre-stanza send. No message stanza was handed over. */
+  rejectBeforeStanza(error: Error): void {
+    const held = this.beforeStanza?.shift();
+    if (!held) throw new Error("no held pre-stanza send");
+    held.reject(error);
+  }
+
+  /** The oldest pre-stanza send writes the stanza and resolves. */
+  finishBeforeStanza(): void {
+    const held = this.beforeStanza?.shift();
+    if (!held) throw new Error("no held pre-stanza send");
+    this.noteStanza(held.id);
+    this.sent.push(copy(held.message));
+    held.resolve({ id: held.id });
+  }
+
+  /** Record a handed message stanza. Used when the test says the hook saw one. */
+  markStanza(id: string): void {
+    this.noteStanza(id);
   }
 
   /**
@@ -266,12 +356,13 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   releaseSend(id?: string): void {
     const held = this.heldSends?.shift();
     if (!held) throw new Error("no held send");
-    if (id !== undefined) {
-      held.resolve({ id });
-      return;
-    }
-    this.nextId += 1;
-    held.resolve({ id: `fake-${this.nextId}` });
+    held.resolve({ id: id ?? held.id });
+  }
+
+  /** Stop holding later sends. A send already waiting stays held. */
+  stopHoldingSends(): void {
+    if (this.heldSends && this.heldSends.length > 0) throw new Error("sends are still held");
+    this.heldSends = undefined;
   }
 
   /** Reject the oldest {@link holdSends} call. */
@@ -366,6 +457,31 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.emit("frame", {});
   }
 
+  /** Same as {@link receiveFrame}. */
+  emitFrame(): void {
+    this.receiveFrame();
+  }
+
+  /** Clean server ack. The row is delivered. */
+  ack(id: string): void {
+    this.emit("ack", { id });
+  }
+
+  /** Server ack with `error`. 463 and 479 are final. */
+  ackError(id: string, code: number): void {
+    this.emit("ack", { id, error: String(code) });
+  }
+
+  /** Receipt at SERVER_ACK or above. */
+  emitReceipt(id: string): void {
+    this.emit("receipt", { id });
+  }
+
+  /** fromMe upsert the test marks as the server's, not the local append. */
+  emitServerEcho(id: string): void {
+    this.emit("serverEcho", { id });
+  }
+
   /**
    * One `messages.upsert`.
    * `notify` and `append` are counted on /health. Other types are not.
@@ -396,6 +512,25 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     assertDownloadMedia(input);
     assertDownloadedMedia(input.media);
     this.media.set(mediaKey(input.chatId, input.messageId), copy(input.media));
+  }
+
+  private resultId(message: OutboundMessage, explicit?: string): string {
+    if (explicit !== undefined && explicit.trim() !== "") return explicit;
+    const minted = message.messageId?.trim() ?? "";
+    if (minted !== "") return minted;
+    this.nextId += 1;
+    return `fake-${this.nextId}`;
+  }
+
+  private noteTrace(): void {
+    if (!this.hookEnabled || !this.traces) return;
+    this.emit("hookTrace", {});
+  }
+
+  private noteStanza(id: string): void {
+    this.noteTrace();
+    if (!this.hookEnabled || id.trim() === "") return;
+    this.emit("stanza", { id });
   }
 
   private requireConnected(): void {

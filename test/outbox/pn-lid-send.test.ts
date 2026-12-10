@@ -77,7 +77,7 @@ describe("PN to LID send addressing", () => {
         status: ["sent"],
         outboxChat: PN,
         callerHistory: [],
-        lidHistory: [{ id: "fake-1", fromMe: true }],
+        lidHistory: [{ id: client.sent[0]?.messageId, fromMe: true }],
       });
     } finally {
       await bridge.close();

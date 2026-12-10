@@ -41,6 +41,11 @@ export class SocketTraffic {
     this.append = 0;
   }
 
+  /** Epoch ms of the newest frame on this socket, if one has arrived. */
+  newestFrameMs(): number | undefined {
+    return this.lastFrameMs;
+  }
+
   /** One inbound frame. The body is not stored. */
   frame(nowMs: number): void {
     if (this.openedAtMs === undefined) return;

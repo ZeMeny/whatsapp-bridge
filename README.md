@@ -23,7 +23,7 @@ Every socket open, including a reconnect, looks up the current WhatsApp Web revi
 
 ## Health
 
-`GET /health` needs no token. Along with the status fields, it reports `socket_connected_at`, `last_frame_at`, `frames_since_connect`, `upserts_since_connect` (`notify` and `append`), and `last_probe_ok_at`. The counts belong to the current socket and reset when the next one opens. A quiet period does not by itself change `liveness`. An answered liveness probe logs `liveness_probe_ok`. A socket close logs `socket_summary` with that socket's lifetime, frame count, upsert counts, and close code.
+`GET /health` needs no token. Along with the status fields, it reports `socket_connected_at`, `last_frame_at`, `socket_fresh`, `frames_since_connect`, `upserts_since_connect` (`notify` and `append`), and `last_probe_ok_at`. `socket_fresh` is true when the newest frame is within 15 seconds. `outbox_pending` includes a row that is waiting to retry. The counts belong to the current socket and reset when the next one opens. A quiet period does not by itself change `liveness`. An answered liveness probe logs `liveness_probe_ok`. A socket close logs `socket_summary` with that socket's lifetime, frame count, upsert counts, and close code.
 
 ## Verify
 

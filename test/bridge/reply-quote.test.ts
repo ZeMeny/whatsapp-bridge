@@ -327,12 +327,13 @@ describe("reply quotes after a PN to LID rewrite", () => {
             replyFromMe: false,
             mentions: undefined,
             media: undefined,
+            messageId: client.sent[0]?.messageId,
           },
         ],
         presence: [LID, LID],
         status: ["sent"],
         outboxChat: PN,
-        lidHistory: [{ id: "fake-1", fromMe: true }],
+        lidHistory: [{ id: client.sent[0]?.messageId, fromMe: true }],
       });
     } finally {
       await bridge.close();

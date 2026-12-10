@@ -92,7 +92,7 @@ function captureExit(): { exits: number[]; restore: () => void } {
 }
 
 describe("deaf socket", () => {
-  it("fails a groupMetadata hang on timeout, records it on /health, and does not retry", async () => {
+  it("keeps a groupMetadata hang sending at the timeout and records it on /health", async () => {
     const { bridge, client, clock } = await start({ holdMetadata: true });
     try {
       bridge.enqueue({ chatId: GROUP, text: TEXT });
@@ -114,8 +114,8 @@ describe("deaf socket", () => {
         metadataQueries: client.groupMetadataQueries.length,
         health: await health(bridge),
       }).toEqual({
-        status: ["failed"],
-        error: "send timed out",
+        status: ["sending"],
+        error: undefined,
         attempts: 0,
         metadataQueries: 1,
         health: {
@@ -125,18 +125,6 @@ describe("deaf socket", () => {
           lastIqFailureAt: expect.any(String) as unknown as string,
         },
       });
-
-      client.rejectGroupMetadata(new Error("timed out waiting for message"));
-      await settle();
-      client.emitConnection({ state: "disconnected" });
-      client.emitConnection({ state: "connecting" });
-      client.emitConnection({ state: "connected" });
-      clock.advance(120_000);
-      await settle();
-      expect({
-        status: statuses(bridge),
-        metadataQueries: client.groupMetadataQueries.length,
-      }).toEqual({ status: ["failed"], metadataQueries: 1 });
     } finally {
       await bridge.close();
     }
@@ -146,6 +134,7 @@ describe("deaf socket", () => {
     const exit = captureExit();
     const { bridge, client, clock } = await start({ holdMetadata: true });
     try {
+      client.emitFrame();
       bridge.enqueue({ chatId: GROUP, text: TEXT });
       clock.advance(0);
       await settle();

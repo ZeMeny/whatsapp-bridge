@@ -48,6 +48,8 @@ export const LIVENESS_PROBE_INTERVAL_MS = 60_000;
 export const LIVENESS_PROBE_TIMEOUT_MS = 15_000;
 /** Two consecutive misses exit the process. One miss is `degraded` and stays up. */
 export const LIVENESS_MISSES = 2;
+/** A decoded frame newer than this keeps the socket fresh enough to send. */
+export const FRESH_SOCKET_MS = 15_000;
 
 export class Bridge {
   readonly qrPath: string;
@@ -70,6 +72,10 @@ export class Bridge {
   private lastProbeOkAt: string | null = null;
   private readonly traffic = new SocketTraffic();
   private probeStopped = false;
+  /** A probe call has not settled. The liveness timer and a send share it. */
+  private probeBusy = false;
+  /** Freshness does not start another probe until this instant after a rejection. */
+  private suppressFreshProbeUntil = 0;
   private cancelProbeTimer: (() => void) | undefined;
   private cancelProbeTimeout: (() => void) | undefined;
   private readonly qr: QrWindow;
@@ -160,6 +166,9 @@ export class Bridge {
       calendar,
       client: options.client,
       logger: log,
+      freshMs: FRESH_SOCKET_MS,
+      lastFrameAt: () => started.bridge?.frameAt(),
+      ensureFresh: () => started.bridge?.ensureFresh(),
       onIqTimeout: () => {
         started.bridge?.rememberIqTimeout(new Date(clock.now()).toISOString());
       },
@@ -258,13 +267,17 @@ export class Bridge {
       last_iq_failure_at: this.lastIqFailureAt,
       last_inbound_at: this.db.lastInboundAt(this.config.account.name),
       last_outbound_at: this.db.lastOutboundAt(),
-      outbox_pending: this.db.countOutbox("queued") + this.db.countOutbox("sending"),
+      outbox_pending:
+        this.db.countOutbox("queued") +
+        this.db.countOutbox("sending") +
+        this.db.countOutbox("retrying"),
       held_shabbat: this.db.countOutbox("held_shabbat"),
       webhook_failures_24h: webhook.failures24h,
       last_webhook_ok_at: webhook.lastSuccessAt,
       hebcal_cache_age: this.calendar.cacheAgeMs(now),
       uptime: now - this.startedAt,
       version: this.version,
+      socket_fresh: this.frameFresh(),
       socket_connected_at: traffic.socketConnectedAt,
       last_frame_at: traffic.lastFrameAt,
       frames_since_connect: traffic.framesSinceConnect,
@@ -279,6 +292,24 @@ export class Bridge {
 
   private rememberIqTimeout(at: string): void {
     this.lastIqFailureAt = at;
+  }
+
+  /** Epoch ms of the newest decoded frame on the open socket. */
+  private frameAt(): number | undefined {
+    return this.traffic.newestFrameMs();
+  }
+
+  private frameFresh(): boolean {
+    const at = this.frameAt();
+    if (at === undefined) return false;
+    return this.clock.now() - at <= FRESH_SOCKET_MS;
+  }
+
+  /** One shared probe when a send is waiting and the newest frame is stale. */
+  private ensureFresh(): void {
+    if (this.frameFresh() || this.probeBusy) return;
+    if (this.clock.now() < this.suppressFreshProbeUntil) return;
+    this.beginProbe();
   }
 
   /** Arm the next probe. A connected event and each probe start call this. */
@@ -299,21 +330,30 @@ export class Bridge {
   private beginProbe(): void {
     this.scheduleProbe();
     if (this.probeStopped || this.client.getState() !== "connected") return;
+    if (this.probeBusy) return;
+    this.probeBusy = true;
     const epoch = this.probeEpoch;
     let settled = false;
     let sync = true;
+    const finishBusy = (): void => {
+      if (epoch === this.probeEpoch) this.probeBusy = false;
+    };
     const apply = (result: "ok" | "miss"): void => {
       if (settled || this.probeStopped || epoch !== this.probeEpoch) return;
       settled = true;
       this.cancelProbeTimeout?.();
       this.cancelProbeTimeout = undefined;
+      if (result === "ok") this.noteProbeAnswered();
       this.finishProbe(result);
+      finishBusy();
     };
     const ignoreRejection = (): void => {
       if (settled || this.probeStopped || epoch !== this.probeEpoch) return;
       settled = true;
+      finishBusy();
       this.cancelProbeTimeout?.();
       this.cancelProbeTimeout = undefined;
+      this.suppressFreshProbeUntil = this.clock.now() + FRESH_SOCKET_MS;
       this.log.warn?.({ event: "liveness_probe_rejected" });
     };
     let pending: Promise<void>;
@@ -328,7 +368,11 @@ export class Bridge {
       () => {
         if (sync) {
           settled = true;
-          if (epoch === this.probeEpoch) this.finishProbe("ok");
+          if (epoch === this.probeEpoch) {
+            this.noteProbeAnswered();
+            this.finishProbe("ok");
+          }
+          finishBusy();
           return;
         }
         apply("ok");
@@ -336,7 +380,11 @@ export class Bridge {
       () => {
         if (sync) {
           settled = true;
-          if (epoch === this.probeEpoch) this.log.warn?.({ event: "liveness_probe_rejected" });
+          finishBusy();
+          if (epoch === this.probeEpoch) {
+            this.suppressFreshProbeUntil = this.clock.now() + FRESH_SOCKET_MS;
+            this.log.warn?.({ event: "liveness_probe_rejected" });
+          }
           return;
         }
         ignoreRejection();
@@ -345,6 +393,12 @@ export class Bridge {
     sync = false;
     if (settled) return;
     this.cancelProbeTimeout = this.clock.setTimer(() => apply("miss"), LIVENESS_PROBE_TIMEOUT_MS);
+  }
+
+  /** An answered probe is a decoded frame. The outbox may leave its wait. */
+  private noteProbeAnswered(): void {
+    this.traffic.frame(this.clock.now());
+    this.outbox.noteFrame();
   }
 
   private finishProbe(result: "ok" | "miss"): void {
@@ -501,6 +555,7 @@ export class Bridge {
     this.unsubscribers.push(
       this.client.on("frame", () => {
         this.traffic.frame(this.clock.now());
+        this.outbox.noteFrame();
       }),
     );
     this.unsubscribers.push(

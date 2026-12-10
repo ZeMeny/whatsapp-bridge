@@ -212,7 +212,7 @@ describe("outbox presence failures", () => {
     }
   });
 
-  it("leaves a sendMessage failure failed and does not retry it", async () => {
+  it("retries a sendMessage failure once and then exhausts it", async () => {
     const { bridge, client, clock } = await start();
     try {
       client.failSend(() => closedSocket(428));
@@ -220,10 +220,20 @@ describe("outbox presence failures", () => {
       clock.advance(0);
       await settle();
       expect({ status: statuses(bridge), sends: client.sent.length }).toEqual({
-        status: ["failed"],
+        status: ["retrying"],
         sends: 0,
       });
-      expect(bridge.listOutbox("failed")[0]?.error).toBe("(428) Connection Closed");
+
+      clock.advance(1);
+      client.emitFrame();
+      await settle();
+      clock.advance(4_000);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        sends: client.sent.length,
+        error: bridge.listOutbox()[0]?.error,
+      }).toEqual({ status: ["failed"], sends: 0, error: "retry exhausted" });
 
       await reconnect(client, clock);
       expect(client.sent).toHaveLength(0);

@@ -21,6 +21,8 @@ export interface HealthReport {
   socket_connected_at: string | null;
   /** Last inbound frame on the current socket. Null until one arrives. */
   last_frame_at: string | null;
+  /** True when `last_frame_at` is within the freshness window. */
+  socket_fresh: boolean;
   frames_since_connect: number;
   /** `messages.upsert` events on the current socket. `notify` and `append` only. */
   upserts_since_connect: UpsertCounts;

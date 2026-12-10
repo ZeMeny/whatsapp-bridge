@@ -128,6 +128,11 @@ export interface OutboundMessage {
   quote?: OutboundQuote;
   mentions?: readonly string[];
   media?: OutboundMedia;
+  /**
+   * WhatsApp message id minted before the send.
+   * The transport uses this id, and a retry of the same row passes it again.
+   */
+  messageId?: string;
 }
 
 export interface SendResult {
@@ -171,6 +176,16 @@ export interface WhatsAppClientEvents {
    * `notify` and `append` are the types /health keeps apart.
    */
   upsert: { type: string };
+  /** A message stanza for this id was handed to the socket write. */
+  stanza: { id: string };
+  /** The stanza hook emitted an `xml send` trace. The body is not included. */
+  hookTrace: Record<string, never>;
+  /** Server ack of a message id. `error` is set when the server rejected it. */
+  ack: { id: string; error?: string };
+  /** Receipt at SERVER_ACK or above for a message id. */
+  receipt: { id: string };
+  /** fromMe upsert whose status is the server's, not the local PENDING append. */
+  serverEcho: { id: string };
 }
 
 export type Unsubscribe = () => void;
@@ -384,6 +399,12 @@ export interface WhatsAppClient {
    * and with `media_unavailable` when the transport no longer has the file.
    */
   downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia>;
+
+  /**
+   * True when this socket is watching stanza writes.
+   * A missing hook is not proof that nothing was written.
+   */
+  stanzaHookActive?(): boolean;
 
   /** Subscribe to one event. The returned function removes that listener. */
   on<K extends keyof WhatsAppClientEvents>(
