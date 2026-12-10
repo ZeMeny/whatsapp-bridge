@@ -21,7 +21,9 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestWaWebVersion,
+  generateMessageIDV2,
   jidNormalizedUser,
+  proto,
   useMultiFileAuthState,
   type AnyMessageContent,
   type AuthenticationState,
@@ -192,6 +194,8 @@ export interface AdapterSelf {
 
 export interface AdapterSendInput {
   chatId: string;
+  /** WhatsApp id minted by the outbox. Passed through as Baileys `messageId`. */
+  messageId?: string;
   text?: string;
   mentions?: readonly string[];
   replyToId?: string;
@@ -221,6 +225,14 @@ export interface AdapterSocket {
   /** Cheap IQ. Rejects when no reply is matched. Test sockets may omit it. */
   probe?(): Promise<void>;
   end(): void;
+  /** Message stanza the trace hook saw. Absent when this socket has no hook. */
+  onStanza?(listener: (id: string) => void): void;
+  /** Server ack, including one with `error`. */
+  onAck?(listener: (ack: { id: string; error?: string }) => void): void;
+  /** Receipt at SERVER_ACK or above. */
+  onReceipt?(listener: (receipt: { id: string }) => void): void;
+  /** fromMe upsert whose status is the server's. */
+  onServerEcho?(listener: (echo: { id: string }) => void): void;
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void;
   onUpsert(listener: (upsert: AdapterUpsert) => void): void;
   onCreds(listener: () => void): void;
@@ -693,6 +705,91 @@ export function createBaileysLogger(
   };
 }
 
+/**
+ * Class (a) is a hook that ran and never saw a message stanza.
+ * A hook that was not active is class (b): silence is not proof of a miss.
+ */
+/** WhatsApp message id in the `3EB0` form Baileys uses for `messageId`. */
+export function mintWaMessageId(): string {
+  return generateMessageIDV2();
+}
+
+export function classifyStanzaAttempt(
+  hookActive: boolean,
+  stanzaSeen: boolean,
+): "clear" | "handed" {
+  if (!hookActive || stanzaSeen) return "handed";
+  return "clear";
+}
+
+/** Id of a `<message>` in a Baileys `xml send` trace. Other tags, including `iq`, are ignored. */
+export function messageIdFromXmlSend(xml: string): string | undefined {
+  const open = /^<([A-Za-z0-9:-]+)\b([^>]*?)\/?>/.exec(xml.trim());
+  if (!open || open[1] !== "message") return undefined;
+  const attrs = open[2] ?? "";
+  const quoted = /\bid='([^']*)'/.exec(attrs)?.[1] ?? /\bid="([^"]*)"/.exec(attrs)?.[1];
+  if (!quoted || quoted.trim() === "") return undefined;
+  return quoted;
+}
+
+/**
+ * Logger passed to `makeWASocket`. Level is `trace` so Baileys emits `xml send`.
+ * The xml is read for a message id and then dropped. warn and error still go
+ * through {@link createBaileysLogger}, which stays at warn.
+ */
+export function createStanzaHookLogger(
+  onMessage: (id: string) => void,
+  sink: { warn(obj: Record<string, unknown>): void },
+): BaileysLogger {
+  const inner = createBaileysLogger(sink);
+  const trace = (obj: unknown, msg?: string): void => {
+    const record = isRecord(obj) ? obj : undefined;
+    const label =
+      typeof msg === "string" ? msg : record && typeof record.msg === "string" ? record.msg : "";
+    if (label !== "xml send") return;
+    const xml =
+      record && typeof record.xml === "string" ? record.xml : typeof obj === "string" ? obj : "";
+    const id = messageIdFromXmlSend(xml);
+    if (id) onMessage(id);
+  };
+  return {
+    level: "trace",
+    child(extra) {
+      const next = inner.child(extra);
+      return {
+        level: "trace",
+        child: (nested) => next.child(nested),
+        trace,
+        debug() {
+          return undefined;
+        },
+        info() {
+          return undefined;
+        },
+        warn(obj, message) {
+          next.warn(obj, message);
+        },
+        error(obj, message) {
+          next.error(obj, message);
+        },
+      };
+    },
+    trace,
+    debug() {
+      return undefined;
+    },
+    info() {
+      return undefined;
+    },
+    warn(obj, msg) {
+      inner.warn(obj, msg);
+    },
+    error(obj, msg) {
+      inner.error(obj, msg);
+    },
+  };
+}
+
 function toBaileysContent(input: AdapterSendInput): AnyMessageContent {
   const mentions = input.mentions ? [...input.mentions] : undefined;
   if (input.media) {
@@ -852,13 +949,22 @@ async function openBaileysSocket(
   cache: GroupMetadataCache<GroupMetadata> = new GroupMetadataCache<GroupMetadata>(),
   stillCurrent: () => boolean = () => true,
 ): Promise<AdapterSocket> {
-  const logger = createBaileysLogger({
-    warn(obj) {
-      if (!log) return;
-      if (log.warn) log.warn(obj);
-      else log.info(obj);
+  const stanzaListeners = new Set<(id: string) => void>();
+  const ackListeners = new Set<(ack: { id: string; error?: string }) => void>();
+  const receiptListeners = new Set<(receipt: { id: string }) => void>();
+  const echoListeners = new Set<(echo: { id: string }) => void>();
+  const logger = createStanzaHookLogger(
+    (id) => {
+      for (const listener of stanzaListeners) listener(id);
     },
-  });
+    {
+      warn(obj) {
+        if (!log) return;
+        if (log.warn) log.warn(obj);
+        else log.info(obj);
+      },
+    },
+  );
   let bound: ReturnType<typeof bindGroupCache<GroupMetadata>> = {
     cachedGroupMetadata: () => Promise.reject(new Error("group metadata is not ready")),
     listGroups: () => Promise.resolve([]),
@@ -900,14 +1006,38 @@ async function openBaileysSocket(
     if (!stillCurrent()) return;
     cache.applyParticipants(update.id, update.action, update.participants);
   });
+  const serverAck = proto.WebMessageInfo.Status.SERVER_ACK ?? 2;
+  const pendingStatus = proto.WebMessageInfo.Status.PENDING ?? 1;
+  sock.ws?.on("CB:ack,class:message", (node) => {
+    const attrs = node.attrs;
+    const id = typeof attrs.id === "string" ? attrs.id : "";
+    if (id === "") return;
+    const error = attrs.error;
+    const ack = error === undefined || error === "" ? { id } : { id, error: String(error) };
+    for (const listener of ackListeners) listener(ack);
+  });
+  sock.ev.on("messages.update", (updates) => {
+    for (const update of updates) {
+      const id = update.key.id ?? "";
+      const status = update.update.status;
+      if (id === "" || typeof status !== "number" || status < serverAck) continue;
+      for (const listener of receiptListeners) listener({ id });
+    }
+  });
+  sock.ev.on("message-receipt.update", (updates) => {
+    for (const update of updates) {
+      const id = update.key.id ?? "";
+      if (id === "") continue;
+      for (const listener of receiptListeners) listener({ id });
+    }
+  });
   return {
     async sendMessage(input) {
       const quoted = baileysQuotedMessage(input);
-      const sent = await sock.sendMessage(
-        input.chatId,
-        toBaileysContent(input),
-        quoted ? { quoted } : undefined,
-      );
+      const sent = await sock.sendMessage(input.chatId, toBaileysContent(input), {
+        ...(quoted ? { quoted } : {}),
+        ...(input.messageId ? { messageId: input.messageId } : {}),
+      });
       const id = sent?.key?.id;
       if (!id) throw new TransportError("invalid_message", "WhatsApp did not return a message id");
       return { id };
@@ -956,12 +1086,37 @@ async function openBaileysSocket(
     },
     onUpsert(listener) {
       sock.ev.on("messages.upsert", (upsert) => {
+        for (const message of upsert.messages) {
+          const id = message.key.id ?? "";
+          const status = message.status;
+          if (
+            message.key.fromMe === true &&
+            id !== "" &&
+            typeof status === "number" &&
+            status !== pendingStatus &&
+            status >= serverAck
+          ) {
+            for (const echo of echoListeners) echo({ id });
+          }
+        }
         listener({
           type: upsert.type,
           requestId: upsert.requestId,
           messages: upsert.messages as AdapterMessage[],
         });
       });
+    },
+    onStanza(listener) {
+      stanzaListeners.add(listener);
+    },
+    onAck(listener) {
+      ackListeners.add(listener);
+    },
+    onReceipt(listener) {
+      receiptListeners.add(listener);
+    },
+    onServerEcho(listener) {
+      echoListeners.add(listener);
     },
     onFrame(listener) {
       // `onMessageReceived` emits `frame` once per decoded inbound frame.
@@ -1046,7 +1201,13 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     qr: new Set(),
     frame: new Set(),
     upsert: new Set(),
+    stanza: new Set(),
+    ack: new Set(),
+    receipt: new Set(),
+    serverEcho: new Set(),
   };
+  /** The attached socket installed a stanza hook. */
+  private hookActive = false;
   private readonly accountListeners = new Set<(notice: AccountNotice) => void>();
 
   constructor(private readonly options: BaileysClientOptions) {
@@ -1218,6 +1379,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     assertOutboundMessage(message);
     this.requireConnected();
     const input: AdapterSendInput = { chatId: message.chatId };
+    if (message.messageId !== undefined) input.messageId = message.messageId;
     if (message.text !== undefined) input.text = message.text;
     if (message.replyToId !== undefined) input.replyToId = message.replyToId;
     if (message.replyFromMe) input.replyFromMe = true;
@@ -1317,6 +1479,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     if (mapped?.media?.filename) downloaded.filename = mapped.media.filename;
     assertDownloadedMedia(downloaded);
     return downloaded;
+  }
+
+  stanzaHookActive(): boolean {
+    return this.hookActive;
   }
 
   on<K extends keyof WhatsAppClientEvents>(
@@ -1510,6 +1676,23 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     socket.onFrame?.(() => {
       if (this.socket !== socket) return;
       this.noteFrame();
+    });
+    this.hookActive = typeof socket.onStanza === "function";
+    socket.onStanza?.((id) => {
+      if (this.socket !== socket) return;
+      this.emit("stanza", { id });
+    });
+    socket.onAck?.((ack) => {
+      if (this.socket !== socket) return;
+      this.emit("ack", ack);
+    });
+    socket.onReceipt?.((receipt) => {
+      if (this.socket !== socket) return;
+      this.emit("receipt", receipt);
+    });
+    socket.onServerEcho?.((echo) => {
+      if (this.socket !== socket) return;
+      this.emit("serverEcho", echo);
     });
     socket.onCreds(() => {
       if (this.socket !== socket) return;

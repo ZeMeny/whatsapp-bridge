@@ -65,7 +65,8 @@ describe("outbound fromMe storage", () => {
       clock.advance(0);
       await settle();
       expect(client.sent).toHaveLength(1);
-      const returnedId = "fake-1";
+      const returnedId = client.sent[0]?.messageId ?? "";
+      expect(returnedId.startsWith("3EB0")).toBe(true);
 
       clock.advance(90_000);
       await settle();
@@ -166,6 +167,8 @@ class EchoSocket implements AdapterSocket {
   async sendMessage(): Promise<{ id: string }> {
     return { id: "out-1" };
   }
+
+  async probe(): Promise<void> {}
 
   async sendPresence(): Promise<void> {}
 

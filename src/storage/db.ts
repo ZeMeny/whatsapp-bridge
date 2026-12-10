@@ -72,6 +72,10 @@ export class BridgeDb {
     this.migrate();
     this.ensureColumn("messages", "delivered", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("outbox", "attempts", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("outbox", "wa_message_id", "TEXT");
+    this.ensureColumn("outbox", "stanza_state", "TEXT");
+    this.ensureColumn("outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("outbox", "retry_deadline", "TEXT");
   }
 
   static async open(dataDir: string): Promise<BridgeDb> {
@@ -315,14 +319,28 @@ export class BridgeDb {
 
   updateOutbox(
     id: string,
-    patch: Partial<Pick<OutboxRow, "status" | "notBefore" | "sentAt" | "error" | "attempts">>,
+    patch: Partial<
+      Pick<
+        OutboxRow,
+        | "status"
+        | "notBefore"
+        | "sentAt"
+        | "error"
+        | "attempts"
+        | "waMessageId"
+        | "stanzaState"
+        | "retryCount"
+        | "retryDeadline"
+      >
+    >,
   ): void {
     const current = this.getOutbox(id);
     if (!current) return;
     const next = { ...current, ...patch };
     this.db
       .prepare(
-        "UPDATE outbox SET status = ?, not_before = ?, sent_at = ?, error = ?, attempts = ? WHERE id = ?",
+        `UPDATE outbox SET status = ?, not_before = ?, sent_at = ?, error = ?, attempts = ?,
+         wa_message_id = ?, stanza_state = ?, retry_count = ?, retry_deadline = ? WHERE id = ?`,
       )
       .run(
         next.status,
@@ -330,6 +348,10 @@ export class BridgeDb {
         next.sentAt ?? null,
         next.error ?? null,
         next.attempts ?? 0,
+        next.waMessageId ?? null,
+        next.stanzaState ?? null,
+        next.retryCount ?? 0,
+        next.retryDeadline ?? null,
         id,
       );
   }
@@ -465,7 +487,11 @@ export class BridgeDb {
         not_before TEXT,
         sent_at TEXT,
         error TEXT,
-        attempts INTEGER NOT NULL DEFAULT 0
+        attempts INTEGER NOT NULL DEFAULT 0,
+        wa_message_id TEXT,
+        stanza_state TEXT,
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        retry_deadline TEXT
       );
     `);
   }
@@ -479,7 +505,11 @@ export interface WebhookHealthRow {
   failures: number[];
 }
 
-export type OutboxStatus = "queued" | "held_shabbat" | "sending" | "sent" | "failed" | "cancelled";
+export type OutboxStatus =
+  "queued" | "held_shabbat" | "sending" | "retrying" | "sent" | "failed" | "cancelled";
+
+/** `clear` means no message stanza was written. `handed` means one may have been. */
+export type StanzaState = "clear" | "handed";
 
 export interface OutboxRow {
   id: string;
@@ -496,6 +526,14 @@ export interface OutboxRow {
   error?: string;
   /** Transient tries before sendMessage. Stored so a restart does not start the pair over. */
   attempts?: number;
+  /** WhatsApp message id minted for this row. A retry sends this same id. */
+  waMessageId?: string;
+  /** Set once the attempt can be classed. Null until then. */
+  stanzaState?: StanzaState;
+  /** Automatic same-id retries. This is not `attempts`. */
+  retryCount?: number;
+  /** Absolute time when a `retrying` row expires, before quiet-window pauses. */
+  retryDeadline?: string;
 }
 
 interface OutboxSql {
@@ -512,6 +550,10 @@ interface OutboxSql {
   sent_at: string | null;
   error: string | null;
   attempts: number | null;
+  wa_message_id: string | null;
+  stanza_state: string | null;
+  retry_count: number | null;
+  retry_deadline: string | null;
 }
 
 function json(value: unknown): string | null {
@@ -569,5 +611,11 @@ function mapOutbox(row: OutboxSql): OutboxRow {
   if (row.sent_at !== null) item.sentAt = row.sent_at;
   if (row.error !== null) item.error = row.error;
   if (row.attempts) item.attempts = row.attempts;
+  if (row.wa_message_id) item.waMessageId = row.wa_message_id;
+  if (row.stanza_state === "clear" || row.stanza_state === "handed") {
+    item.stanzaState = row.stanza_state;
+  }
+  if (typeof row.retry_count === "number") item.retryCount = row.retry_count;
+  if (row.retry_deadline) item.retryDeadline = row.retry_deadline;
   return item;
 }

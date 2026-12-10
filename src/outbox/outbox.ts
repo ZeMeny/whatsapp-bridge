@@ -16,6 +16,7 @@ import {
   failureReason,
   isTransientConnectionFailure,
 } from "../sessions/failure-reason.js";
+import { mintWaMessageId } from "../sessions/baileys.js";
 import type { HebcalCalendar } from "../shabbat/hebcal.js";
 import { BridgeDb, type OutboxRow, type OutboxStatus, type StoredMessage } from "../storage/db.js";
 
@@ -42,6 +43,11 @@ export const RECONNECT_BACKOFF_MS = 1_000;
 export const RECONNECT_DEADLINE_MS = 60_000;
 /** Used when config omits `outbox.send_timeout_ms`. Shorter than Baileys' 60s query timeout. */
 export const DEFAULT_SEND_TIMEOUT_MS = 30_000;
+/**
+ * A `retrying` row has this long, outside the quiet window, to finish one retry.
+ * A send that is still in flight this long after the send timer is `retry wait expired`.
+ */
+export const RETRY_WAIT_MS = 3 * 60 * 1000;
 
 class SendDeferred extends Error {
   constructor(readonly cause: unknown) {
@@ -74,8 +80,23 @@ export class Outbox {
   /** Rows that must see a connected event, or the fallback deadline, before another attempt. */
   private readonly awaitingReconnect = new Set<string>();
   private readonly deadlines = new Map<string, number>();
-  /** Sends whose timeout or exit already won. A later result must not change the row. */
+  /** Exit won. A later result must not change the row. */
   private readonly sendAbandoned = new Set<string>();
+  /** Error ack, exit, or restart. A later resolve stays failed. */
+  private readonly sealed = new Set<string>();
+  /** The 30s timer fired and the first promise is still the in-flight attempt. */
+  private readonly timedOut = new Set<string>();
+  /** WhatsApp ids whose message stanza the hook has seen. */
+  private readonly seenStanza = new Set<string>();
+  /** WhatsApp ids with a clean ack, a receipt, or a server echo. */
+  private readonly delivered = new Set<string>();
+  /** WhatsApp ids whose ack carried `error`. */
+  private readonly errorAck = new Set<string>();
+  /** Frame must be strictly newer than this instant before a retry send. */
+  private readonly retryFrameAfter = new Map<string, number>();
+  /** When a still-pending `sending` row becomes `retry wait expired`. */
+  private readonly capAt = new Map<string, number>();
+  private readonly capTimer = new Map<string, () => void>();
   /** Chats with a send call that has not settled, including one already marked failed. */
   private readonly inflightChats = new Set<string>();
   /** Server of the JID handed to the socket, keyed by outbox id. */
@@ -93,6 +114,12 @@ export class Outbox {
       onFailed?: (row: { id: string; chatId: string }) => void;
       /** A pre-sendNode timeout. The bridge records it on /health. */
       onIqTimeout?: () => void;
+      /** Epoch ms of the newest decoded frame, if this socket has one. */
+      lastFrameAt?: () => number | undefined;
+      /** Ask the bridge to probe when the newest frame is older than the window. */
+      ensureFresh?: () => void;
+      /** How long a decoded frame keeps the socket fresh. */
+      freshMs?: number;
       logger?: {
         info?: (obj: Record<string, unknown>) => void;
         warn?: (obj: Record<string, unknown>) => void;
@@ -102,6 +129,24 @@ export class Outbox {
     this.options.client.on("connection", (update) => {
       if (update.state === "connected") this.releaseReconnectWait();
     });
+    this.options.client.on("stanza", (event) => {
+      this.observeStanza(event.id);
+    });
+    this.options.client.on("ack", (event) => {
+      if (event.error) this.onErrorAck(event.id, event.error);
+      else this.onDelivered(event.id);
+    });
+    this.options.client.on("receipt", (event) => {
+      this.onDelivered(event.id);
+    });
+    this.options.client.on("serverEcho", (event) => {
+      this.onDelivered(event.id);
+    });
+  }
+
+  /** A decoded frame arrived. A row waiting on a fresh socket may send. */
+  noteFrame(): void {
+    this.poke();
   }
 
   /**
@@ -110,6 +155,7 @@ export class Outbox {
    */
   prepareForExit(): void {
     for (const row of this.options.db.listOutbox("sending")) {
+      this.sealed.add(row.id);
       this.sendAbandoned.add(row.id);
       this.fail(row, new Error("interrupted by exit"));
     }
@@ -121,6 +167,10 @@ export class Outbox {
    */
   resume(): void {
     for (const row of this.options.db.listOutbox("sending")) {
+      if (row.stanzaState === "clear" && row.waMessageId && (row.retryCount ?? 0) < 1) {
+        this.enterRetrying(row, "pre_stanza");
+        continue;
+      }
       this.fail(row, new Error("interrupted by restart"));
     }
     const quiet = this.options.calendar.stateAt(this.options.clock.now());
@@ -129,7 +179,12 @@ export class Outbox {
       return;
     }
     this.promoteHeld();
-    if (this.options.db.listOutbox("queued").length > 0) this.arm(0);
+    if (
+      this.options.db.listOutbox("queued").length > 0 ||
+      this.options.db.listOutbox("retrying").length > 0
+    ) {
+      this.arm(0);
+    }
   }
 
   enqueue(input: {
@@ -194,66 +249,89 @@ export class Outbox {
     }
     this.promoteHeld();
     this.releaseExpiredWaits(now);
-    const queued = this.options.db.listOutbox("queued");
-    const next = this.chooseRow(queued, now);
+    this.expireRetries(now);
+    this.expireCaps(now);
+    if (this.wantsFresh(now)) this.options.ensureFresh?.();
+    const next = this.chooseRow(now);
     if (!next) {
       this.armWake(now);
       return;
     }
     const wait = this.delayUntilAllowed();
     if (wait > 0) {
-      this.arm(Math.min(wait, this.soonestDeadline(now)));
+      this.arm(Math.min(wait, this.soonestDeadline(now), this.soonestRetry(now)));
       return;
     }
+    const retrying = next.status === "retrying";
     const sentAt = new Date(now).toISOString();
     this.sentAt.push(now);
     this.sentAt = this.sentAt.filter((at) => now - at < 60_000);
-    this.options.db.updateOutbox(next.id, { status: "sending", sentAt });
-    this.inflightChats.add(next.chatId);
-    if (this.options.db.listOutbox("queued").length > 0) {
-      this.arm(Math.min(this.delayUntilAllowed(), this.soonestDeadline(now)));
+    this.options.db.updateOutbox(next.id, {
+      status: "sending",
+      sentAt,
+      ...(retrying ? { retryCount: (next.retryCount ?? 0) + 1 } : {}),
+    });
+    const started = this.rememberId({ ...next, status: "sending", sentAt });
+    this.inflightChats.add(started.chatId);
+    if (this.options.db.listOutbox("queued").length > 0 || this.wantsFresh(now)) {
+      this.arm(
+        Math.min(this.delayUntilAllowed(), this.soonestDeadline(now), this.soonestRetry(now)),
+      );
     }
-    const cancelTimeout = this.armSendTimeout(next);
+    const cancelTimeout = this.armSendTimeout(started);
     try {
-      const destination = await this.destinationFor(next.chatId);
-      this.noteServer(next, destination);
-      this.logSend("outbox_send_start", next);
-      const sent = await this.sendRow(next, destination);
+      const destination = await this.destinationFor(started.chatId);
+      this.noteServer(started, destination);
+      this.logSend("outbox_send_start", started);
+      const sent = await this.sendRow(started, destination);
       cancelTimeout();
-      if (this.sendAbandoned.has(next.id)) {
-        this.forgetSend(next.id);
+      this.clearCap(started.id);
+      if (this.sendAbandoned.has(started.id) || this.sealed.has(started.id)) {
+        this.forgetSend(started.id);
         return;
       }
-      const current = this.options.db.getOutbox(next.id);
-      if (!current || current.status !== "sending") {
-        this.forgetSend(next.id);
+      const current = this.options.db.getOutbox(started.id);
+      if (!current || current.status === "cancelled") {
+        this.forgetSend(started.id);
         return;
       }
-      this.storeOutbound(next, sent);
-      this.options.db.updateOutbox(next.id, { status: "sent", attempts: 0 });
-      this.logSend("outbox_sent", next);
-      this.forgetSend(next.id);
-      await this.pauseAfter(next, sent.chatId);
+      if (current.status === "failed" && this.terminalError(current.error)) {
+        this.forgetSend(started.id);
+        return;
+      }
+      this.markSent(current, sent);
+      this.forgetSend(started.id);
+      await this.pauseAfter(started, sent.chatId);
     } catch (error) {
       cancelTimeout();
-      if (this.sendAbandoned.has(next.id) || error instanceof SendAbandoned) {
-        this.forgetSend(next.id);
+      this.clearCap(started.id);
+      if (
+        this.sendAbandoned.has(started.id) ||
+        this.sealed.has(started.id) ||
+        error instanceof SendAbandoned
+      ) {
+        this.forgetSend(started.id);
         return;
       }
-      const current = this.options.db.getOutbox(next.id);
-      if (!current || current.status !== "sending") {
-        this.forgetSend(next.id);
+      const current = this.options.db.getOutbox(started.id);
+      if (
+        !current ||
+        current.status === "cancelled" ||
+        current.status === "sent" ||
+        current.status === "failed"
+      ) {
+        this.forgetSend(started.id);
         return;
       }
       if (error instanceof SendDeferred) {
-        this.forgetSend(next.id);
+        this.forgetSend(started.id);
         this.deferUntilReconnect(current, error.cause);
         return;
       }
-      this.fail(current, error);
-      this.forgetSend(next.id);
+      this.classifyFailure(current);
+      this.forgetSend(started.id);
     } finally {
-      this.inflightChats.delete(next.chatId);
+      this.inflightChats.delete(started.chatId);
       this.poke();
     }
   }
@@ -264,12 +342,19 @@ export class Outbox {
    */
   private poke(): void {
     const now = this.options.clock.now();
-    const next = this.chooseRow(this.options.db.listOutbox("queued"), now);
+    this.expireRetries(now);
+    this.expireCaps(now);
+    if (this.wantsFresh(now)) this.options.ensureFresh?.();
+    const next = this.chooseRow(now);
     if (!next) {
       this.armWake(now);
       return;
     }
-    const wait = Math.min(this.delayUntilAllowed(), this.soonestDeadline(now));
+    const wait = Math.min(
+      this.delayUntilAllowed(),
+      this.soonestDeadline(now),
+      this.soonestRetry(now),
+    );
     if (wait > 0) {
       this.arm(wait);
       return;
@@ -280,32 +365,52 @@ export class Outbox {
   }
 
   /**
-   * Oldest queued row in each chat, by creation time.
-   * A chat whose oldest row is waiting or not yet due contributes nothing.
+   * The head of each chat that is due and on a fresh socket.
+   * A `retrying` row is that head, ahead of newer `queued` rows.
    * Among the chats that are ready, the earliest notBefore (or creation time) goes first.
    */
-  private chooseRow(queued: OutboxRow[], now: number): OutboxRow | undefined {
+  private chooseRow(now: number): OutboxRow | undefined {
+    const ready = this.dueHeads(now).filter((head) => this.freshFor(head, now));
+    ready.sort((a, b) => (a.notBefore ?? a.createdAt).localeCompare(b.notBefore ?? b.createdAt));
+    return ready[0];
+  }
+
+  /** Due heads that are not waiting on a fresh frame. */
+  private wantsFresh(now: number): boolean {
+    return this.dueHeads(now).some((head) => !this.freshFor(head, now));
+  }
+
+  private dueHeads(now: number): OutboxRow[] {
     const busy = new Set(this.options.db.listOutbox("sending").map((row) => row.chatId));
     const ready: OutboxRow[] = [];
-    for (const head of this.heads(queued)) {
+    for (const head of this.chatHeads()) {
       if (busy.has(head.chatId) || this.inflightChats.has(head.chatId)) continue;
       if (this.awaitingReconnect.has(head.id)) continue;
       const due = head.notBefore ? Date.parse(head.notBefore) : now;
       if (due > now) continue;
       ready.push(head);
     }
-    ready.sort((a, b) => (a.notBefore ?? a.createdAt).localeCompare(b.notBefore ?? b.createdAt));
-    return ready[0];
+    return ready;
   }
 
-  private heads(queued: OutboxRow[]): OutboxRow[] {
+  /** `retrying` wins. Otherwise the oldest row in the chat, insertion order on a tie. */
+  private chatHeads(): OutboxRow[] {
+    const rows = [
+      ...this.options.db.listOutbox("retrying"),
+      ...this.options.db.listOutbox("queued"),
+    ];
     const byChat = new Map<string, OutboxRow>();
-    for (const row of queued) {
+    for (const row of rows) {
       const current = byChat.get(row.chatId);
-      // Equal timestamps keep the first row in queue order, which is insertion order.
-      if (!current || row.createdAt < current.createdAt) byChat.set(row.chatId, row);
+      if (!current || this.outranks(row, current)) byChat.set(row.chatId, row);
     }
     return [...byChat.values()];
+  }
+
+  private outranks(row: OutboxRow, current: OutboxRow): boolean {
+    if (row.status === "retrying" && current.status !== "retrying") return true;
+    if (row.status !== "retrying" && current.status === "retrying") return false;
+    return row.createdAt < current.createdAt;
   }
 
   private releaseExpiredWaits(now: number): void {
@@ -327,15 +432,15 @@ export class Outbox {
     return wait;
   }
 
-  /** Arm the soonest future notBefore or reconnect deadline. A due row is left for tick. */
+  /** Arm the soonest future notBefore, reconnect, retry expiry, or freshness wait. */
   private armWake(now: number): void {
-    const queued = this.options.db.listOutbox("queued");
     let delay: number | undefined;
     const consider = (at: number): void => {
       const wait = Math.max(0, at - now);
       if (delay === undefined || wait < delay) delay = wait;
     };
-    for (const head of this.heads(queued)) {
+    for (const head of this.chatHeads()) {
+      if (this.inflightChats.has(head.chatId)) continue;
       if (this.awaitingReconnect.has(head.id)) {
         const deadline = this.deadlines.get(head.id);
         if (deadline !== undefined) consider(deadline);
@@ -343,7 +448,10 @@ export class Outbox {
       }
       const due = head.notBefore ? Date.parse(head.notBefore) : now;
       if (due > now) consider(due);
+      if (head.status === "retrying") consider(this.retryWakeAt(head, now));
+      if (!this.freshFor(head, now)) consider(now + this.freshWindow() + 1);
     }
+    for (const at of this.capAt.values()) consider(at);
     if (delay !== undefined) this.arm(delay);
   }
 
@@ -383,21 +491,31 @@ export class Outbox {
 
   /** Send again if a chat is ready, otherwise wait for the next notBefore or deadline. */
   private wake(now: number): void {
-    const queued = this.options.db.listOutbox("queued");
-    if (this.chooseRow(queued, now)) {
-      this.arm(Math.min(this.delayUntilAllowed(), this.soonestDeadline(now)));
+    if (this.chooseRow(now)) {
+      this.arm(
+        Math.min(this.delayUntilAllowed(), this.soonestDeadline(now), this.soonestRetry(now)),
+      );
       return;
     }
     this.armWake(now);
   }
 
   private fail(row: OutboxRow, error: unknown): void {
+    const current = this.options.db.getOutbox(row.id);
+    if (!current) return;
+    if (
+      current.status === "failed" ||
+      current.status === "sent" ||
+      current.status === "cancelled"
+    ) {
+      return;
+    }
     const reason = failureReason(error, "send failed", [row.text]);
     this.options.db.updateOutbox(row.id, {
       status: "failed",
       error: reason,
     });
-    this.logSend("outbox_failed", row, reason);
+    this.logSend("outbox_failed", current, reason);
     this.options.onFailed?.({ id: row.id, chatId: row.chatId });
   }
 
@@ -406,9 +524,9 @@ export class Outbox {
   }
 
   /**
-   * Fail the row if `send` is still in flight when the clock passes the deadline.
    * The timer is armed on a microtask so a clock jump that starts the send does not
    * expire it before the send promise can settle. A later `advance` still fires it.
+   * The first attempt stays `sending`. A second attempt is `retry exhausted`.
    */
   private armSendTimeout(row: OutboxRow): () => void {
     let fired = false;
@@ -418,11 +536,7 @@ export class Outbox {
       if (finished || fired) return;
       cancelTimer = this.options.clock.setTimer(() => {
         fired = true;
-        this.sendAbandoned.add(row.id);
-        const current = this.options.db.getOutbox(row.id);
-        if (!current || current.status !== "sending") return;
-        this.options.onIqTimeout?.();
-        this.fail(current, new Error("send timed out"));
+        this.onSendTimeout(row.id);
       }, this.sendTimeoutMs());
     });
     return () => {
@@ -430,6 +544,249 @@ export class Outbox {
       if (fired) return;
       cancelTimer?.();
     };
+  }
+
+  private onSendTimeout(id: string): void {
+    const current = this.options.db.getOutbox(id);
+    if (!current || current.status !== "sending") return;
+    this.options.onIqTimeout?.();
+    if ((current.retryCount ?? 0) >= 1) {
+      this.fail(current, new Error("retry exhausted"));
+      return;
+    }
+    this.timedOut.add(id);
+    if (this.stanzaClass(current) === "clear" && current.waMessageId) {
+      this.options.db.updateOutbox(id, { stanzaState: "clear" });
+    }
+    const at = this.options.clock.now() + RETRY_WAIT_MS;
+    this.capAt.set(id, at);
+    this.capTimer.get(id)?.();
+    this.capTimer.set(
+      id,
+      this.options.clock.setTimer(() => {
+        this.expireCaps(this.options.clock.now());
+      }, RETRY_WAIT_MS),
+    );
+  }
+
+  private clearCap(id: string): void {
+    this.capAt.delete(id);
+    this.capTimer.get(id)?.();
+    this.capTimer.delete(id);
+    this.timedOut.delete(id);
+  }
+
+  private expireCaps(now: number): void {
+    for (const [id, at] of [...this.capAt]) {
+      if (at > now) continue;
+      this.capAt.delete(id);
+      this.capTimer.get(id)?.();
+      this.capTimer.delete(id);
+      const row = this.options.db.getOutbox(id);
+      if (!row || row.status !== "sending" || !this.timedOut.has(id)) continue;
+      this.fail(row, new Error("retry wait expired"));
+    }
+  }
+
+  private expireRetries(now: number): void {
+    for (const row of this.options.db.listOutbox("retrying")) {
+      if (this.retryExpired(row, now)) this.fail(row, new Error("retry wait expired"));
+    }
+  }
+
+  private soonestRetry(now: number): number {
+    let wait = Number.POSITIVE_INFINITY;
+    for (const row of this.options.db.listOutbox("retrying")) {
+      wait = Math.min(wait, Math.max(0, this.retryWakeAt(row, now) - now));
+    }
+    for (const at of this.capAt.values()) wait = Math.min(wait, Math.max(0, at - now));
+    return wait;
+  }
+
+  /** Outside-time expiry. Quiet stretches between the start and `now` do not count. */
+  private retryExpired(row: OutboxRow, now: number): boolean {
+    return this.retryWakeAt(row, now) <= now;
+  }
+
+  private retryWakeAt(row: OutboxRow, now: number): number {
+    const deadline = row.retryDeadline ? Date.parse(row.retryDeadline) : now + RETRY_WAIT_MS;
+    const entered = deadline - RETRY_WAIT_MS;
+    const used = now - entered - this.quietMillis(entered, now);
+    const left = RETRY_WAIT_MS - used;
+    if (left <= 0) return now;
+    const quiet = this.options.calendar.stateAt(now);
+    if (quiet.active && quiet.endsAt) return Date.parse(quiet.endsAt) + left;
+    const start = this.nextQuietStart(now, now + left);
+    if (start !== undefined) {
+      const window = this.options.calendar.stateAt(start);
+      if (window.endsAt) return Date.parse(window.endsAt) + (left - (start - now));
+    }
+    return now + left;
+  }
+
+  /** Milliseconds inside a quiet window on `[from, to)`. */
+  private quietMillis(from: number, to: number): number {
+    if (to <= from) return 0;
+    let total = 0;
+    let cursor = from;
+    for (let guard = 0; guard < 8 && cursor < to; guard += 1) {
+      const state = this.options.calendar.stateAt(cursor);
+      if (state.active) {
+        if (!state.endsAt) break;
+        const end = Math.min(Date.parse(state.endsAt), to);
+        if (end > cursor) total += end - cursor;
+        cursor = Math.max(end, cursor + 1);
+        continue;
+      }
+      const start = this.nextQuietStart(cursor, to);
+      if (start === undefined || start >= to) break;
+      cursor = start;
+    }
+    return total;
+  }
+
+  /** First quiet instant in `[from, to)`, or undefined when the stretch stays open. */
+  private nextQuietStart(from: number, to: number): number | undefined {
+    if (from >= to) return undefined;
+    if (this.options.calendar.stateAt(from).active) return from;
+    const hour = 60 * 60 * 1000;
+    let cursor = from;
+    while (cursor < to) {
+      const next = Math.min(to, cursor + hour);
+      const probeAt = Math.min(to - 1, next - 1);
+      if (probeAt > cursor && this.options.calendar.stateAt(probeAt).active) {
+        let lo = cursor;
+        let hi = probeAt;
+        while (hi - lo > 1000) {
+          const mid = lo + Math.floor((hi - lo) / 2);
+          if (this.options.calendar.stateAt(mid).active) hi = mid;
+          else lo = mid;
+        }
+        return hi;
+      }
+      cursor = next;
+    }
+    return undefined;
+  }
+
+  private freshWindow(): number {
+    return this.options.freshMs ?? 15_000;
+  }
+
+  private freshFor(row: OutboxRow, now: number): boolean {
+    const at = this.options.lastFrameAt?.();
+    if (at === undefined) return false;
+    if (now - at > this.freshWindow()) return false;
+    if (row.status === "retrying") {
+      const after = this.retryFrameAfter.get(row.id);
+      if (after !== undefined && !(at > after)) return false;
+    }
+    return true;
+  }
+
+  private rememberId(row: OutboxRow): OutboxRow {
+    if (row.waMessageId) return row;
+    const waMessageId = mintWaMessageId();
+    this.options.db.updateOutbox(row.id, { waMessageId });
+    return { ...row, waMessageId };
+  }
+
+  private stanzaClass(row: OutboxRow): "clear" | "handed" {
+    const active = this.options.client.stanzaHookActive?.() ?? false;
+    const seen = row.waMessageId ? this.seenStanza.has(row.waMessageId) : false;
+    if (!active || seen || row.stanzaState === "handed") return "handed";
+    return "clear";
+  }
+
+  private classifyFailure(row: OutboxRow): void {
+    if (this.sealed.has(row.id)) return;
+    const current = this.options.db.getOutbox(row.id) ?? row;
+    if (
+      current.status === "sent" ||
+      current.status === "cancelled" ||
+      current.status === "failed"
+    ) {
+      return;
+    }
+    const waId = current.waMessageId ?? "";
+    if (waId !== "" && (this.delivered.has(waId) || this.errorAck.has(waId))) {
+      if (this.delivered.has(waId)) this.markSent(current, { id: waId, chatId: current.chatId });
+      return;
+    }
+    if ((current.retryCount ?? 0) >= 1) {
+      this.fail(current, new Error("retry exhausted"));
+      return;
+    }
+    const reason = this.stanzaClass(current) === "clear" ? "pre_stanza" : "unproven_delivery";
+    this.enterRetrying(current, reason);
+  }
+
+  private enterRetrying(row: OutboxRow, reason: "pre_stanza" | "unproven_delivery"): void {
+    const now = this.options.clock.now();
+    this.retryFrameAfter.set(row.id, now);
+    this.options.db.updateOutbox(row.id, {
+      status: "retrying",
+      retryDeadline: new Date(now + RETRY_WAIT_MS).toISOString(),
+      stanzaState: reason === "pre_stanza" ? "clear" : "handed",
+      error: undefined,
+    });
+    const server = this.sendServer.get(row.id) ?? jidServer(row.chatId);
+    this.options.logger?.info?.({
+      event: "outbox_retry",
+      id: row.id,
+      server,
+      wa_id: row.waMessageId,
+      reason,
+    });
+  }
+
+  private markSent(row: OutboxRow, sent: { id: string; chatId: string }): void {
+    if (this.sealed.has(row.id)) return;
+    const current = this.options.db.getOutbox(row.id);
+    if (!current || current.status === "cancelled" || current.status === "sent") return;
+    if (current.status === "failed" && this.terminalError(current.error)) return;
+    this.clearCap(row.id);
+    this.storeOutbound(row, sent);
+    this.options.db.updateOutbox(row.id, { status: "sent", attempts: 0, error: undefined });
+    this.logSend("outbox_sent", current);
+    this.retryFrameAfter.delete(row.id);
+  }
+
+  private terminalError(error: string | undefined): boolean {
+    return error === "interrupted by exit" || error === "interrupted by restart";
+  }
+
+  private observeStanza(id: string): void {
+    if (id.trim() === "") return;
+    this.seenStanza.add(id);
+    const row = this.rowByWaId(id);
+    if (!row || row.stanzaState === "handed") return;
+    if (row.status === "sending" || row.status === "retrying") {
+      this.options.db.updateOutbox(row.id, { stanzaState: "handed" });
+    }
+  }
+
+  private onErrorAck(waId: string, code: string): void {
+    const row = this.rowByWaId(waId);
+    if (!row || row.status === "sent" || row.status === "cancelled" || row.status === "failed")
+      return;
+    this.errorAck.add(waId);
+    this.sealed.add(row.id);
+    this.fail(row, new Error(`ack error ${code}`));
+  }
+
+  private onDelivered(waId: string): void {
+    if (waId.trim() === "" || this.errorAck.has(waId)) return;
+    this.delivered.add(waId);
+    const row = this.rowByWaId(waId);
+    if (!row || this.sealed.has(row.id)) return;
+    if (row.status !== "sending" && row.status !== "retrying" && row.status !== "failed") return;
+    if (row.status === "failed" && this.terminalError(row.error)) return;
+    this.markSent(row, { id: waId, chatId: row.chatId });
+  }
+
+  private rowByWaId(waId: string): OutboxRow | undefined {
+    return this.options.db.listOutbox().find((row) => row.waMessageId === waId);
   }
 
   /**
@@ -639,6 +996,7 @@ function outboundPayload(
     mentions: row.mentions,
     media,
   };
+  if (row.waMessageId) message.messageId = row.waMessageId;
   if (stored) message.quote = outboundQuote(stored);
   return message;
 }

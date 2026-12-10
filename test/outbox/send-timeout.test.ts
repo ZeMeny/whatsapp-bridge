@@ -1,15 +1,17 @@
 /**
  * Outbox send timeout, late result, restart, and logs (issue 21).
- * A never-resolving `send()` must become `failed` when the clock passes
- * `outbox.send_timeout_ms`, with no retry. A result that arrives after that
- * must not send again or change the status. `resume()` must not send a row
- * that already entered `send()`. Logs for start, sent, and failure must not
- * carry a JID or a body. These cases fail until that behavior exists.
+ * A never-resolving `send()` stays `sending` when the timer fires, then
+ * `failed` with `retry wait expired` if it is still pending 3 minutes later.
+ * A success after that marks the row `sent` and does not send again.
+ * A rejection after that leaves it `failed`. `resume()` does not send a row
+ * that already entered `send()` without a stored class. Logs carry no JID
+ * and no body.
  */
 
 import { afterEach, describe, expect, it } from "vitest";
 import { Bridge } from "../../src/bridge.js";
 import type { ManualClock } from "../../src/clock.js";
+import { RETRY_WAIT_MS } from "../../src/outbox/outbox.js";
 import { FakeWhatsAppClient } from "../../src/sessions/fake.js";
 import {
   cleanupDirs,
@@ -94,7 +96,7 @@ function expectNoChatOrBody(line: Record<string, unknown>, digits: string): void
 }
 
 describe("outbox send timeout", () => {
-  it("fails a never-resolving send after the configured timeout without retrying", async () => {
+  it("stays sending at the timer and fails only after the retry wait", async () => {
     const { bridge, client, clock, posts } = await start({ hold: true });
     try {
       bridge.enqueue({ chatId: GROUP, text: TEXT });
@@ -103,61 +105,48 @@ describe("outbox send timeout", () => {
       expect(client.sent).toHaveLength(1);
       expect(statuses(bridge)).toEqual(["sending"]);
 
-      clock.advance(SEND_TIMEOUT_MS - 1);
+      clock.advance(SEND_TIMEOUT_MS);
       await settle();
-      expect(statuses(bridge)).toEqual(["sending"]);
-
-      clock.advance(1);
-      await settle();
-      const row = bridge.listOutbox()[0];
       expect({
         status: statuses(bridge),
-        error: row?.error,
-        attempts: row?.attempts ?? 0,
+        attempts: bridge.listOutbox()[0]?.attempts ?? 0,
         sends: client.sent.length,
-      }).toEqual({
-        status: ["failed"],
-        error: "send timed out",
-        attempts: 0,
-        sends: 1,
-      });
+        failedPosts: outboxFailed(posts),
+      }).toEqual({ status: ["sending"], attempts: 0, sends: 1, failedPosts: 0 });
 
-      await reconnect(client, clock);
+      clock.advance(RETRY_WAIT_MS);
+      await settle();
       expect({
         status: statuses(bridge),
+        error: bridge.listOutbox()[0]?.error,
         sends: client.sent.length,
-        queued: bridge.listOutbox("queued").length,
         failedPosts: outboxFailed(posts),
       }).toEqual({
         status: ["failed"],
+        error: "retry wait expired",
         sends: 1,
-        queued: 0,
         failedPosts: 1,
+      });
+
+      await reconnect(client, clock);
+      expect({ status: statuses(bridge), sends: client.sent.length }).toEqual({
+        status: ["failed"],
+        sends: 1,
       });
     } finally {
       await bridge.close();
     }
   });
 
-  it("does not send again or change status when send resolves after the timeout", async () => {
+  it("marks a late success sent after the row is failed and does not send again", async () => {
     const { bridge, client, clock } = await start({ hold: true });
     try {
       bridge.enqueue({ chatId: GROUP, text: TEXT });
       clock.advance(0);
       await settle();
-      expect(client.sent).toHaveLength(1);
-
-      clock.advance(SEND_TIMEOUT_MS);
+      clock.advance(SEND_TIMEOUT_MS + RETRY_WAIT_MS);
       await settle();
-      expect({
-        status: statuses(bridge),
-        error: bridge.listOutbox()[0]?.error,
-        sends: client.sent.length,
-      }).toEqual({
-        status: ["failed"],
-        error: "send timed out",
-        sends: 1,
-      });
+      expect(statuses(bridge)).toEqual(["failed"]);
 
       client.releaseSend("late-id");
       await settle();
@@ -169,23 +158,46 @@ describe("outbox send timeout", () => {
         sends: client.sent.length,
         ids: storedIds(bridge, GROUP),
       }).toEqual({
-        status: ["failed"],
-        error: "send timed out",
+        status: ["sent"],
+        error: undefined,
         sends: 1,
-        ids: [],
+        ids: ["late-id"],
       });
     } finally {
       await bridge.close();
     }
   });
 
-  it("ignores a send rejection that arrives after the timeout", async () => {
-    const { bridge, client, clock, posts } = await start({ hold: true });
+  it("marks the row sent when the held send resolves after the timer", async () => {
+    const { bridge, client, clock } = await start({ hold: true });
     try {
       bridge.enqueue({ chatId: GROUP, text: TEXT });
       clock.advance(0);
       await settle();
       clock.advance(SEND_TIMEOUT_MS);
+      await settle();
+      expect(statuses(bridge)).toEqual(["sending"]);
+      client.releaseSend("after-timer");
+      await settle();
+      clock.advance(120_000);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        sends: client.sent.length,
+        ids: storedIds(bridge, GROUP),
+      }).toEqual({ status: ["sent"], sends: 1, ids: ["after-timer"] });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("leaves a failed row failed when the send rejects after the retry wait", async () => {
+    const { bridge, client, clock, posts } = await start({ hold: true });
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      clock.advance(SEND_TIMEOUT_MS + RETRY_WAIT_MS);
       await settle();
       expect(outboxFailed(posts)).toBe(1);
 
@@ -201,7 +213,7 @@ describe("outbox send timeout", () => {
         failedPosts: outboxFailed(posts),
       }).toEqual({
         status: ["failed"],
-        error: "send timed out",
+        error: "retry wait expired",
         sends: 1,
         ids: [],
         failedPosts: 1,
@@ -223,7 +235,7 @@ describe("outbox send timeout", () => {
         sends: client.sent.length,
       }).toEqual({
         status: ["sent"],
-        ids: ["fake-1"],
+        ids: [client.sent[0]?.messageId],
         sends: 1,
       });
 
@@ -240,7 +252,7 @@ describe("outbox send timeout", () => {
       }).toEqual({
         status: ["sent"],
         error: undefined,
-        ids: ["fake-1"],
+        ids: [client.sent[0]?.messageId],
         sends: 1,
         failedPosts: 0,
       });
@@ -323,11 +335,15 @@ describe("outbox send timeout", () => {
 
       clock.advance(SEND_TIMEOUT_MS);
       await settle();
+      expect(logs.some((line) => line.event === "outbox_failed")).toBe(false);
+
+      clock.advance(RETRY_WAIT_MS);
+      await settle();
       const failed = logs.find((line) => line.event === "outbox_failed");
       expect(failed).toMatchObject({
         event: "outbox_failed",
         server: "s.whatsapp.net",
-        reason: "send timed out",
+        reason: "retry wait expired",
       });
       expectNoChatOrBody(failed ?? {}, "972501234567");
     } finally {

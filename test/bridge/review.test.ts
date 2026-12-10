@@ -214,6 +214,11 @@ describe("review fixes", () => {
     expect(sent.status).toBe(202);
     clock.advance(0);
     await settle();
+    clock.advance(1);
+    client.emitFrame();
+    await settle();
+    clock.advance(4_000);
+    await settle();
     const failed = posts.find((post) => post.body.includes("outbox.failed"));
     expect(failed).toBeTruthy();
     expect(failed?.body).not.toContain("SECRET_OUTBOUND_TEXT");
