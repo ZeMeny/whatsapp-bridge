@@ -45,9 +45,35 @@ describe("stanza hook", () => {
     expect(lines[0]?.xml).toBe("[redacted]");
   });
 
+  it("counts an iq trace as the hook being alive and not as a message", () => {
+    const messages: string[] = [];
+    const traces: number[] = [];
+    const logger = createStanzaHookLogger(
+      (id) => {
+        messages.push(id);
+      },
+      { warn() {} },
+      () => {
+        traces.push(1);
+      },
+    );
+    logger.trace({ xml: "<iq id='1' xmlns='usync'/>", msg: "xml send" });
+    expect(messages).toEqual([]);
+    expect(traces).toEqual([1]);
+  });
+
   it("treats a silent hook as handed and a live miss as clear", () => {
-    expect(classifyStanzaAttempt(false, false)).toBe("handed");
-    expect(classifyStanzaAttempt(true, false)).toBe("clear");
-    expect(classifyStanzaAttempt(true, true)).toBe("handed");
+    expect(classifyStanzaAttempt({ hookActive: false, traceSeen: false, stanzaSeen: false })).toBe(
+      "handed",
+    );
+    expect(classifyStanzaAttempt({ hookActive: true, traceSeen: false, stanzaSeen: false })).toBe(
+      "handed",
+    );
+    expect(classifyStanzaAttempt({ hookActive: true, traceSeen: true, stanzaSeen: false })).toBe(
+      "clear",
+    );
+    expect(classifyStanzaAttempt({ hookActive: true, traceSeen: true, stanzaSeen: true })).toBe(
+      "handed",
+    );
   });
 });

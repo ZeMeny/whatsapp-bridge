@@ -68,10 +68,16 @@ class SendAbandoned extends Error {
  * Outbound queue. Shabbat holds sends. `--no-hold` refuses instead of queueing.
  * The rate limit spaces sends and does not drop them. Typing is skipped inside the quiet window.
  * Typing presence is best-effort. A transient disconnect before the send waits for reconnect,
- * at most twice per row. The count is stored on the row. A failure from the send itself stays failed.
- * A send that outlives `outbox.send_timeout_ms` is failed and is not retried.
- * A row left `sending` on exit is failed the same way, so a restart does not send it.
- * Within one chat, only one send is in flight. An older queued row still blocks newer ones.
+ * at most twice per row. The count is stored on the row.
+ * One automatic retry uses the same WhatsApp id when the hook saw a trace but no message
+ * stanza, or when delivery is still unproven. A hook that emits no trace is unproven.
+ * The 30s timer does not fail the row while the first send is still in flight.
+ * A success of that send marks the row `sent` from `sending`, `retrying`, or `failed`,
+ * and does not start another send. An error ack fails the row even after it is `sent`.
+ * A late rejection leaves a failed row failed.
+ * Exit fails `sending` and leaves `retrying`. A restart retries a stored clear row
+ * and fails an unclassified `sending` row.
+ * Within one chat, only one send is in flight. A `retrying` row stays the head.
  * Other chats are not blocked.
  */
 export class Outbox {
@@ -88,6 +94,8 @@ export class Outbox {
   private readonly timedOut = new Set<string>();
   /** WhatsApp ids whose message stanza the hook has seen. */
   private readonly seenStanza = new Set<string>();
+  /** Outbox ids whose in-flight attempt saw an `xml send` trace. */
+  private readonly tracedSends = new Set<string>();
   /** WhatsApp ids with a clean ack, a receipt, or a server echo. */
   private readonly delivered = new Set<string>();
   /** WhatsApp ids whose ack carried `error`. */
@@ -131,6 +139,9 @@ export class Outbox {
     });
     this.options.client.on("stanza", (event) => {
       this.observeStanza(event.id);
+    });
+    this.options.client.on("hookTrace", () => {
+      this.observeTrace();
     });
     this.options.client.on("ack", (event) => {
       if (event.error) this.onErrorAck(event.id, event.error);
@@ -694,7 +705,9 @@ export class Outbox {
   private stanzaClass(row: OutboxRow): "clear" | "handed" {
     const active = this.options.client.stanzaHookActive?.() ?? false;
     const seen = row.waMessageId ? this.seenStanza.has(row.waMessageId) : false;
-    if (!active || seen || row.stanzaState === "handed") return "handed";
+    if (!active || !this.tracedSends.has(row.id) || seen || row.stanzaState === "handed") {
+      return "handed";
+    }
     return "clear";
   }
 
@@ -756,6 +769,10 @@ export class Outbox {
     return error === "interrupted by exit" || error === "interrupted by restart";
   }
 
+  private observeTrace(): void {
+    for (const row of this.options.db.listOutbox("sending")) this.tracedSends.add(row.id);
+  }
+
   private observeStanza(id: string): void {
     if (id.trim() === "") return;
     this.seenStanza.add(id);
@@ -768,11 +785,21 @@ export class Outbox {
 
   private onErrorAck(waId: string, code: string): void {
     const row = this.rowByWaId(waId);
-    if (!row || row.status === "sent" || row.status === "cancelled" || row.status === "failed")
-      return;
+    if (!row || row.status === "cancelled" || row.status === "failed") return;
+    if (row.status !== "sending" && row.status !== "retrying" && row.status !== "sent") return;
     this.errorAck.add(waId);
     this.sealed.add(row.id);
-    this.fail(row, new Error(`ack error ${code}`));
+    this.failAck(row, code);
+  }
+
+  /** An error ack is final, including one that arrives after the write resolved. */
+  private failAck(row: OutboxRow, code: string): void {
+    const current = this.options.db.getOutbox(row.id);
+    if (!current || current.status === "failed" || current.status === "cancelled") return;
+    const reason = `ack error ${code}`;
+    this.options.db.updateOutbox(row.id, { status: "failed", error: reason });
+    this.logSend("outbox_failed", current, reason);
+    this.options.onFailed?.({ id: row.id, chatId: row.chatId });
   }
 
   private onDelivered(waId: string): void {

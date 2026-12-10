@@ -264,6 +264,39 @@ describe("safe send retry", () => {
     }
   });
 
+  it("fails an error ack that arrives after the send resolves", async () => {
+    for (const code of [463, 479]) {
+      const { bridge, client, clock, posts } = await start({ holdSends: true });
+      try {
+        bridge.enqueue({ chatId: GROUP, text: TEXT });
+        clock.advance(0);
+        await settle();
+        const id = waId(client);
+        client.releaseSend();
+        await settle();
+        expect(statuses(bridge)).toEqual(["sent"]);
+        const before = failedPosts(posts);
+        client.ackError(id, code);
+        await settle();
+        clock.advance(GAP_MS + SEND_TIMEOUT_MS);
+        await settle();
+        expect({
+          status: statuses(bridge),
+          error: bridge.listOutbox()[0]?.error,
+          calls: client.calls.length,
+          failedPosts: failedPosts(posts) - before,
+        }).toEqual({
+          status: ["failed"],
+          error: `ack error ${code}`,
+          calls: 1,
+          failedPosts: 1,
+        });
+      } finally {
+        await bridge.close();
+      }
+    }
+  });
+
   it("fails an error ack without a retry", async () => {
     for (const code of [463, 479]) {
       const { bridge, client, clock, posts } = await start({ holdBeforeStanza: true });
@@ -516,6 +549,102 @@ describe("safe send retry", () => {
       }
     } finally {
       if (!pendingClosed) await pending.bridge.close();
+    }
+  });
+
+  it("does not treat a silent hook as a clear miss", async () => {
+    const { bridge, client, clock, logs } = await start({ holdBeforeStanza: true });
+    try {
+      client.silenceHookTrace();
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      clock.advance(SEND_TIMEOUT_MS);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        stanza: bridge.listOutbox()[0]?.stanzaState,
+      }).toEqual({ status: ["sending"], stanza: undefined });
+      client.rejectBeforeStanza(new Error("timed out"));
+      await settle();
+      expect({
+        status: bridge.listOutbox()[0]?.status,
+        stanza: bridge.listOutbox()[0]?.stanzaState,
+        reason: logs.find((line) => line.event === "outbox_retry")?.reason,
+      }).toEqual({ status: "retrying", stanza: "handed", reason: "unproven_delivery" });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("resumes a silent hook as interrupted by restart", async () => {
+    const first = await start({ holdBeforeStanza: true });
+    let closed = false;
+    try {
+      first.client.silenceHookTrace();
+      first.bridge.enqueue({ chatId: GROUP, text: TEXT });
+      first.clock.advance(0);
+      await settle();
+      first.clock.advance(SEND_TIMEOUT_MS);
+      await settle();
+      expect(first.bridge.listOutbox()[0]?.stanzaState).toBeUndefined();
+      await first.bridge.close();
+      closed = true;
+      const posts: string[] = [];
+      const second = await Bridge.start({
+        dataDir: first.dir,
+        client: new FakeWhatsAppClient(),
+        clock: mondayClock(),
+        fetchImpl: fetchFeed(novemberFeed()),
+        postImpl: async (_url, _headers, body) => {
+          posts.push(body);
+          return { status: 200 };
+        },
+        logger: { info() {}, warn() {} },
+      });
+      try {
+        expect({
+          status: statuses(second),
+          error: second.listOutbox()[0]?.error,
+          failedPosts: failedPosts(posts),
+        }).toEqual({
+          status: ["failed"],
+          error: "interrupted by restart",
+          failedPosts: 1,
+        });
+      } finally {
+        await second.close();
+      }
+    } finally {
+      if (!closed) await first.bridge.close();
+    }
+  });
+
+  it("leaves a retrying row in place when the process exits", async () => {
+    const { bridge, client, clock } = await start({ holdBeforeStanza: true });
+    const exits: number[] = [];
+    const original = process.exit;
+    process.exit = ((code?: number) => {
+      exits.push(code ?? 0);
+      return undefined as never;
+    }) as typeof process.exit;
+    try {
+      client.emitFrame();
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      client.rejectBeforeStanza(new Error("timed out"));
+      await settle();
+      expect(statuses(bridge)).toEqual(["retrying"]);
+      client.emitConnection({ state: "disconnected" });
+      client.emitConnection({ state: "connected" });
+      client.emitConnection({ state: "disconnected" });
+      expect(exits).toEqual([1]);
+      expect(statuses(bridge)).toEqual(["retrying"]);
+      expect(bridge.listOutbox()[0]?.error).toBeUndefined();
+    } finally {
+      process.exit = original;
+      await bridge.close();
     }
   });
 

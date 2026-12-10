@@ -227,6 +227,8 @@ export interface AdapterSocket {
   end(): void;
   /** Message stanza the trace hook saw. Absent when this socket has no hook. */
   onStanza?(listener: (id: string) => void): void;
+  /** Any `xml send` trace. The xml is not included. */
+  onHookTrace?(listener: () => void): void;
   /** Server ack, including one with `error`. */
   onAck?(listener: (ack: { id: string; error?: string }) => void): void;
   /** Receipt at SERVER_ACK or above. */
@@ -705,20 +707,21 @@ export function createBaileysLogger(
   };
 }
 
-/**
- * Class (a) is a hook that ran and never saw a message stanza.
- * A hook that was not active is class (b): silence is not proof of a miss.
- */
 /** WhatsApp message id in the `3EB0` form Baileys uses for `messageId`. */
 export function mintWaMessageId(): string {
   return generateMessageIDV2();
 }
 
-export function classifyStanzaAttempt(
-  hookActive: boolean,
-  stanzaSeen: boolean,
-): "clear" | "handed" {
-  if (!hookActive || stanzaSeen) return "handed";
+/**
+ * Class (a) needs a live hook that emitted a trace and never saw this message.
+ * No hook, no trace, or a seen stanza is class (b).
+ */
+export function classifyStanzaAttempt(input: {
+  hookActive: boolean;
+  traceSeen: boolean;
+  stanzaSeen: boolean;
+}): "clear" | "handed" {
+  if (!input.hookActive || !input.traceSeen || input.stanzaSeen) return "handed";
   return "clear";
 }
 
@@ -740,6 +743,7 @@ export function messageIdFromXmlSend(xml: string): string | undefined {
 export function createStanzaHookLogger(
   onMessage: (id: string) => void,
   sink: { warn(obj: Record<string, unknown>): void },
+  onTrace?: () => void,
 ): BaileysLogger {
   const inner = createBaileysLogger(sink);
   const trace = (obj: unknown, msg?: string): void => {
@@ -747,6 +751,7 @@ export function createStanzaHookLogger(
     const label =
       typeof msg === "string" ? msg : record && typeof record.msg === "string" ? record.msg : "";
     if (label !== "xml send") return;
+    onTrace?.();
     const xml =
       record && typeof record.xml === "string" ? record.xml : typeof obj === "string" ? obj : "";
     const id = messageIdFromXmlSend(xml);
@@ -950,6 +955,7 @@ async function openBaileysSocket(
   stillCurrent: () => boolean = () => true,
 ): Promise<AdapterSocket> {
   const stanzaListeners = new Set<(id: string) => void>();
+  const traceListeners = new Set<() => void>();
   const ackListeners = new Set<(ack: { id: string; error?: string }) => void>();
   const receiptListeners = new Set<(receipt: { id: string }) => void>();
   const echoListeners = new Set<(echo: { id: string }) => void>();
@@ -963,6 +969,9 @@ async function openBaileysSocket(
         if (log.warn) log.warn(obj);
         else log.info(obj);
       },
+    },
+    () => {
+      for (const listener of traceListeners) listener();
     },
   );
   let bound: ReturnType<typeof bindGroupCache<GroupMetadata>> = {
@@ -1008,6 +1017,7 @@ async function openBaileysSocket(
   });
   const serverAck = proto.WebMessageInfo.Status.SERVER_ACK ?? 2;
   const pendingStatus = proto.WebMessageInfo.Status.PENDING ?? 1;
+  const errorStatus = proto.WebMessageInfo.Status.ERROR ?? 0;
   sock.ws?.on("CB:ack,class:message", (node) => {
     const attrs = node.attrs;
     const id = typeof attrs.id === "string" ? attrs.id : "";
@@ -1020,7 +1030,12 @@ async function openBaileysSocket(
     for (const update of updates) {
       const id = update.key.id ?? "";
       const status = update.update.status;
-      if (id === "" || typeof status !== "number" || status < serverAck) continue;
+      if (id === "" || typeof status !== "number") continue;
+      if (status === errorStatus) {
+        for (const listener of ackListeners) listener({ id, error: "ERROR" });
+        continue;
+      }
+      if (status < serverAck) continue;
       for (const listener of receiptListeners) listener({ id });
     }
   });
@@ -1108,6 +1123,9 @@ async function openBaileysSocket(
     },
     onStanza(listener) {
       stanzaListeners.add(listener);
+    },
+    onHookTrace(listener) {
+      traceListeners.add(listener);
     },
     onAck(listener) {
       ackListeners.add(listener);
@@ -1202,6 +1220,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     frame: new Set(),
     upsert: new Set(),
     stanza: new Set(),
+    hookTrace: new Set(),
     ack: new Set(),
     receipt: new Set(),
     serverEcho: new Set(),
@@ -1681,6 +1700,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     socket.onStanza?.((id) => {
       if (this.socket !== socket) return;
       this.emit("stanza", { id });
+    });
+    socket.onHookTrace?.(() => {
+      if (this.socket !== socket) return;
+      this.emit("hookTrace", {});
     });
     socket.onAck?.((ack) => {
       if (this.socket !== socket) return;

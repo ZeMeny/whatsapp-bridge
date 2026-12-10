@@ -94,6 +94,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
       }[]
     | undefined;
   private hookEnabled = true;
+  /** An installed hook that never emits a trace is not proof of a miss. */
+  private traces = true;
   private heldGroupMetadata:
     | {
         finish: (id?: string) => void;
@@ -118,6 +120,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     frame: new Set(),
     upsert: new Set(),
     stanza: new Set(),
+    hookTrace: new Set(),
     ack: new Set(),
     receipt: new Set(),
     serverEcho: new Set(),
@@ -153,6 +156,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     if (fault !== undefined) throw thrown(fault);
     this.calls.push(copy(message));
     if (this.beforeStanza) {
+      this.noteTrace();
       const held = this.beforeStanza;
       const id = this.resultId(message);
       return new Promise((resolve, reject) => {
@@ -160,6 +164,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
       });
     }
     if (this.heldGroupMetadata && message.chatId.endsWith("@g.us")) {
+      this.noteTrace();
       this.groupMetadataQueries.push(message.chatId);
       const held = this.heldGroupMetadata;
       return new Promise((resolve, reject) => {
@@ -194,6 +199,14 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   /** Silence from the hook is class (b): the stanza may have been written. */
   disableStanzaHook(): void {
     this.hookEnabled = false;
+  }
+
+  /**
+   * The hook stays installed but emits no `xml send` trace.
+   * That is not class (a): a missing trace is not proof the stanza was skipped.
+   */
+  silenceHookTrace(): void {
+    this.traces = false;
   }
 
   async setPresence(update: PresenceUpdate): Promise<void> {
@@ -509,7 +522,13 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     return `fake-${this.nextId}`;
   }
 
+  private noteTrace(): void {
+    if (!this.hookEnabled || !this.traces) return;
+    this.emit("hookTrace", {});
+  }
+
   private noteStanza(id: string): void {
+    this.noteTrace();
     if (!this.hookEnabled || id.trim() === "") return;
     this.emit("stanza", { id });
   }

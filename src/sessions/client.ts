@@ -178,6 +178,8 @@ export interface WhatsAppClientEvents {
   upsert: { type: string };
   /** A message stanza for this id was handed to the socket write. */
   stanza: { id: string };
+  /** The stanza hook emitted an `xml send` trace. The body is not included. */
+  hookTrace: Record<string, never>;
   /** Server ack of a message id. `error` is set when the server rejected it. */
   ack: { id: string; error?: string };
   /** Receipt at SERVER_ACK or above for a message id. */
