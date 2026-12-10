@@ -69,6 +69,7 @@ class MockSocket implements AdapterSocket {
   private connection: ((update: AdapterConnectionUpdate) => void) | undefined;
   private upsert: ((upsert: AdapterUpsert) => void) | undefined;
   private creds: (() => void) | undefined;
+  private frame: (() => void) | undefined;
 
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void {
     this.connection = listener;
@@ -82,12 +83,21 @@ class MockSocket implements AdapterSocket {
     this.creds = listener;
   }
 
+  onFrame(listener: () => void): void {
+    this.frame = listener;
+  }
+
   emitConnection(update: AdapterConnectionUpdate): void {
     this.connection?.(update);
   }
 
   emitUpsert(upsert: AdapterUpsert): void {
     this.upsert?.(upsert);
+  }
+
+  /** One inbound frame. The payload is not kept. */
+  emitFrame(): void {
+    this.frame?.();
   }
 
   emitCreds(): void {
@@ -458,13 +468,210 @@ describe("BaileysWhatsAppClient", () => {
     });
     await flush();
 
-    expect(closes).toEqual([
+    expect(closes.filter((line) => line.event === "connection_close")).toEqual([
       { event: "connection_close", statusCode: 408 },
       { event: "connection_close", statusCode: 401 },
       { event: "connection_close", statusCode: null },
       { event: "connection_close", statusCode: 428 },
     ]);
     expect(sockets).toHaveLength(3);
+  });
+
+  it("logs one socket summary with lifetime, frames, upserts, and the close code", async () => {
+    useFakeTime();
+    const lines: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          lines.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    const socket = sockets[0];
+    socket?.emitConnection({ connection: "open" });
+    await flush();
+    socket?.emitFrame();
+    socket?.emitFrame();
+    socket?.emitUpsert({ type: "notify", messages: [] });
+    socket?.emitUpsert({ type: "append", messages: [] });
+    socket?.emitUpsert({ type: "prepend", messages: [] });
+    await vi.advanceTimersByTimeAsync(30_000);
+    socket?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionClosed } } },
+    });
+    await flush();
+
+    expect(lines.filter((line) => line.event === "socket_summary")).toEqual([
+      {
+        event: "socket_summary",
+        lifetimeMs: 30_000,
+        frames: 2,
+        upserts: { notify: 1, append: 1 },
+        statusCode: 428,
+      },
+    ]);
+    await client.disconnect();
+  });
+
+  it("logs a summary when the socket closes before it opens", async () => {
+    useFakeTime();
+    const lines: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          lines.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    sockets[0]?.emitFrame();
+    sockets[0]?.emitUpsert({ type: "notify", messages: [] });
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.timedOut } } },
+    });
+    await flush();
+
+    expect(lines).toContainEqual({
+      event: "socket_summary",
+      lifetimeMs: null,
+      frames: 0,
+      upserts: { notify: 0, append: 0 },
+      statusCode: 408,
+    });
+    await client.disconnect();
+  });
+
+  it("leaves frames and upserts from before open out of the socket summary", async () => {
+    useFakeTime();
+    const lines: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          lines.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    const socket = sockets[0];
+    socket?.emitFrame();
+    socket?.emitUpsert({ type: "notify", messages: [] });
+    socket?.emitConnection({ connection: "open" });
+    await flush();
+    await vi.advanceTimersByTimeAsync(5_000);
+    socket?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.timedOut } } },
+    });
+    await flush();
+
+    expect(lines).toContainEqual({
+      event: "socket_summary",
+      lifetimeMs: 5_000,
+      frames: 0,
+      upserts: { notify: 0, append: 0 },
+      statusCode: 408,
+    });
+    await client.disconnect();
+  });
+
+  it("starts the next socket summary from zero", async () => {
+    useFakeTime();
+    const lines: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          lines.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[0]?.emitFrame();
+    sockets[0]?.emitFrame();
+    sockets[0]?.emitFrame();
+    sockets[0]?.emitUpsert({ type: "notify", messages: [] });
+    await vi.advanceTimersByTimeAsync(1_000);
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.timedOut } } },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await flush();
+    sockets[1]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[1]?.emitFrame();
+    sockets[1]?.emitUpsert({ type: "append", messages: [] });
+    await vi.advanceTimersByTimeAsync(2_000);
+    sockets[1]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionClosed } } },
+    });
+    await flush();
+
+    const summaries = lines.filter((line) => line.event === "socket_summary");
+    expect(summaries).toEqual([
+      {
+        event: "socket_summary",
+        lifetimeMs: 1_000,
+        frames: 3,
+        upserts: { notify: 1, append: 0 },
+        statusCode: 408,
+      },
+      {
+        event: "socket_summary",
+        lifetimeMs: 2_000,
+        frames: 1,
+        upserts: { notify: 0, append: 1 },
+        statusCode: 428,
+      },
+    ]);
+    await client.disconnect();
+  });
+
+  it("logs a socket summary once when the same socket closes twice", async () => {
+    useFakeTime();
+    const lines: Array<Record<string, unknown>> = [];
+    const { client, sockets } = await setup({
+      registered: true,
+      logger: {
+        info(obj) {
+          lines.push(obj);
+        },
+      },
+    });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[0]?.emitFrame();
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.timedOut } } },
+    });
+    sockets[0]?.emitConnection({
+      connection: "close",
+      lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionClosed } } },
+    });
+    await flush();
+
+    expect(lines.filter((line) => line.event === "socket_summary")).toEqual([
+      {
+        event: "socket_summary",
+        lifetimeMs: 0,
+        frames: 1,
+        upserts: { notify: 0, append: 0 },
+        statusCode: 408,
+      },
+    ]);
+    expect(lines.filter((line) => line.event === "connection_close")).toHaveLength(2);
+    await client.disconnect();
   });
 
   it("logs the close code and the downtime when the socket opens again", async () => {
