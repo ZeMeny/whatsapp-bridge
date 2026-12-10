@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   classifyStanzaAttempt,
   createStanzaHookLogger,
+  livenessProbeNode,
   messageIdFromXmlSend,
 } from "../../src/sessions/baileys.js";
 
@@ -75,5 +76,15 @@ describe("stanza hook", () => {
     expect(classifyStanzaAttempt({ hookActive: true, traceSeen: true, stanzaSeen: true })).toBe(
       "handed",
     );
+  });
+});
+
+describe("liveness probe", () => {
+  it("is a ping IQ, not a usync query", () => {
+    expect(livenessProbeNode()).toEqual({
+      tag: "iq",
+      attrs: { to: "@s.whatsapp.net", type: "get", xmlns: "w:p" },
+      content: [{ tag: "ping", attrs: {} }],
+    });
   });
 });

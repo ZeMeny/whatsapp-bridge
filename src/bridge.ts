@@ -438,6 +438,9 @@ export class Bridge {
 
   private bumpProbeEpoch(): void {
     this.probeEpoch += 1;
+    // A close abandons the in-flight IQ. Leaving this set made every later
+    // send skip the probe and wait for the next keepalive frame.
+    this.probeBusy = false;
     this.cancelProbeTimeout?.();
     this.cancelProbeTimeout = undefined;
   }

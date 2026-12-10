@@ -21,9 +21,11 @@ import makeWASocket, {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestWaWebVersion,
+  S_WHATSAPP_NET,
   generateMessageIDV2,
   jidNormalizedUser,
   proto,
+  type BinaryNode,
   useMultiFileAuthState,
   type AnyMessageContent,
   type AuthenticationState,
@@ -939,6 +941,18 @@ async function resolveWaWebVersion(
 }
 
 /**
+ * Cheap liveness IQ. Same ping the socket keepalive sends (`xmlns: w:p`).
+ * A usync `onWhatsApp` query did not answer reliably on an idle socket.
+ */
+export function livenessProbeNode(): BinaryNode {
+  return {
+    tag: "iq",
+    attrs: { to: S_WHATSAPP_NET, type: "get", xmlns: "w:p" },
+    content: [{ tag: "ping", attrs: {} }],
+  };
+}
+
+/**
  * Build the real socket. Not called unless `allowRealSocket` is set.
  * History sync is off. The library default would pull full history and mark us online.
  * The WA Web revision is resolved on every call, so a reconnect does not keep a rejected one.
@@ -1152,10 +1166,11 @@ async function openBaileysSocket(
       return bound.listGroups();
     },
     async probe() {
-      const me = auth.creds.me?.id;
-      if (!me) throw new Error("probe has no account");
-      const found = await sock.onWhatsApp(me);
-      if (!found) throw new Error("probe was not answered");
+      // A ping, the same IQ as the keepalive. onWhatsApp is a usync query and
+      // was not a reliable answer on an idle socket, so the send waited for
+      // the next frame. `query` resolves only when the reply is matched.
+      const result: unknown = await sock.query(livenessProbeNode());
+      if (!result) throw new Error("probe was not answered");
     },
   };
 }
