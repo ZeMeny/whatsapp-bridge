@@ -1,7 +1,8 @@
 # SPEC: Safe automatic retry of a timed-out send
 
-> Status: **Draft. Waiting for Gate A.** No plan and no code until the owner approves this spec.
+> Status: **Approved at Gate A on 2026-12-10, 21:38 Israel time.** Plan: [PLAN-safe-send-retry.md](PLAN-safe-send-retry.md). No code until Gate B.
 > Written: 2026-12-10.
+> Updated: 2026-12-10 — Gate A accepted same-id resend when delivery is unproven, one retry, a 3-minute wait, status `retrying`, and a 15-second freshness window. If a same-id resend produces a duplicate, that is a separate change. The retry log is how that duplicate is noticed.
 > Product behavior: [SPEC.md](SPEC.md). The timeout rule this amends: [PLAN-deaf-socket.md](PLAN-deaf-socket.md). There is no `SPEC-deaf-socket`.
 > Library cited below: `baileys@7.0.0-rc14`, as locked in this repo.
 
@@ -103,11 +104,11 @@ History sync and an app-state fetch are the wrong check here. Both are extra IQs
 
 The retry always uses the id stored before the first `sendMessage`. The bridge does not mint a second id for the same row.
 
-Baileys' recipient-retry path resends that same id (`sendMessagesAgain` → `relayMessage` with `messageId` set to the original). The protocol names one message by `(chat, fromMe, id)`. This repository does not contain a server test that a second stanza with that id is dropped. The rule is still the same id: a new id is a second message whenever the first stanza did arrive. The residual, if the server does not dedupe, is an open question for the owner.
+Baileys' recipient-retry path resends that same id (`sendMessagesAgain` → `relayMessage` with `messageId` set to the original). The protocol names one message by `(chat, fromMe, id)`. This repository does not contain a server test that a second stanza with that id is dropped. Gate A chose the same id anyway: a new id is a second message whenever the first stanza did arrive. If a same-id resend shows the message twice, that is a separate change. The `outbox_retry` log is the record that change starts from.
 
 ## Proposed behavior
 
-These rules use the recommendations in [Open questions](#open-questions). A different answer from the owner changes the criterion that names it.
+These rules are the Gate A decisions in [Decisions](#decisions).
 
 **While the attempt is in flight.** The row is `sending`. The 30s budget still fires. Firing it does not mark the row `failed` when a retry is still allowed. The in-flight `send()` is not aborted. A second `send()` is not called until that promise settles, because a late `sendNode` on the first call can still write the stanza. The deaf-socket plan's note stands: `end()` does not reject a `waitForMessage` that is already waiting.
 
@@ -129,37 +130,37 @@ These rules use the recommendations in [Open questions](#open-questions). A diff
 
 **Restart and the deaf exit.** A `retrying` row is still `retrying` after restart. The new process does not mint a new id. It applies the delivery check once the new socket is fresh, then sends if evidence is still absent and the budget remains. `prepareForExit` does not fail `retrying`. A `sending` row whose stanza flag was not stored is `failed` with `interrupted by restart`, as today: the process cannot know the class, and a new id would be a second message. A `sending` row that already stored class (a) and the id becomes `retrying` on resume, so the next process can finish it.
 
-**What the caller sees.** `GET /v1/outbox` includes status `retrying` and the WhatsApp message id. `outbox_pending` on `/health` includes `retrying` as well as `queued` and `sending`. One info log `outbox_retry` when the row enters `retrying`. One `outbox_sent` or `outbox_failed` at the end. The webhook fires only for `failed`.
+**What the caller sees.** `GET /v1/outbox` includes status `retrying` and the WhatsApp message id. `outbox_pending` on `/health` includes `retrying` as well as `queued` and `sending`. One info log `outbox_retry` when the row enters `retrying`, with the outbox id, the JID server, the WhatsApp message id, and `reason` `pre_stanza` (class (a)) or `unproven_delivery` (class (b) with no ack, receipt, or server echo). The line has no body, no full JID, and no stanza xml. That line is how a duplicate is noticed: the same WhatsApp id was sent again because delivery was unproven, or because the first attempt never wrote a stanza. This change does not detect or merge the duplicate. One `outbox_sent` or `outbox_failed` at the end. The webhook fires only for `failed`.
 
-**Fresh socket, in support.** A decoded frame is any socket frame this process has decoded, including a keepalive reply and an IQ result. The socket is fresh when that frame is within N seconds. Until the first frame, it is not fresh. `connected`, a warm group cache, and `last_inbound_at` are not that evidence.
+**Fresh socket, in support.** A decoded frame is any socket frame this process has decoded, including a keepalive reply and an IQ result. The socket is fresh when that frame is within 15 seconds. Until the first frame, it is not fresh. `connected`, a warm group cache, and `last_inbound_at` are not that evidence.
 
-The first attempt waits, as `queued`, until the socket is fresh. The retry waits, as `retrying`, for the same evidence, and it waits for a frame that arrives after the failed attempt. A `connected` event alone does not release either wait. When the newest frame is older than N, one `probe()` runs. An answer is a frame. A rejection logs `liveness_probe_rejected`, leaves the streak unchanged, and keeps the row waiting. A timeout at 15s is a liveness miss, as today. The send timeout is not armed while the row is only waiting. At most one probe is in flight; the 60s liveness probe and this check share it.
+The first attempt waits, as `queued`, until the socket is fresh. The retry waits, as `retrying`, for the same evidence, and it waits for a frame that arrives after the failed attempt. A `connected` event alone does not release either wait. When the newest frame is older than 15 seconds, one `probe()` runs. An answer is a frame. A rejection logs `liveness_probe_rejected`, leaves the streak unchanged, and keeps the row waiting. A timeout at 15s is a liveness miss, as today. The send timeout is not armed while the row is only waiting. At most one probe is in flight; the 60s liveness probe and this check share it.
 
 `GET /health` gains `last_frame_at` (ISO, or null) and `socket_fresh`. HTTP status is unchanged.
 
-The outbox and health paragraphs in [SPEC.md](SPEC.md) are updated in the implementation PR. This PR is the spec only.
+The outbox and health paragraphs in [SPEC.md](SPEC.md) are updated in the implementation PR, after Gate B.
 
 ## Options
 
 ### Class (b) with no delivery evidence
 
-1. **One resend with the same id.** Recommended. This is the case the manual resend is covering today, and it is the id Baileys already resends on a retry receipt. The duplicate risk is the residual in [Open questions](#open-questions).
-2. **Fail the row and leave the resend to a person.** No duplicate from this bridge. The 2026-12-10 send stays a manual resend whenever the hook saw `sendNode`, including when the server never got the stanza.
+1. **One resend with the same id.** Chosen at Gate A. This is the case the manual resend is covering today, and it is the id Baileys already resends on a retry receipt. A duplicate, if one appears, is a separate change. The `outbox_retry` line is what makes it visible.
+2. **Fail the row and leave the resend to a person.** Not chosen. The 2026-12-10 send would stay a manual resend whenever the hook saw `sendNode`.
 
 ### How the wait is shown
 
-1. **Status `retrying`.** Recommended. `GET /v1/outbox?status=retrying` is the caller's signal that a manual resend is not needed yet. Cancel still works.
-2. **Stay `queued` and put the class in the error text.** No new status. The caller cannot tell a first wait from a retry without reading the error, and a retry must not be enqueued behind a newer row.
+1. **Status `retrying`.** Chosen at Gate A. `GET /v1/outbox?status=retrying` is the caller's signal that a manual resend is not needed yet. Cancel still works.
+2. **Stay `queued` and put the class in the error text.** Not chosen. The caller would not be able to tell a first wait from a retry without reading the error.
 
 ### The cap
 
-1. **3 minutes outside the quiet window, stored on the row.** Recommended. The half-hour cycle reconnects in seconds. Three minutes covers a deaf exit and the new process's connect. Shabbat does not eat the budget.
-2. **No cap.** A row waits until a fresh socket or a human cancels it. A long outage leaves `retrying` overnight.
-3. **Fail at the 30s timeout, as today.** A person resends. That is the bug this spec is for.
+1. **3 minutes outside the quiet window, stored on the row.** Chosen at Gate A. The half-hour cycle reconnects in seconds. Three minutes covers a deaf exit and the new process's connect. Shabbat does not eat the budget.
+2. **No cap.** Not chosen. A long outage would leave `retrying` overnight.
+3. **Fail at the 30s timeout, as today.** Not chosen. A person would still resend.
 
 ## Acceptance criteria
 
-The fake client records "stanza handed" when the test says so, emits an ack, a fromMe upsert, or a receipt, and uses the injected clock. The limits below are the recommendations.
+The fake client records "stanza handed" when the test says so, emits an ack, a fromMe upsert, or a receipt, and uses the injected clock. The limits below are the Gate A decisions: one retry, 3 minutes, status `retrying`, 15 seconds.
 
 - [ ] Given a send that times out before the fake reports a message stanza: the row becomes `retrying`, the WhatsApp id is unchanged, `attempts` is unchanged, `outbox.failed` is not emitted, and `send` has been called once. After that promise settles and the socket is fresh, `send` is called once more with the same id, and the row ends `sent`.
 - [ ] Given the same timeout while the first promise is still pending: a second `send` is not called. Given the promise then resolves: the row is `sent` and the retry is not sent.
@@ -170,9 +171,9 @@ The fake client records "stanza handed" when the test says so, emits an ack, a f
 - [ ] Given two rows in one chat: the newer row is not sent while the older is `sending` or `retrying`. Another chat's fresh send still goes out.
 - [ ] Given the quiet window while `retrying`: the row is not sent and is not failed. `--no-hold` still refuses a new enqueue during the window. After the window, a fresh socket sends the retry once.
 - [ ] Given a restart: a `retrying` row is still `retrying` and can send with the stored id. A `sending` row with class (a) stored becomes `retrying`. A `sending` row with no stored class is `failed` with `interrupted by restart`. `prepareForExit` fails `sending` and leaves `retrying`.
-- [ ] Given a stale socket: a `queued` row does not become `sending`, and a `retrying` row does not call `send`, until a frame newer than the failed attempt is within N. A probe rejection keeps the wait and leaves the liveness streak unchanged. A probe timeout counts as a miss. The 30s send timeout is not armed during the wait.
+- [ ] Given a stale socket: a `queued` row does not become `sending`, and a `retrying` row does not call `send`, until a frame newer than the failed attempt is within 15 seconds. A probe rejection keeps the wait and leaves the liveness streak unchanged. A probe timeout counts as a miss. The 30s send timeout is not armed during the wait.
 - [ ] `GET /v1/outbox` returns `retrying` and the WhatsApp message id. `/health` counts a `retrying` row in `outbox_pending` and includes `last_frame_at` and `socket_fresh`. A stale connected socket stays HTTP 200 while `liveness` is `ok` or `degraded`.
-- [ ] Logs for the retry omit the body, the JID, and the stanza xml.
+- [ ] When the row enters `retrying`, one info log `outbox_retry` carries the outbox id, the JID server, the WhatsApp message id, and `reason` `pre_stanza` or `unproven_delivery`. The line has no body, no full JID, and no stanza xml. A later duplicate of that WhatsApp id is noticed from this line. This change does not suppress or merge that duplicate.
 - [ ] The vitest suite covers the criteria with the in-memory client. No test dials WhatsApp. Existing deaf-socket and send-timeout tests are updated where this spec amends the "timeout is final" rule, and they pass.
 
 ## Out of scope
@@ -190,7 +191,7 @@ The fake client records "stanza handed" when the test says so, emits an ack, a f
 
 ## Risks
 
-- Same-id dedupe is inferred from the protocol's retry, not from a server test in this repo. If the server delivers a second copy of the same id, a class (b) retry can show the message twice. A new id would do that whenever the first stanza had arrived, which is the worse direction.
+- Same-id dedupe is inferred from the protocol's retry, not from a server test in this repo. Gate A accepted that. If the server delivers a second copy of the same id, a class (b) retry can show the message twice. The `outbox_retry` line with `reason: unproven_delivery` and that id is how it is noticed. Fixing the duplicate is out of scope. A new id would duplicate whenever the first stanza had arrived.
 - The trace hook is coupled to `logger.level === 'trace'` and to the text `xml send`. If a Baileys upgrade stops emitting it, the hook goes silent and every timeout becomes class (b). Class (a) is then withheld, which delays a safe retry. It does not mint a new id.
 - The trace xml contains addressing and ciphertext. A mistake that writes it to pino leaks into the 14-day log. The hook has to drop the xml after reading the tag and the id.
 - The first promise can write the stanza after the 30s timer and before it settles. The retry waits for settlement so the two writes are not started together. If the promise never settles, the cap fails the row and a late write can still land once, with the row `failed`. That is the current timeout residual.
@@ -199,9 +200,11 @@ The fake client records "stanza handed" when the test says so, emits an ack, a f
 - `retrying` and the two health fields are new on the localhost API. A client that rejects unknown outbox statuses will surface the retry as an error until it accepts `retrying`.
 - The fresh-socket wait does not cover an attempt that was fresh at the start and died after `sendNode`. That attempt is class (b), which is the retry this spec adds.
 
-## Open questions
+## Decisions
 
-1. **Class (b) with no ack, no receipt, and no server echo: resend once with the same id, or fail for a person?** Recommendation: **resend once with the same id.** A new id can duplicate. Failing for a person leaves the 2026-12-10 case as a manual resend whenever the stanza might have been written. The owner decides, including whether the unproven server dedupe is acceptable.
-2. **How many automatic retries, and how long may a `retrying` row wait?** Recommendation: **one retry**, and **3 minutes** outside the quiet window, stored on the row. A second failure is `retry exhausted`. A wait that runs out is `retry wait expired`.
-3. **Is the caller-visible state `retrying`?** Recommendation: **yes**, on `GET /v1/outbox`, included in `outbox_pending`, with the WhatsApp message id on the row. The alternative is to keep `queued` and hide the retry from the caller.
-4. **What is N, and does the first attempt wait for it too?** Recommendation: **15 seconds**, as a constant beside the liveness intervals, and **yes, the first attempt waits**. Fifteen seconds is inside the 35s silence that becomes a 408, so a quiet socket is probed or held instead of spending the only retry on it. A healthy socket whose frames are 30s keepalives will probe on a send in the second half of that gap. 20s and 35s are the other bounds. The retry always waits for a frame that is newer than the failed attempt, whatever N is.
+Approved at Gate A on 2026-12-10, 21:38 Israel time. Nothing below is still open.
+
+1. **Class (b) with no ack, no receipt, and no server echo is resent once with the same id.** If that resend produces a duplicate, it is handled separately. The `outbox_retry` log with `reason: unproven_delivery` is the observation.
+2. **One automatic retry.** A second failure is `retry exhausted`. A `retrying` row waits **3 minutes** outside the quiet window. The deadline is stored on the row. A wait that runs out is `retry wait expired`.
+3. **The caller-visible state is `retrying`.** `GET /v1/outbox` returns it, `outbox_pending` counts it, and the row carries the WhatsApp message id.
+4. **The freshness window is 15 seconds**, a constant beside the liveness intervals. The first attempt waits for it. The retry waits for a frame newer than the failed attempt and inside that window. A quiet healthy socket whose only frames are 30s keepalives probes on a send that lands in the second half of that gap.
