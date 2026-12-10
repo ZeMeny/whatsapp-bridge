@@ -1,6 +1,6 @@
 # SPEC: Safe automatic retry of a timed-out send
 
-> Status: **Draft. Waiting for Gate A.** No plan and no code until Meny approves this spec.
+> Status: **Draft. Waiting for Gate A.** No plan and no code until the owner approves this spec.
 > Written: 2026-12-10.
 > Product behavior: [SPEC.md](SPEC.md). The timeout rule this amends: [PLAN-deaf-socket.md](PLAN-deaf-socket.md). There is no `SPEC-deaf-socket`.
 > Library cited below: `baileys@7.0.0-rc14`, as locked in this repo.
@@ -103,11 +103,11 @@ History sync and an app-state fetch are the wrong check here. Both are extra IQs
 
 The retry always uses the id stored before the first `sendMessage`. The bridge does not mint a second id for the same row.
 
-Baileys' recipient-retry path resends that same id (`sendMessagesAgain` → `relayMessage` with `messageId` set to the original). The protocol names one message by `(chat, fromMe, id)`. This repository does not contain a server test that a second stanza with that id is dropped. The rule is still the same id: a new id is a second message whenever the first stanza did arrive. The residual, if the server does not dedupe, is an open question for Meny.
+Baileys' recipient-retry path resends that same id (`sendMessagesAgain` → `relayMessage` with `messageId` set to the original). The protocol names one message by `(chat, fromMe, id)`. This repository does not contain a server test that a second stanza with that id is dropped. The rule is still the same id: a new id is a second message whenever the first stanza did arrive. The residual, if the server does not dedupe, is an open question for the owner.
 
 ## Proposed behavior
 
-These rules use the recommendations in [Open questions](#open-questions). A different answer from Meny changes the criterion that names it.
+These rules use the recommendations in [Open questions](#open-questions). A different answer from the owner changes the criterion that names it.
 
 **While the attempt is in flight.** The row is `sending`. The 30s budget still fires. Firing it does not mark the row `failed` when a retry is still allowed. The in-flight `send()` is not aborted. A second `send()` is not called until that promise settles, because a late `sendNode` on the first call can still write the stanza. The deaf-socket plan's note stands: `end()` does not reject a `waitForMessage` that is already waiting.
 
@@ -201,7 +201,7 @@ The fake client records "stanza handed" when the test says so, emits an ack, a f
 
 ## Open questions
 
-1. **Class (b) with no ack, no receipt, and no server echo: resend once with the same id, or fail for a person?** Recommendation: **resend once with the same id.** A new id can duplicate. Failing for a person leaves the 2026-12-10 case as a manual resend whenever the stanza might have been written. Meny decides, including whether he accepts the unproven server dedupe.
+1. **Class (b) with no ack, no receipt, and no server echo: resend once with the same id, or fail for a person?** Recommendation: **resend once with the same id.** A new id can duplicate. Failing for a person leaves the 2026-12-10 case as a manual resend whenever the stanza might have been written. The owner decides, including whether the unproven server dedupe is acceptable.
 2. **How many automatic retries, and how long may a `retrying` row wait?** Recommendation: **one retry**, and **3 minutes** outside the quiet window, stored on the row. A second failure is `retry exhausted`. A wait that runs out is `retry wait expired`.
 3. **Is the caller-visible state `retrying`?** Recommendation: **yes**, on `GET /v1/outbox`, included in `outbox_pending`, with the WhatsApp message id on the row. The alternative is to keep `queued` and hide the retry from the caller.
 4. **What is N, and does the first attempt wait for it too?** Recommendation: **15 seconds**, as a constant beside the liveness intervals, and **yes, the first attempt waits**. Fifteen seconds is inside the 35s silence that becomes a 408, so a quiet socket is probed or held instead of spending the only retry on it. A healthy socket whose frames are 30s keepalives will probe on a send in the second half of that gap. 20s and 35s are the other bounds. The retry always waits for a frame that is newer than the failed attempt, whatever N is.
