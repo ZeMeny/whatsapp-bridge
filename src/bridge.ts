@@ -21,6 +21,7 @@ import { saveMediaFile } from "./media/files.js";
 import { Outbox, type EnqueueResult } from "./outbox/outbox.js";
 import { InboundPipeline } from "./pipeline.js";
 import { deleteQrPng, QR_WINDOW_MS, QrWindow, type AccountNotice } from "./sessions/qr.js";
+import { SocketTraffic } from "./sessions/socket-traffic.js";
 import type {
   ConnectionState,
   InboundMessage,
@@ -66,6 +67,8 @@ export class Bridge {
   private socketUp = false;
   private probeEpoch = 0;
   private lastIqFailureAt: string | null = null;
+  private lastProbeOkAt: string | null = null;
+  private readonly traffic = new SocketTraffic();
   private probeStopped = false;
   private cancelProbeTimer: (() => void) | undefined;
   private cancelProbeTimeout: (() => void) | undefined;
@@ -248,6 +251,7 @@ export class Bridge {
   health(): HealthReport {
     const now = this.clock.now();
     const webhook = this.dispatcher.snapshot(now);
+    const traffic = this.traffic.snapshot(now);
     return {
       state: this.client.getState(),
       liveness: this.liveness,
@@ -261,6 +265,11 @@ export class Bridge {
       hebcal_cache_age: this.calendar.cacheAgeMs(now),
       uptime: now - this.startedAt,
       version: this.version,
+      socket_connected_at: traffic.socketConnectedAt,
+      last_frame_at: traffic.lastFrameAt,
+      frames_since_connect: traffic.framesSinceConnect,
+      upserts_since_connect: traffic.upsertsSinceConnect,
+      last_probe_ok_at: this.lastProbeOkAt,
     };
   }
 
@@ -344,6 +353,8 @@ export class Bridge {
       this.unprobedDrops = 0;
       this.probeOkThisSocket = true;
       this.liveness = "ok";
+      this.lastProbeOkAt = new Date(this.clock.now()).toISOString();
+      this.log.info({ event: "liveness_probe_ok" });
       return;
     }
     this.missedProbes += 1;
@@ -488,6 +499,16 @@ export class Bridge {
       }),
     );
     this.unsubscribers.push(
+      this.client.on("frame", () => {
+        this.traffic.frame(this.clock.now());
+      }),
+    );
+    this.unsubscribers.push(
+      this.client.on("upsert", (upsert) => {
+        this.traffic.upsert(upsert.type);
+      }),
+    );
+    this.unsubscribers.push(
       this.client.on("connection", (update) => {
         const previous = this.previousState;
         // A 515 restart reports `connecting` while the login socket opens.
@@ -495,6 +516,7 @@ export class Bridge {
         if (update.state !== "connecting") this.previousState = update.state;
         this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
         if (update.state === "connected") {
+          this.traffic.open(this.clock.now());
           this.nameAttempt = 0;
           this.socketUp = true;
           this.probeOkThisSocket = false;
@@ -502,6 +524,7 @@ export class Bridge {
           this.scheduleProbe();
           void this.resolveNames();
         } else {
+          this.traffic.clear();
           this.clearNameRetry();
           const leftSocket = this.socketUp;
           this.socketUp = false;

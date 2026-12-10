@@ -21,6 +21,10 @@ Do not run a live link from CI. Deployment-specific notes live in a separate pri
 
 Every socket open, including a reconnect, looks up the current WhatsApp Web revision and passes that version to Baileys. The lookup is aborted after 5 seconds. If it does not report a current revision, the bridge uses `2.3000.1056658690` instead of the revision shipped with Baileys, which WhatsApp rejects. Set `account.wa_version` to `[major, minor, revision]` to force a version and skip the lookup. Restart the process to pick up a change. The linked session stays.
 
+## Health
+
+`GET /health` needs no token. Along with the status fields, it reports `socket_connected_at`, `last_frame_at`, `frames_since_connect`, `upserts_since_connect` (`notify` and `append`), and `last_probe_ok_at`. The counts belong to the current socket and reset when the next one opens. A quiet period does not by itself change `liveness`. An answered liveness probe logs `liveness_probe_ok`. A socket close logs `socket_summary` with that socket's lifetime, frame count, upsert counts, and close code.
+
 ## Verify
 
 Node 24 is required.

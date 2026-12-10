@@ -164,6 +164,13 @@ export interface WhatsAppClientEvents {
   connection: ConnectionUpdate;
   /** A new QR payload while the account is `needs_relink`. */
   qr: QrEvent;
+  /** One inbound frame on the current socket. The body is not included. */
+  frame: Record<string, never>;
+  /**
+   * One `messages.upsert` before filtering.
+   * `notify` and `append` are the types /health keeps apart.
+   */
+  upsert: { type: string };
 }
 
 export type Unsubscribe = () => void;

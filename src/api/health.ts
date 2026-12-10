@@ -1,4 +1,5 @@
 import type { ConnectionState } from "../sessions/client.js";
+import type { UpsertCounts } from "../sessions/socket-traffic.js";
 
 /** `deaf` is two missed probes. `degraded` is one. `ok` is a probe that was answered, or none yet. */
 export type Liveness = "ok" | "degraded" | "deaf";
@@ -16,6 +17,15 @@ export interface HealthReport {
   hebcal_cache_age: number | null;
   uptime: number;
   version: string;
+  /** When the current socket opened. Null when none is open. */
+  socket_connected_at: string | null;
+  /** Last inbound frame on the current socket. Null until one arrives. */
+  last_frame_at: string | null;
+  frames_since_connect: number;
+  /** `messages.upsert` events on the current socket. `notify` and `append` only. */
+  upserts_since_connect: UpsertCounts;
+  /** Last answered liveness probe. Stays set when the socket is replaced. */
+  last_probe_ok_at: string | null;
 }
 
 /**
