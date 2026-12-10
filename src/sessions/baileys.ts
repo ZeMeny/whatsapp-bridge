@@ -58,6 +58,7 @@ import {
   type WhatsAppClientEvents,
 } from "./client.js";
 import { disconnectCode, failureReason, redactLogText } from "./failure-reason.js";
+import { SocketTraffic } from "./socket-traffic.js";
 import { applyGroupUpdate, bindGroupCache, GroupMetadataCache } from "./group-metadata.js";
 import { ensurePrivateDir, restrictTree } from "../permissions.js";
 import { QR_WINDOW_MS, QrWindow, deleteQrPng, type AccountNotice } from "./qr.js";
@@ -223,6 +224,11 @@ export interface AdapterSocket {
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void;
   onUpsert(listener: (upsert: AdapterUpsert) => void): void;
   onCreds(listener: () => void): void;
+  /**
+   * One decoded inbound frame (`ws` event `frame` in `lib/Socket/socket.js`).
+   * The listener must not read the body. A test socket may omit this.
+   */
+  onFrame?(listener: () => void): void;
 }
 
 /**
@@ -957,6 +963,13 @@ async function openBaileysSocket(
         });
       });
     },
+    onFrame(listener) {
+      // `onMessageReceived` emits `frame` once per decoded inbound frame.
+      // The body can carry message text, so the listener ignores it.
+      sock.ws?.on("frame", () => {
+        listener();
+      });
+    },
     onCreds(listener) {
       sock.ev.on("creds.update", () => {
         listener();
@@ -996,6 +1009,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private lastCloseCode: number | null = null;
   /** Latest socket this client attached. A close from an older socket is ignored. */
   private lastSocket: AdapterSocket | undefined;
+  /** Frames and upserts on the socket that is open now. Reset on each open. */
+  private readonly traffic = new SocketTraffic();
+  /** The current socket already wrote its close summary. A second close does not. */
+  private socketSummarized = false;
   private intentionalDisconnect = false;
   private pairingStopped = false;
   private requirePairing = false;
@@ -1027,6 +1044,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     message: new Set(),
     connection: new Set(),
     qr: new Set(),
+    frame: new Set(),
+    upsert: new Set(),
   };
   private readonly accountListeners = new Set<(notice: AccountNotice) => void>();
 
@@ -1475,6 +1494,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private attach(socket: AdapterSocket, auth: AuthLoaderResult): void {
     this.lastSocket = socket;
     this.socket = socket;
+    this.socketSummarized = false;
+    this.traffic.clear();
     socket.onConnection((update) => {
       const current =
         this.socket === socket || (this.socket === undefined && this.lastSocket === socket);
@@ -1485,6 +1506,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     socket.onUpsert((upsert) => {
       if (this.socket !== socket) return;
       this.onUpsert(upsert);
+    });
+    socket.onFrame?.(() => {
+      if (this.socket !== socket) return;
+      this.noteFrame();
     });
     socket.onCreds(() => {
       if (this.socket !== socket) return;
@@ -1541,6 +1566,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private async handleOpen(): Promise<void> {
+    this.traffic.open(Date.now());
     this.logReconnect();
     const paired = this.state === "needs_relink" || this.pairRestartPending;
     this.pairRestartPending = false;
@@ -1561,9 +1587,27 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
 
   private logClose(update: AdapterConnectionUpdate): void {
     const statusCode = disconnectCode(update.lastDisconnect?.error) ?? null;
-    this.closedAt = Date.now();
+    const now = Date.now();
+    this.closedAt = now;
     this.lastCloseCode = statusCode;
     this.options.logger?.info({ event: "connection_close", statusCode });
+    if (this.socketSummarized) return;
+    this.socketSummarized = true;
+    const snap = this.traffic.snapshot(now);
+    this.options.logger?.info({
+      event: "socket_summary",
+      lifetimeMs: snap.lifetimeMs,
+      frames: snap.framesSinceConnect,
+      upserts: snap.upsertsSinceConnect,
+      statusCode,
+    });
+    this.traffic.clear();
+  }
+
+  /** One inbound frame. The body is dropped before this runs. */
+  private noteFrame(): void {
+    this.traffic.frame(Date.now());
+    this.emit("frame", {});
   }
 
   /** Close code plus how long the socket stayed down, written when it opens again. */
@@ -1691,6 +1735,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
    * content and its timestamp is within 14 days, or at most 10 minutes ahead.
    */
   private onUpsert(upsert: AdapterUpsert): void {
+    this.traffic.upsert(upsert.type);
+    this.emit("upsert", { type: upsert.type ?? "" });
     if (upsert.type === "notify") {
       this.emitMessages(upsert.messages);
       return;

@@ -15,6 +15,7 @@
  * groupMetadata and never reaches sendNode, so it is not added to `sent`.
  * {@link holdPaused} leaves a `paused` presence pending until {@link releasePaused}.
  * {@link probe} is the cheap liveness IQ. {@link holdProbes} leaves it pending.
+ * {@link receiveFrame} and {@link receiveUpsert} are inbound socket traffic.
  * {@link setLidMapping} is the stored PN-to-LID mapping returned by {@link lidForPn}.
  */
 
@@ -98,6 +99,8 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     message: new Set(),
     connection: new Set(),
     qr: new Set(),
+    frame: new Set(),
+    upsert: new Set(),
   };
 
   getState(): ConnectionState {
@@ -356,6 +359,19 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   injectInbound(message: InboundMessage): void {
     assertInboundMessage(message);
     this.emit("message", copy(message));
+  }
+
+  /** One inbound frame. Nothing about the body is kept. */
+  receiveFrame(): void {
+    this.emit("frame", {});
+  }
+
+  /**
+   * One `messages.upsert`.
+   * `notify` and `append` are counted on /health. Other types are not.
+   */
+  receiveUpsert(type: string): void {
+    this.emit("upsert", { type });
   }
 
   /** Emit one QR payload. The value is the QR string, not a file path. */
