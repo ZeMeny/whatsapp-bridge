@@ -675,6 +675,128 @@ describe("safe send retry", () => {
     }
   });
 
+  it("sends on a stale idle socket as soon as a probe answers", async () => {
+    const idle = await start();
+    try {
+      idle.client.emitFrame();
+      idle.clock.advance(FRESH_SOCKET_MS + 1);
+      await settle();
+      expect(idle.bridge.health().socket_fresh).toBe(false);
+      idle.client.holdProbes();
+      idle.bridge.enqueue({ chatId: GROUP, text: TEXT });
+      idle.clock.advance(0);
+      await settle();
+      expect({ status: statuses(idle.bridge), calls: idle.client.calls.length }).toEqual({
+        status: ["queued"],
+        calls: 0,
+      });
+      idle.clock.advance(1_000);
+      await settle();
+      expect(idle.client.calls.length).toBe(0);
+      idle.client.releaseProbes();
+      await settle();
+      expect({
+        status: statuses(idle.bridge),
+        calls: idle.client.calls.length,
+        fresh: idle.bridge.health().socket_fresh,
+      }).toEqual({ status: ["sent"], calls: 1, fresh: true });
+    } finally {
+      await idle.bridge.close();
+    }
+  });
+
+  it("probes again after a reconnect abandons the in-flight probe", async () => {
+    const { bridge, client, clock } = await start();
+    try {
+      client.holdProbes();
+      client.emitFrame();
+      clock.advance(FRESH_SOCKET_MS + 1);
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        probes: client.probeCalls,
+        calls: client.calls.length,
+      }).toEqual({
+        status: ["queued"],
+        probes: 1,
+        calls: 0,
+      });
+      client.emitConnection({ state: "disconnected" });
+      client.emitConnection({ state: "connected" });
+      client.releaseProbes();
+      clock.advance(FRESH_SOCKET_MS + 1);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        probes: client.probeCalls,
+        calls: client.calls.length,
+      }).toEqual({ status: ["sent"], probes: 2, calls: 1 });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("uses one probe for every chat waiting on a stale socket", async () => {
+    const { bridge, client, clock } = await start();
+    try {
+      client.emitFrame();
+      clock.advance(FRESH_SOCKET_MS + 1);
+      client.holdProbes();
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      bridge.enqueue({ chatId: PN, text: TEXT });
+      bridge.enqueue({ chatId: OTHER, text: TEXT });
+      clock.advance(0);
+      await settle();
+      expect({ probes: client.probeCalls, calls: client.calls.length }).toEqual({
+        probes: 1,
+        calls: 0,
+      });
+      client.releaseProbes();
+      await settle();
+      clock.advance(GAP_MS);
+      await settle();
+      clock.advance(GAP_MS);
+      await settle();
+      expect({
+        probes: client.probeCalls,
+        calls: client.calls.length,
+        status: statuses(bridge),
+      }).toEqual({ probes: 1, calls: 3, status: ["sent", "sent", "sent"] });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("logs the time from send start to the stanza", async () => {
+    const { bridge, client, clock, logs } = await start({ holdBeforeStanza: true });
+    try {
+      bridge.enqueue({ chatId: GROUP, text: TEXT });
+      clock.advance(0);
+      await settle();
+      const id = waId(client);
+      const outboxId = bridge.listOutbox()[0]?.id;
+      clock.advance(1_000);
+      client.finishBeforeStanza();
+      await settle();
+      const line = logs.find((entry) => entry.event === "outbox_stanza");
+      expect(line).toEqual({
+        event: "outbox_stanza",
+        id: outboxId,
+        server: "g.us",
+        wa_id: id,
+        ms: 1_000,
+        queued_ms: 0,
+      });
+      const raw = JSON.stringify(line);
+      expect(raw).not.toContain(TEXT);
+      expect(raw).not.toContain(GROUP);
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it("waits for a fresh frame", async () => {
     const held = await start();
     try {

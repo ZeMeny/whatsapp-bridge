@@ -109,6 +109,8 @@ export class Outbox {
   private readonly inflightChats = new Set<string>();
   /** Server of the JID handed to the socket, keyed by outbox id. */
   private readonly sendServer = new Map<string, string>();
+  /** Clock time of `outbox_send_start`, keyed by outbox id. */
+  private readonly sendStartedAt = new Map<string, number>();
 
   constructor(
     private readonly options: {
@@ -293,6 +295,7 @@ export class Outbox {
     try {
       const destination = await this.destinationFor(started.chatId);
       this.noteServer(started, destination);
+      this.sendStartedAt.set(started.id, now);
       this.logSend("outbox_send_start", started);
       const sent = await this.sendRow(started, destination);
       cancelTimeout();
@@ -777,10 +780,29 @@ export class Outbox {
     if (id.trim() === "") return;
     this.seenStanza.add(id);
     const row = this.rowByWaId(id);
-    if (!row || row.stanzaState === "handed") return;
+    if (!row) return;
+    this.logStanza(row, id);
+    if (row.stanzaState === "handed") return;
     if (row.status === "sending" || row.status === "retrying") {
       this.options.db.updateOutbox(row.id, { stanzaState: "handed" });
     }
+  }
+
+  /** Milliseconds from send start to the message stanza. No body and no full JID. */
+  private logStanza(row: OutboxRow, waId: string): void {
+    const started = this.sendStartedAt.get(row.id);
+    if (started === undefined) return;
+    this.sendStartedAt.delete(row.id);
+    const payload: Record<string, unknown> = {
+      event: "outbox_stanza",
+      id: row.id,
+      server: this.sendServer.get(row.id) ?? jidServer(row.chatId),
+      wa_id: waId,
+      ms: Math.max(0, this.options.clock.now() - started),
+    };
+    const queued = Date.parse(row.createdAt);
+    if (!Number.isNaN(queued)) payload.queued_ms = Math.max(0, started - queued);
+    this.options.logger?.info?.(payload);
   }
 
   private onErrorAck(waId: string, code: string): void {
