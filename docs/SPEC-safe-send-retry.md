@@ -3,6 +3,7 @@
 > Status: **Approved at Gate A on 2026-12-10, 21:38 Israel time.** Plan: [PLAN-safe-send-retry.md](PLAN-safe-send-retry.md). No code until Gate B.
 > Written: 2026-12-10.
 > Updated: 2026-12-10 — Gate A accepted same-id resend when delivery is unproven, one retry, a 3-minute wait, status `retrying`, and a 15-second freshness window. If a same-id resend produces a duplicate, that is a separate change. The retry log is how that duplicate is noticed.
+> Updated: 2026-12-17 — A 479 ack after the send has already resolved is `unconfirmed`, not `failed`. See [SPEC-unconfirmed-error-ack.md](SPEC-unconfirmed-error-ack.md).
 > Updated: 2026-12-10 — A send on a socket that is not fresh probes immediately with a ping. The answer is a fresh frame, so the send does not wait for the next keepalive. A rejection or a timeout still waits. Waiting sends share one probe. A reconnect clears an abandoned probe.
 > Product behavior: [SPEC.md](SPEC.md). The timeout rule this amends: [PLAN-deaf-socket.md](PLAN-deaf-socket.md). There is no `SPEC-deaf-socket`.
 > Library cited below: `baileys@7.0.0-rc14`, as locked in this repo.
@@ -85,7 +86,7 @@ The hook is active for the whole attempt. It records whether `sendNode` was ente
 
 **(b) The stanza may have been written.** The hook saw the `message` stanza, or the hook was not active for the whole attempt. A timeout, a thrown 408 or 428, or a dropped socket after that point stays in this class. The bridge looks for delivery evidence before it sends again. It sends again only with the same id, and only when that evidence is absent.
 
-An ack with `attrs.error` is a final failure in either class. The server saw a stanza and rejected it. 463 (account restricted / missing tctoken) and 479 (smax-invalid) stay failed. The row is not retried.
+An ack with `attrs.error` is a final failure in either class while the send has not resolved. The server saw a stanza and rejected it. 463 (account restricted / missing tctoken) stays failed, and so does 479 before the send resolves. The row is not retried. A 479 that arrives after the send has already resolved, with the stanza handed, is `unconfirmed` instead. See [SPEC-unconfirmed-error-ack.md](SPEC-unconfirmed-error-ack.md).
 
 Absence of the hook is class (b). A missing observation is never treated as "safe, the stanza was not written."
 
@@ -166,7 +167,7 @@ The fake client records "stanza handed" when the test says so, emits an ack, a f
 - [ ] Given a send that times out before the fake reports a message stanza: the row becomes `retrying`, the WhatsApp id is unchanged, `attempts` is unchanged, `outbox.failed` is not emitted, and `send` has been called once. After that promise settles and the socket is fresh, `send` is called once more with the same id, and the row ends `sent`.
 - [ ] Given the same timeout while the first promise is still pending: a second `send` is not called. Given the promise then resolves: the row is `sent` and the retry is not sent.
 - [ ] Given the hook never ran, or the fake reports the message stanza was handed over: the timeout does not mint a new id. With no ack, no receipt, and no server fromMe upsert, the one retry uses the stored id. With a clean ack for that id, or a receipt at `SERVER_ACK` or above, or a fromMe upsert that the test marks as the server's, the row is `sent` and `send` is not called again.
-- [ ] Given an ack with `error` (including 463 and 479): the row is `failed`, it is not retried, and `outbox.failed` is emitted.
+- [ ] Given an ack with `error` before the send resolves, or any code other than 479 after it resolves (including 463): the row is `failed`, it is not retried, and `outbox.failed` is emitted. A 479 after a resolved send whose stanza was handed is `unconfirmed`, not `failed`. See [SPEC-unconfirmed-error-ack.md](SPEC-unconfirmed-error-ack.md).
 - [ ] Given the retry itself times out or fails: the row is `failed` with `retry exhausted`. A further `send` is not called.
 - [ ] Given `retrying` and no fresh frame for 3 minutes outside the quiet window: the row is `failed` with `retry wait expired`. A restart in the middle of that wait keeps the same deadline and the same id. Time inside the quiet window does not consume the 3 minutes.
 - [ ] Given two rows in one chat: the newer row is not sent while the older is `sending` or `retrying`. Another chat's fresh send still goes out.

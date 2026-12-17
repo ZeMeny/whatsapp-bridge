@@ -180,6 +180,14 @@ export class Bridge {
           chat_id: row.chatId,
         });
       },
+      onUnconfirmed: (row) => {
+        void dispatcher.deliver(config.routing.default, {
+          type: "outbox.unconfirmed",
+          account: config.account.name,
+          id: row.id,
+          chat_id: row.chatId,
+        });
+      },
     });
     const bridge = new Bridge(
       config,

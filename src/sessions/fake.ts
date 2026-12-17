@@ -37,6 +37,7 @@ import {
   type PresenceUpdate,
   type SendResult,
   type Unsubscribe,
+  type ReceiptKind,
   type WhatsAppClient,
   type WhatsAppClientEvents,
 } from "./client.js";
@@ -467,14 +468,22 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.emit("ack", { id });
   }
 
-  /** Server ack with `error`. 463 and 479 are final. */
+  /** `CB:ack` whose `error` attribute is the server code. */
   ackError(id: string, code: number): void {
     this.emit("ack", { id, error: String(code) });
   }
 
-  /** Receipt at SERVER_ACK or above. */
-  emitReceipt(id: string): void {
-    this.emit("receipt", { id });
+  /**
+   * Baileys `messages.update` status ERROR.
+   * The literal string is the status name, not the server code.
+   */
+  emitStatusError(id: string): void {
+    this.emit("ack", { id, error: "ERROR" });
+  }
+
+  /** Receipt at SERVER_ACK or above. `kind` defaults to a delivery receipt. */
+  emitReceipt(id: string, kind: ReceiptKind = "delivery"): void {
+    this.emit("receipt", { id, kind });
   }
 
   /** fromMe upsert the test marks as the server's, not the local append. */

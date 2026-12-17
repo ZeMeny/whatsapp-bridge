@@ -265,7 +265,8 @@ describe("safe send retry", () => {
   });
 
   it("fails an error ack that arrives after the send resolves", async () => {
-    for (const code of [463, 479]) {
+    // 479 after a resolved send is unconfirmed. See unconfirmed-error-ack.test.ts.
+    for (const code of [463]) {
       const { bridge, client, clock, posts } = await start({ holdSends: true });
       try {
         bridge.enqueue({ chatId: GROUP, text: TEXT });

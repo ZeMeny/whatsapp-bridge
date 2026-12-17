@@ -56,6 +56,7 @@ import {
   type OutboundMessage,
   type PresenceUpdate,
   type QuotedMessage,
+  type ReceiptKind,
   type SendResult,
   type Unsubscribe,
   type WhatsAppClient,
@@ -233,8 +234,8 @@ export interface AdapterSocket {
   onHookTrace?(listener: () => void): void;
   /** Server ack, including one with `error`. */
   onAck?(listener: (ack: { id: string; error?: string }) => void): void;
-  /** Receipt at SERVER_ACK or above. */
-  onReceipt?(listener: (receipt: { id: string }) => void): void;
+  /** Receipt at SERVER_ACK or above. `kind` is delivery, read, server_ack, or participant. */
+  onReceipt?(listener: (receipt: { id: string; kind: ReceiptKind }) => void): void;
   /** fromMe upsert whose status is the server's. */
   onServerEcho?(listener: (echo: { id: string }) => void): void;
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void;
@@ -941,6 +942,70 @@ async function resolveWaWebVersion(
 }
 
 /**
+ * Maps Baileys ack and receipt events onto the transport.
+ * `messages.update` status ERROR is not a server code. A numeric CB:ack
+ * in the same turn replaces it, whichever event arrives first.
+ */
+export class BaileysDeliverySignals {
+  private readonly codes = new Map<string, string>();
+  private readonly errorStatus = proto.WebMessageInfo.Status.ERROR ?? 0;
+  private readonly serverAckStatus = proto.WebMessageInfo.Status.SERVER_ACK ?? 2;
+  private readonly deliveryAck = proto.WebMessageInfo.Status.DELIVERY_ACK ?? 3;
+  private readonly readStatus = proto.WebMessageInfo.Status.READ ?? 4;
+  private readonly playedStatus = proto.WebMessageInfo.Status.PLAYED ?? 5;
+
+  constructor(
+    private readonly emit: {
+      ack: (ack: { id: string; error?: string }) => void;
+      receipt: (receipt: { id: string; kind: ReceiptKind }) => void;
+    },
+  ) {}
+
+  /** `CB:ack,class:message`. No error means the server accepted the stanza. */
+  serverAck(id: string, error: string | undefined): void {
+    if (id === "") return;
+    if (error === undefined || error === "") {
+      this.emit.ack({ id });
+      return;
+    }
+    this.codes.set(id, error);
+    this.emit.ack({ id, error });
+  }
+
+  /** One `messages.update` status. ERROR waits so a server code in this turn wins. */
+  statusUpdate(id: string, status: number): void {
+    if (id === "") return;
+    if (status === this.errorStatus) {
+      const known = this.codes.get(id);
+      if (known !== undefined && known !== "ERROR") return;
+      if (known === "ERROR") return;
+      this.codes.set(id, "ERROR");
+      queueMicrotask(() => {
+        if (this.codes.get(id) !== "ERROR") return;
+        this.emit.ack({ id, error: "ERROR" });
+      });
+      return;
+    }
+    const kind = this.kindForStatus(status);
+    if (!kind) return;
+    this.emit.receipt({ id, kind });
+  }
+
+  /** One `message-receipt.update` participant. */
+  participantReceipt(id: string): void {
+    if (id === "") return;
+    this.emit.receipt({ id, kind: "participant" });
+  }
+
+  private kindForStatus(status: number): ReceiptKind | undefined {
+    if (status === this.serverAckStatus) return "server_ack";
+    if (status === this.deliveryAck) return "delivery";
+    if (status === this.readStatus || status === this.playedStatus) return "read";
+    return undefined;
+  }
+}
+
+/**
  * Cheap liveness IQ. Same ping the socket keepalive sends (`xmlns: w:p`).
  * A usync `onWhatsApp` query did not answer reliably on an idle socket.
  */
@@ -971,7 +1036,7 @@ async function openBaileysSocket(
   const stanzaListeners = new Set<(id: string) => void>();
   const traceListeners = new Set<() => void>();
   const ackListeners = new Set<(ack: { id: string; error?: string }) => void>();
-  const receiptListeners = new Set<(receipt: { id: string }) => void>();
+  const receiptListeners = new Set<(receipt: { id: string; kind: ReceiptKind }) => void>();
   const echoListeners = new Set<(echo: { id: string }) => void>();
   const logger = createStanzaHookLogger(
     (id) => {
@@ -1031,33 +1096,34 @@ async function openBaileysSocket(
   });
   const serverAck = proto.WebMessageInfo.Status.SERVER_ACK ?? 2;
   const pendingStatus = proto.WebMessageInfo.Status.PENDING ?? 1;
-  const errorStatus = proto.WebMessageInfo.Status.ERROR ?? 0;
+  const signals = new BaileysDeliverySignals({
+    ack: (ack) => {
+      for (const listener of ackListeners) listener(ack);
+    },
+    receipt: (receipt) => {
+      for (const listener of receiptListeners) listener(receipt);
+    },
+  });
   sock.ws?.on("CB:ack,class:message", (node) => {
     const attrs = node.attrs;
     const id = typeof attrs.id === "string" ? attrs.id : "";
     if (id === "") return;
     const error = attrs.error;
-    const ack = error === undefined || error === "" ? { id } : { id, error: String(error) };
-    for (const listener of ackListeners) listener(ack);
+    signals.serverAck(id, error === undefined || error === "" ? undefined : String(error));
   });
   sock.ev.on("messages.update", (updates) => {
     for (const update of updates) {
       const id = update.key.id ?? "";
       const status = update.update.status;
       if (id === "" || typeof status !== "number") continue;
-      if (status === errorStatus) {
-        for (const listener of ackListeners) listener({ id, error: "ERROR" });
-        continue;
-      }
-      if (status < serverAck) continue;
-      for (const listener of receiptListeners) listener({ id });
+      signals.statusUpdate(id, status);
     }
   });
   sock.ev.on("message-receipt.update", (updates) => {
     for (const update of updates) {
       const id = update.key.id ?? "";
       if (id === "") continue;
-      for (const listener of receiptListeners) listener({ id });
+      signals.participantReceipt(id);
     }
   });
   return {

@@ -9,6 +9,7 @@ import type {
   MediaKind,
   OutboundMessage,
   OutboundQuote,
+  ReceiptKind,
   WhatsAppClient,
 } from "../sessions/client.js";
 import {
@@ -73,8 +74,10 @@ class SendAbandoned extends Error {
  * stanza, or when delivery is still unproven. A hook that emits no trace is unproven.
  * The 30s timer does not fail the row while the first send is still in flight.
  * A success of that send marks the row `sent` from `sending`, `retrying`, or `failed`,
- * and does not start another send. An error ack fails the row even after it is `sent`.
- * A late rejection leaves a failed row failed.
+ * and does not start another send. A 479 ack after that resolve, when the stanza was
+ * handed, is `unconfirmed` until a receipt or echo. Any other error ack fails the row,
+ * including one that arrives after `sent`. `ERROR` is not a server code. A late
+ * rejection leaves a failed row failed.
  * Exit fails `sending` and leaves `retrying`. A restart retries a stored clear row
  * and fails an unclassified `sending` row.
  * Within one chat, only one send is in flight. A `retrying` row stays the head.
@@ -100,6 +103,15 @@ export class Outbox {
   private readonly delivered = new Set<string>();
   /** WhatsApp ids whose ack carried `error`. */
   private readonly errorAck = new Set<string>();
+  /**
+   * Server ack code for a WhatsApp id.
+   * `ERROR` is Baileys' status name and loses to a numeric code.
+   */
+  private readonly serverCodes = new Map<string, string>();
+  /** Outbox id and receipt kind already written as `outbox_receipt`. */
+  private readonly loggedReceipts = new Set<string>();
+  /** Rows whose send() already resolved to sent. A later 479 can still be unconfirmed. */
+  private readonly sendResolved = new Set<string>();
   /** Frame must be strictly newer than this instant before a retry send. */
   private readonly retryFrameAfter = new Map<string, number>();
   /** When a still-pending `sending` row becomes `retry wait expired`. */
@@ -122,6 +134,8 @@ export class Outbox {
       jitterMs?: number;
       account?: string;
       onFailed?: (row: { id: string; chatId: string }) => void;
+      /** A 479 after a resolved send. The bridge posts `outbox.unconfirmed`. */
+      onUnconfirmed?: (row: { id: string; chatId: string }) => void;
       /** A pre-sendNode timeout. The bridge records it on /health. */
       onIqTimeout?: () => void;
       /** Epoch ms of the newest decoded frame, if this socket has one. */
@@ -147,13 +161,13 @@ export class Outbox {
     });
     this.options.client.on("ack", (event) => {
       if (event.error) this.onErrorAck(event.id, event.error);
-      else this.onDelivered(event.id);
+      else this.onDelivered(event.id, "server_ack");
     });
     this.options.client.on("receipt", (event) => {
-      this.onDelivered(event.id);
+      this.onDelivered(event.id, event.kind ?? "delivery");
     });
     this.options.client.on("serverEcho", (event) => {
-      this.onDelivered(event.id);
+      this.onDelivered(event.id, "echo");
     });
   }
 
@@ -332,7 +346,8 @@ export class Outbox {
         !current ||
         current.status === "cancelled" ||
         current.status === "sent" ||
-        current.status === "failed"
+        current.status === "failed" ||
+        current.status === "unconfirmed"
       ) {
         this.forgetSend(started.id);
         return;
@@ -520,7 +535,8 @@ export class Outbox {
     if (
       current.status === "failed" ||
       current.status === "sent" ||
-      current.status === "cancelled"
+      current.status === "cancelled" ||
+      current.status === "unconfirmed"
     ) {
       return;
     }
@@ -720,7 +736,8 @@ export class Outbox {
     if (
       current.status === "sent" ||
       current.status === "cancelled" ||
-      current.status === "failed"
+      current.status === "failed" ||
+      current.status === "unconfirmed"
     ) {
       return;
     }
@@ -760,10 +777,12 @@ export class Outbox {
     if (this.sealed.has(row.id)) return;
     const current = this.options.db.getOutbox(row.id);
     if (!current || current.status === "cancelled" || current.status === "sent") return;
+    if (current.status === "unconfirmed") return;
     if (current.status === "failed" && this.terminalError(current.error)) return;
     this.clearCap(row.id);
     this.storeOutbound(row, sent);
     this.options.db.updateOutbox(row.id, { status: "sent", attempts: 0, error: undefined });
+    this.sendResolved.add(row.id);
     this.logSend("outbox_sent", current);
     this.retryFrameAfter.delete(row.id);
   }
@@ -805,33 +824,144 @@ export class Outbox {
     this.options.logger?.info?.(payload);
   }
 
+  /**
+   * Baileys emits status ERROR before the CB:ack listener sees the server code.
+   * Hold ERROR until this turn ends so a numeric code in the same turn wins.
+   */
   private onErrorAck(waId: string, code: string): void {
+    if (waId.trim() === "") return;
+    if (code === "ERROR") {
+      const known = this.serverCodes.get(waId);
+      if (known !== undefined && known !== "ERROR") return;
+      if (known === "ERROR") return;
+      this.serverCodes.set(waId, "ERROR");
+      queueMicrotask(() => {
+        if (this.serverCodes.get(waId) !== "ERROR") return;
+        this.applyErrorAck(waId, "ERROR");
+      });
+      return;
+    }
+    const previous = this.serverCodes.get(waId);
+    this.serverCodes.set(waId, code);
+    if (previous !== undefined && previous !== "ERROR") return;
+    this.applyErrorAck(waId, code);
+  }
+
+  private applyErrorAck(waId: string, code: string): void {
     const row = this.rowByWaId(waId);
-    if (!row || row.status === "cancelled" || row.status === "failed") return;
-    if (row.status !== "sending" && row.status !== "retrying" && row.status !== "sent") return;
+    if (!row || row.status === "cancelled" || row.status === "unconfirmed") return;
+    const placeholder = row.status === "failed" && row.error === "ack error ERROR";
+    if (row.status === "failed" && !placeholder) return;
+    if (
+      row.status !== "sending" &&
+      row.status !== "retrying" &&
+      row.status !== "sent" &&
+      !placeholder
+    ) {
+      return;
+    }
+    const resolved = row.status === "sent" || (placeholder && this.sendResolved.has(row.id));
+    if (code === "479" && resolved && row.stanzaState === "handed") {
+      this.errorAck.add(waId);
+      this.sealed.delete(row.id);
+      this.markUnconfirmed(row, code);
+      return;
+    }
     this.errorAck.add(waId);
     this.sealed.add(row.id);
     this.failAck(row, code);
   }
 
-  /** An error ack is final, including one that arrives after the write resolved. */
+  /**
+   * A 479 after the write resolved.
+   * A delivery, read, participant receipt, or echo already seen while the row
+   * was `sent` confirms it in this turn, and the unconfirmed webhook is skipped.
+   * A server ack alone does not.
+   */
+  private markUnconfirmed(row: OutboxRow, code: string): void {
+    const current = this.options.db.getOutbox(row.id);
+    if (!current || current.status === "cancelled") return;
+    const reason = `ack error ${code} after send`;
+    if (current.status === "unconfirmed" && current.error === reason) return;
+    this.options.db.updateOutbox(row.id, { status: "unconfirmed", error: reason });
+    if (this.hasConfirmingReceipt(row.id)) {
+      this.confirm(row);
+      return;
+    }
+    this.options.logger?.info?.({
+      event: "outbox_unconfirmed",
+      id: row.id,
+      server: this.sendServer.get(row.id) ?? jidServer(row.chatId),
+      code,
+    });
+    this.options.onUnconfirmed?.({ id: row.id, chatId: row.chatId });
+  }
+
+  /** A device receipt or echo recorded for this row, including one from before the 479. */
+  private hasConfirmingReceipt(outboxId: string): boolean {
+    return (["delivery", "read", "participant", "echo"] as const).some((kind) =>
+      this.loggedReceipts.has(`${outboxId}\0${kind}`),
+    );
+  }
+
+  /**
+   * An error ack is final, including one that arrives after the write resolved.
+   * A placeholder `ERROR` is replaced by the server code without a second webhook.
+   */
   private failAck(row: OutboxRow, code: string): void {
     const current = this.options.db.getOutbox(row.id);
-    if (!current || current.status === "failed" || current.status === "cancelled") return;
+    if (!current || current.status === "cancelled" || current.status === "unconfirmed") return;
     const reason = `ack error ${code}`;
+    if (current.status === "failed") {
+      if (current.error === "ack error ERROR") {
+        this.options.db.updateOutbox(row.id, { error: reason });
+      }
+      return;
+    }
     this.options.db.updateOutbox(row.id, { status: "failed", error: reason });
     this.logSend("outbox_failed", current, reason);
     this.options.onFailed?.({ id: row.id, chatId: row.chatId });
   }
 
-  private onDelivered(waId: string): void {
-    if (waId.trim() === "" || this.errorAck.has(waId)) return;
-    this.delivered.add(waId);
+  private onDelivered(waId: string, kind: ReceiptKind): void {
+    if (waId.trim() === "") return;
     const row = this.rowByWaId(waId);
+    if (row) this.noteReceipt(row, kind);
+    if (row?.status === "unconfirmed") {
+      if (!confirmsUnconfirmed(kind)) return;
+      this.delivered.add(waId);
+      this.confirm(row);
+      return;
+    }
+    if (this.errorAck.has(waId)) return;
+    this.delivered.add(waId);
     if (!row || this.sealed.has(row.id)) return;
     if (row.status !== "sending" && row.status !== "retrying" && row.status !== "failed") return;
     if (row.status === "failed" && this.terminalError(row.error)) return;
     this.markSent(row, { id: waId, chatId: row.chatId });
+  }
+
+  /** The first receipt of each kind. The line has no message body. */
+  private noteReceipt(row: OutboxRow, kind: ReceiptKind): void {
+    const key = `${row.id}\0${kind}`;
+    if (this.loggedReceipts.has(key)) return;
+    this.loggedReceipts.add(key);
+    this.options.logger?.info?.({
+      event: "outbox_receipt",
+      id: row.id,
+      kind,
+    });
+  }
+
+  /** A device receipt or a server echo. A clean server ack does not confirm. */
+  private confirm(row: OutboxRow): void {
+    const current = this.options.db.getOutbox(row.id);
+    if (!current || current.status !== "unconfirmed") return;
+    this.clearCap(row.id);
+    this.options.db.updateOutbox(row.id, { status: "sent", attempts: 0, error: undefined });
+    this.sendResolved.add(row.id);
+    this.logSend("outbox_confirmed", current);
+    this.retryFrameAfter.delete(row.id);
   }
 
   private rowByWaId(waId: string): OutboxRow | undefined {
@@ -857,10 +987,12 @@ export class Outbox {
     this.sendServer.set(row.id, jidServer(chatId));
   }
 
-  /** Drop per-send bookkeeping once the send has settled. */
+  /**
+   * Drop the in-flight flag once the send has settled.
+   * The destination server stays, so a later ack logs the JID handed to the socket.
+   */
   private forgetSend(id: string): void {
     this.sendAbandoned.delete(id);
-    this.sendServer.delete(id);
   }
 
   private logSend(event: string, row: OutboxRow, reason?: string): void {
@@ -1064,6 +1196,11 @@ function quoteBody(message: StoredMessage): string {
   if (caption !== undefined && caption.trim() !== "") return caption;
   if (message.media) return QUOTE_PLACEHOLDER[message.media.kind];
   return "[message]";
+}
+
+/** Delivery, read, a participant receipt, or an echo. A server ack is not enough. */
+function confirmsUnconfirmed(kind: ReceiptKind): boolean {
+  return kind === "delivery" || kind === "read" || kind === "participant" || kind === "echo";
 }
 
 function jidServer(jid: string): string {

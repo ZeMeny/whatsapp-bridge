@@ -117,7 +117,9 @@ async function dispatch(
         io,
         await api(base, token, "DELETE", `/v1/outbox/${encodeURIComponent(cancel)}`),
       );
-    return print(io, await api(base, token, "GET", "/v1/outbox"));
+    const status = flags.get("status")?.[0];
+    const query = status ? `?status=${encodeURIComponent(status)}` : "";
+    return print(io, await api(base, token, "GET", `/v1/outbox${query}`));
   }
   if (command === "media") {
     const response = await api(base, token, "POST", "/v1/media/download", {
@@ -213,7 +215,7 @@ function usage(): string {
     "wab chats --q TEXT",
     "wab history --chat CHAT --limit N",
     "wab send --chat CHAT --text TEXT [--reply-to ID] [--mention JID] [--file PATH] [--no-hold]",
-    "wab outbox [--cancel ID]",
+    "wab outbox [--status STATUS] [--cancel ID]",
     "wab media download --chat CHAT --id ID",
     "wab qr",
     "wab pair",
