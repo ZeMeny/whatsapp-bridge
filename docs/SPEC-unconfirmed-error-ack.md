@@ -39,14 +39,14 @@ The adapter maps that update to an ack whose `error` is the literal string `ERRO
 - `unconfirmed` applies only when the code is `479`, the row status is `sent`, and `stanza_state` is `handed`. The send promise has resolved and the stanza was handed to the socket.
 - A `479` while the send is still in flight stays `failed`, even if the stanza is already `handed`.
 - Any other code after resolve, including `463` and a lone `ERROR`, stays `failed` with no retry.
-- A delivery receipt, a read receipt (including played), a participant receipt, or a server echo marks `unconfirmed` as `sent`. A clean server ack is logged as `server_ack` and does not leave `unconfirmed`. The 479 is itself a server ack, and it is not evidence a device got the message.
+- A delivery receipt, a read receipt (including played), a participant receipt, or a server echo marks `unconfirmed` as `sent`. One of those that arrived while the row was still `sent` confirms the later 479 in the same turn, and `outbox.unconfirmed` is not sent. A clean server ack is logged as `server_ack` and does not leave `unconfirmed`. The 479 is itself a server ack, and it is not evidence a device got the message.
 - `errorAck` still records the id. It does not block that later receipt or echo.
 - `unconfirmed` is not retried and does not become `sent` because time passed or because `send()` settled again.
 
 ## Acceptance criteria
 
 - [x] The recorded error is the server ack code. When both the `CB:ack` error (for example 479) and Baileys' `messages.update` `ERROR` arrive for one id, the row stores `ack error 479`, never `ack error ERROR`. After a resolved send the stored error is `ack error 479 after send`.
-- [x] A 479 error ack for a row whose send already resolved (status `sent`, `stanza_state` `handed`) sets status `unconfirmed` with error `ack error 479 after send`. It logs `outbox_unconfirmed` with id, server, and code. No retry and no `outbox.failed` webhook. An `outbox.unconfirmed` webhook goes to the default route, with the same fields as `outbox.failed` (`type`, `account`, `id`, `chat_id`).
+- [x] A 479 error ack for a row whose send already resolved (status `sent`, `stanza_state` `handed`) sets status `unconfirmed` with error `ack error 479 after send`. It logs `outbox_unconfirmed` with id, server, and code. The server is the JID handed to the socket. No retry and no `outbox.failed` webhook. An `outbox.unconfirmed` webhook goes to the default route, with the same fields as `outbox.failed` (`type`, `account`, `id`, `chat_id`). A delivery, read, participant receipt, or echo already recorded for that row returns it to `sent` in the same turn, and that webhook is not sent. A prior server ack does not.
 - [x] A delivery or read receipt, a participant receipt, or a server echo for an unconfirmed row's WhatsApp id marks it `sent` and logs `outbox_confirmed`. `errorAck` does not block this.
 - [x] An error ack before the send resolved, and any other code after resolve (for example 463), still marks the row `failed` with no retry. A late success after `failed` still marks `sent` (the issue-21 rule). The same-id retry and the Shabbat hold are unchanged.
 - [x] The first receipt of each kind per outbox row is logged as `outbox_receipt` with `id` and `kind` of `server_ack`, `delivery`, `read`, `participant`, or `echo`, and with no message body.

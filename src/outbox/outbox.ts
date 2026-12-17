@@ -872,13 +872,22 @@ export class Outbox {
     this.failAck(row, code);
   }
 
-  /** A 479 after the write resolved. The row waits for a receipt or an echo. */
+  /**
+   * A 479 after the write resolved.
+   * A delivery, read, participant receipt, or echo already seen while the row
+   * was `sent` confirms it in this turn, and the unconfirmed webhook is skipped.
+   * A server ack alone does not.
+   */
   private markUnconfirmed(row: OutboxRow, code: string): void {
     const current = this.options.db.getOutbox(row.id);
     if (!current || current.status === "cancelled") return;
     const reason = `ack error ${code} after send`;
     if (current.status === "unconfirmed" && current.error === reason) return;
     this.options.db.updateOutbox(row.id, { status: "unconfirmed", error: reason });
+    if (this.hasConfirmingReceipt(row.id)) {
+      this.confirm(row);
+      return;
+    }
     this.options.logger?.info?.({
       event: "outbox_unconfirmed",
       id: row.id,
@@ -886,6 +895,13 @@ export class Outbox {
       code,
     });
     this.options.onUnconfirmed?.({ id: row.id, chatId: row.chatId });
+  }
+
+  /** A device receipt or echo recorded for this row, including one from before the 479. */
+  private hasConfirmingReceipt(outboxId: string): boolean {
+    return (["delivery", "read", "participant", "echo"] as const).some((kind) =>
+      this.loggedReceipts.has(`${outboxId}\0${kind}`),
+    );
   }
 
   /**
@@ -971,10 +987,12 @@ export class Outbox {
     this.sendServer.set(row.id, jidServer(chatId));
   }
 
-  /** Drop per-send bookkeeping once the send has settled. */
+  /**
+   * Drop the in-flight flag once the send has settled.
+   * The destination server stays, so a later ack logs the JID handed to the socket.
+   */
   private forgetSend(id: string): void {
     this.sendAbandoned.delete(id);
-    this.sendServer.delete(id);
   }
 
   private logSend(event: string, row: OutboxRow, reason?: string): void {

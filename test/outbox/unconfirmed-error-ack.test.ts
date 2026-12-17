@@ -21,6 +21,8 @@ import {
 } from "../helpers.js";
 
 const GROUP = "120363012345678901@g.us";
+const PN = "972501234567@s.whatsapp.net";
+const LID = "1234567890@lid";
 const TEXT = "See you Monday";
 const SEND_TIMEOUT_MS = 5_000;
 const GAP_MS = 4_000;
@@ -262,6 +264,87 @@ describe("late 479 error ack", () => {
     }
   });
 
+  it.each(["delivery", "read", "participant", "echo"] as const)(
+    "a %s recorded while the row was sent confirms the later 479",
+    async (kind) => {
+      const { bridge, client, logs, posts, id, outboxId } = await resolvedSend();
+      try {
+        if (kind === "echo") client.emitServerEcho(id);
+        else client.emitReceipt(id, kind);
+        await settle();
+        expect(statuses(bridge)).toEqual(["sent"]);
+        emitAckPair(client, id, "error-first", 479);
+        await settle();
+        expect({
+          status: statuses(bridge),
+          error: bridge.listOutbox()[0]?.error,
+          calls: client.calls.length,
+          failed: ofType(posts, "outbox.failed").length,
+          unconfirmed: ofType(posts, "outbox.unconfirmed").length,
+        }).toEqual({
+          status: ["sent"],
+          error: undefined,
+          calls: 1,
+          failed: 0,
+          unconfirmed: 0,
+        });
+        expect(logs.some((line) => line.event === "outbox_unconfirmed")).toBe(false);
+        expect(logs.find((line) => line.event === "outbox_confirmed")).toMatchObject({
+          id: outboxId,
+          server: "g.us",
+        });
+      } finally {
+        await bridge.close();
+      }
+    },
+  );
+
+  it("a server ack before the 479 leaves the row unconfirmed", async () => {
+    const { bridge, client, posts, id } = await resolvedSend();
+    try {
+      client.ack(id);
+      await settle();
+      emitAckPair(client, id, "code-first", 479);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        error: bridge.listOutbox()[0]?.error,
+        calls: client.calls.length,
+        failed: ofType(posts, "outbox.failed").length,
+        unconfirmed: ofType(posts, "outbox.unconfirmed").length,
+      }).toEqual({
+        status: ["unconfirmed"],
+        error: "ack error 479 after send",
+        calls: 1,
+        failed: 0,
+        unconfirmed: 1,
+      });
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("logs the LID server the socket was given", async () => {
+    const { bridge, client, clock, logs } = await start({ holdSends: true });
+    try {
+      client.setLidMapping(PN, LID);
+      bridge.enqueue({ chatId: PN, text: TEXT });
+      clock.advance(0);
+      await settle();
+      const id = waId(client);
+      client.releaseSend();
+      await settle();
+      client.ackError(id, 479);
+      await settle();
+      const noted = logs.find((line) => line.event === "outbox_unconfirmed");
+      expect(noted).toMatchObject({ server: "lid" });
+      expect(JSON.stringify(noted)).not.toContain(PN);
+      expect(JSON.stringify(noted)).not.toContain(TEXT);
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it("returns unconfirmed from the API and the CLI", async () => {
     const { bridge, client, dir, id, outboxId } = await resolvedSend();
     try {
@@ -367,6 +450,31 @@ describe("unchanged error ack rules", () => {
       }
     },
   );
+
+  it("fails a lone ERROR after the send resolves and does not retry", async () => {
+    const { bridge, client, clock, posts, id } = await resolvedSend();
+    try {
+      client.emitStatusError(id);
+      await settle();
+      clock.advance(GAP_MS + SEND_TIMEOUT_MS + RETRY_WAIT_MS);
+      await settle();
+      expect({
+        status: statuses(bridge),
+        error: bridge.listOutbox()[0]?.error,
+        calls: client.calls.length,
+        failed: ofType(posts, "outbox.failed").length,
+        unconfirmed: ofType(posts, "outbox.unconfirmed").length,
+      }).toEqual({
+        status: ["failed"],
+        error: "ack error ERROR",
+        calls: 1,
+        failed: 1,
+        unconfirmed: 0,
+      });
+    } finally {
+      await bridge.close();
+    }
+  });
 
   it("marks a late success sent after the row is failed and does not send again", async () => {
     const { bridge, client, clock } = await start({ holdSends: true });
