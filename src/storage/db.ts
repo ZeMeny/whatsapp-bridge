@@ -506,7 +506,14 @@ export interface WebhookHealthRow {
 }
 
 export type OutboxStatus =
-  "queued" | "held_shabbat" | "sending" | "retrying" | "sent" | "failed" | "cancelled";
+  | "queued"
+  | "held_shabbat"
+  | "sending"
+  | "retrying"
+  | "sent"
+  | "unconfirmed"
+  | "failed"
+  | "cancelled";
 
 /** `clear` means no message stanza was written. `handed` means one may have been. */
 export type StanzaState = "clear" | "handed";

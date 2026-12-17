@@ -25,6 +25,14 @@ Every socket open, including a reconnect, looks up the current WhatsApp Web revi
 
 `GET /health` needs no token. Along with the status fields, it reports `socket_connected_at`, `last_frame_at`, `socket_fresh`, `frames_since_connect`, `upserts_since_connect` (`notify` and `append`), and `last_probe_ok_at`. `socket_fresh` is true when the newest frame is within 15 seconds. A send on a stale socket runs one ping probe immediately, and the answer counts as a frame. `outbox_pending` includes a row that is waiting to retry. The counts belong to the current socket and reset when the next one opens. A quiet period does not by itself change `liveness`. An answered liveness probe logs `liveness_probe_ok`. A socket close logs `socket_summary` with that socket's lifetime, frame count, upsert counts, and close code.
 
+## Outbox
+
+Statuses are `queued`, `held_shabbat`, `sending`, `retrying`, `sent`, `unconfirmed`, `failed`, and `cancelled`. `GET /v1/outbox?status=` filters on one of them. `wab outbox --status STATUS` calls that filter. `wab outbox` with no status returns every row.
+
+`unconfirmed` means the send already resolved and a 479 (`smax-invalid`) ack arrived afterwards. The bridge does not retry that row and does not send `outbox.failed`. It sends `outbox.unconfirmed` to the default webhook, with `type`, `account`, `id`, and `chat_id`. A later delivery receipt, read receipt, participant receipt, or server echo marks the row `sent`. A clean server ack does not.
+
+`outbox.failed` is the other outbox webhook, also on the default route, for a send that failed.
+
 ## Verify
 
 Node 24 is required.

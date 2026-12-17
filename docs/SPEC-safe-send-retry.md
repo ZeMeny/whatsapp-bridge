@@ -3,6 +3,7 @@
 > Status: **Approved at Gate A on 2026-12-10, 21:38 Israel time.** Plan: [PLAN-safe-send-retry.md](PLAN-safe-send-retry.md). No code until Gate B.
 > Written: 2026-12-10.
 > Updated: 2026-12-10 — Gate A accepted same-id resend when delivery is unproven, one retry, a 3-minute wait, status `retrying`, and a 15-second freshness window. If a same-id resend produces a duplicate, that is a separate change. The retry log is how that duplicate is noticed.
+> Updated: 2026-12-17 — A 479 ack after the send has already resolved is `unconfirmed`, not `failed`. See [SPEC-unconfirmed-error-ack.md](SPEC-unconfirmed-error-ack.md).
 > Updated: 2026-12-10 — A send on a socket that is not fresh probes immediately with a ping. The answer is a fresh frame, so the send does not wait for the next keepalive. A rejection or a timeout still waits. Waiting sends share one probe. A reconnect clears an abandoned probe.
 > Product behavior: [SPEC.md](SPEC.md). The timeout rule this amends: [PLAN-deaf-socket.md](PLAN-deaf-socket.md). There is no `SPEC-deaf-socket`.
 > Library cited below: `baileys@7.0.0-rc14`, as locked in this repo.
@@ -85,7 +86,7 @@ The hook is active for the whole attempt. It records whether `sendNode` was ente
 
 **(b) The stanza may have been written.** The hook saw the `message` stanza, or the hook was not active for the whole attempt. A timeout, a thrown 408 or 428, or a dropped socket after that point stays in this class. The bridge looks for delivery evidence before it sends again. It sends again only with the same id, and only when that evidence is absent.
 
-An ack with `attrs.error` is a final failure in either class. The server saw a stanza and rejected it. 463 (account restricted / missing tctoken) and 479 (smax-invalid) stay failed. The row is not retried.
+An ack with `attrs.error` is a final failure in either class while the send has not resolved. The server saw a stanza and rejected it. 463 (account restricted / missing tctoken) stays failed, and so does 479 before the send resolves. The row is not retried. A 479 that arrives after the send has already resolved, with the stanza handed, is `unconfirmed` instead. See [SPEC-unconfirmed-error-ack.md](SPEC-unconfirmed-error-ack.md).
 
 Absence of the hook is class (b). A missing observation is never treated as "safe, the stanza was not written."
 
