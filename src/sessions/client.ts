@@ -182,11 +182,20 @@ export interface WhatsAppClientEvents {
   hookTrace: Record<string, never>;
   /** Server ack of a message id. `error` is set when the server rejected it. */
   ack: { id: string; error?: string };
-  /** Receipt at SERVER_ACK or above for a message id. */
-  receipt: { id: string };
+  /**
+   * Receipt at SERVER_ACK or above for a message id.
+   * `kind` selects the log line. Absent is treated as `delivery`.
+   */
+  receipt: { id: string; kind?: ReceiptKind };
   /** fromMe upsert whose status is the server's, not the local PENDING append. */
   serverEcho: { id: string };
 }
+
+/**
+ * How the bridge heard that a WhatsApp id moved.
+ * `server_ack` is a clean server ack. `echo` is a fromMe upsert from the server.
+ */
+export type ReceiptKind = "server_ack" | "delivery" | "read" | "participant" | "echo";
 
 export type Unsubscribe = () => void;
 
