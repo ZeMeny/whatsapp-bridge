@@ -321,6 +321,41 @@ describe("POST /v1/send-file", () => {
     expect(bridge.listOutbox()).toEqual([]);
     await bridge.close();
   });
+
+  it("does not log captions filenames contents or chat ids", async () => {
+    const { bridge, clock, logs, dir } = await start();
+    const caption = "DISTINCTIVE_CAPTION_ZX";
+    const filename = "DISTINCTIVE_FILE_ZX.pdf";
+    const content = Buffer.concat([pdfBytes(), Buffer.from("DISTINCTIVE_CONTENT_ZX")]);
+    const ok = await upload(
+      bridge,
+      `chat=${encodeURIComponent(CHAT)}&caption=${encodeURIComponent(caption)}&filename=${encodeURIComponent(filename)}`,
+      content,
+    );
+    expect(ok.status).toBe(202);
+    clock.advance(0);
+    await settle();
+    await upload(bridge, `chat=${encodeURIComponent(CHAT)}&as=sticker`, content);
+    const uploaded = (await ok.json()) as { id: string };
+    const { unlink } = await import("node:fs/promises");
+    const held = await start({ shabbat: true, clock: fridayClock() });
+    const heldRes = await upload(
+      held.bridge,
+      `chat=${encodeURIComponent(CHAT)}&caption=${encodeURIComponent(caption)}&filename=${encodeURIComponent(filename)}`,
+      content,
+    );
+    const heldId = ((await heldRes.json()) as { id: string }).id;
+    await unlink(join(outboundDir(held.dir), heldId)).catch(() => undefined);
+    const blob = JSON.stringify([...logs, ...held.logs]);
+    expect(blob).not.toContain(caption);
+    expect(blob).not.toContain(filename);
+    expect(blob).not.toContain("DISTINCTIVE_CONTENT_ZX");
+    expect(blob).not.toContain(CHAT);
+    expect(uploaded.id).toBeTruthy();
+    expect(dir).toBeTruthy();
+    await held.bridge.close();
+    await bridge.close();
+  });
 });
 
 function rawPost(
