@@ -74,6 +74,7 @@ interface MessageRow {
  */
 export class BridgeDb {
   private readonly db: DatabaseSync;
+  private closed = false;
 
   constructor(private readonly filePath: string) {
     this.db = new DatabaseSync(filePath);
@@ -97,6 +98,8 @@ export class BridgeDb {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
@@ -503,6 +506,7 @@ export class BridgeDb {
   }
 
   saveWebhookHealth(row: WebhookHealthRow): void {
+    if (this.closed) return;
     this.db
       .prepare(
         `INSERT INTO webhook_health (bot, failure_started_at, last_failure_at, last_success_at, failures_json)
