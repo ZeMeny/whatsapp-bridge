@@ -1,6 +1,30 @@
-import { chmod, mkdir, writeFile, stat, symlink, lstat } from "node:fs/promises";
+import { chmod, mkdir, writeFile, stat, symlink, lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const linkRace = vi.hoisted(() => ({ enabled: false }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    link: async (
+      existing: Parameters<typeof actual.link>[0],
+      target: Parameters<typeof actual.link>[1],
+    ) => {
+      const path = String(target);
+      if (linkRace.enabled && path.endsWith(`${join("downloads", "note.pdf")}`)) {
+        linkRace.enabled = false;
+        try {
+          await actual.lstat(path);
+        } catch {
+          await actual.writeFile(path, "race", { mode: 0o600 });
+        }
+      }
+      return actual.link(existing, target);
+    },
+  };
+});
 import { Bridge } from "../../src/bridge.js";
 import { runCli } from "../../src/cli/wab.js";
 import { FakeWhatsAppClient } from "../../src/sessions/fake.js";
@@ -15,7 +39,11 @@ import {
   writeBridgeFiles,
 } from "../helpers.js";
 
-afterEach(cleanupDirs);
+afterEach(async () => {
+  linkRace.enabled = false;
+  vi.restoreAllMocks();
+  await cleanupDirs();
+});
 
 const CHAT = "111@s.whatsapp.net";
 
@@ -128,7 +156,7 @@ describe("cli media download", () => {
     const { bridge, dir } = await start();
     const downloads = join(dir, "downloads");
     await mkdir(downloads, { mode: 0o700 });
-    await writeFile(join(downloads, "note.pdf"), "keep", { mode: 0o600 });
+    linkRace.enabled = true;
     let stdout = "";
     const code = await runCli(
       ["media", "download", "--chat", CHAT, "--id", "cli1"],
@@ -137,6 +165,8 @@ describe("cli media download", () => {
     );
     expect(code).toBe(0);
     expect(JSON.parse(stdout).filename).toBe("note (1).pdf");
+    expect(await readFile(join(downloads, "note.pdf"), "utf8")).toBe("race");
+    expect((await stat(join(downloads, "note (1).pdf"))).isFile()).toBe(true);
     await bridge.close();
   });
 

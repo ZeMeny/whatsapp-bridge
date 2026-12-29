@@ -2071,6 +2071,60 @@ describe("BaileysWhatsAppClient", () => {
     expect(stored.message?.imageMessage?.viewOnce).not.toBe(false);
     await client.disconnect();
   });
+
+  it("AC22 loads a disk proto after restart before applying a media location update", async () => {
+    const { client, sockets, authDir } = await setup({ registered: true });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[0]?.emitUpsert({
+      type: "notify",
+      messages: [
+        message({
+          key: { remoteJid: "972501234567@s.whatsapp.net", id: "disk", fromMe: false },
+          message: {
+            imageMessage: {
+              mimetype: "image/jpeg",
+              mediaKey: "keep-me",
+              fileLength: 4,
+              url: "https://example.invalid/old",
+              directPath: "/old",
+            },
+          },
+        }),
+      ],
+    });
+    await flush();
+    await client.inboundMedia?.flush?.();
+    client.inboundMedia?.clearMemory?.();
+    sockets[0]?.emitMediaUpdate?.({
+      key: { remoteJid: "972501234567@s.whatsapp.net", id: "disk", fromMe: false },
+      update: {
+        message: {
+          imageMessage: {
+            mimetype: "image/jpeg",
+            mediaKey: "keep-me",
+            url: "https://example.invalid/disk",
+            directPath: "/disk",
+          },
+        },
+      },
+    });
+    await flush();
+    await client.inboundMedia?.flush?.();
+    const stored = JSON.parse(
+      await readFile(
+        join(
+          authDir,
+          "inbound-media",
+          `${Buffer.from("972501234567@s.whatsapp.net").toString("base64url")}--${Buffer.from("disk").toString("base64url")}.json`,
+        ),
+        "utf8",
+      ),
+    ) as { message?: { imageMessage?: { directPath?: string } } };
+    expect(stored.message?.imageMessage?.directPath).toBe("/disk");
+    await client.disconnect();
+  });
 });
 
 function walk(directory: string): string[] {

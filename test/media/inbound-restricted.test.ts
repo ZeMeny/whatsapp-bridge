@@ -1,4 +1,4 @@
-import { lstat } from "node:fs/promises";
+import { mkdir, writeFile, lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bridge } from "../../src/bridge.js";
@@ -164,6 +164,122 @@ describe("restricted inbound media", () => {
     await bridge.close();
   });
 
+  it("AC44 reuploads approved restricted media once and keeps the view-once marker", async () => {
+    const { bridge, client } = await start();
+    const bytes = Buffer.from("reup-vo");
+    await receiveViewOnce(client, "reup", bytes);
+    client.failInboundDownload(404, 1);
+    const approved = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=reup&allow_view_once=1`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(approved.status).toBe(200);
+    expect(Buffer.from(await approved.arrayBuffer()).equals(bytes)).toBe(true);
+    expect(client.reuploadCalls).toBe(1);
+    const again = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=reup`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(again.status).toBe(403);
+    await bridge.close();
+  });
+
+  it("AC44 maps approved restricted upstream failure without treating it as storage failure", async () => {
+    const { bridge, client } = await start();
+    await receiveViewOnce(client, "gone", Buffer.from("x"));
+    client.failInboundDownload(404, 2);
+    const approved = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=gone&allow_view_once=1`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(approved.status).toBe(410);
+    await bridge.close();
+  });
+
+  it("AC44 refuses expired and oversized approved restricted media", async () => {
+    const { bridge, client } = await start();
+    client.stageMedia({
+      chatId: CHAT,
+      messageId: "old",
+      media: { kind: "image", mimetype: "image/jpeg", data: Buffer.from("aged") },
+    });
+    client.setInboundMetadata(CHAT, "old", { viewOnce: true, kind: "image" });
+    client.injectInbound(
+      inbound({
+        id: "old",
+        chatId: CHAT,
+        timestamp: "2026-10-01T00:00:00.000Z",
+        text: undefined,
+        sender: { id: CHAT },
+        media: { kind: "image", mimetype: "image/jpeg", sizeBytes: 4, viewOnce: true },
+      }),
+    );
+    await settle();
+    const expired = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=old&allow_view_once=1`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(expired.status).toBe(410);
+
+    client.injectInbound(
+      inbound({
+        id: "huge",
+        chatId: CHAT,
+        text: undefined,
+        sender: { id: CHAT },
+        media: {
+          kind: "image",
+          mimetype: "image/jpeg",
+          sizeBytes: 52_428_801,
+          viewOnce: true,
+        },
+      }),
+    );
+    await settle();
+    const oversized = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=huge&allow_view_once=1`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(oversized.status).toBe(413);
+    await bridge.close();
+  });
+
+  it("AC44 deletes a corrupt restricted cache and downloads a fresh approved copy", async () => {
+    const { bridge, client, dir } = await start();
+    const bytes = Buffer.from("good-bytes");
+    await receiveViewOnce(client, "corrupt", bytes);
+    const chatDir = join(dir, "media", "111_s.whatsapp.net");
+    await mkdir(chatDir, { recursive: true, mode: 0o700 });
+    const cached = join(chatDir, deriveV2Name("main", CHAT, "corrupt"));
+    await writeFile(cached, "bad", { mode: 0o600 });
+    const approved = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=corrupt&allow_view_once=1`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(approved.status).toBe(200);
+    expect(Buffer.from(await approved.arrayBuffer()).equals(bytes)).toBe(true);
+    await expect(lstat(cached)).rejects.toMatchObject({ code: "ENOENT" });
+    await bridge.close();
+  });
+
+  it("aborts an approved restricted download as soon as the client disconnects", async () => {
+    const { bridge, client } = await start();
+    await receiveViewOnce(client, "drop", Buffer.from("held-vo"));
+    client.holdInboundStreams();
+    const abort = new AbortController();
+    const pending = fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=drop&allow_view_once=1`,
+      { headers: { authorization: "Bearer test-token" }, signal: abort.signal },
+    );
+    await waitFor(() => client.activeInboundStreams === 1);
+    abort.abort();
+    await pending.catch(() => undefined);
+    await waitFor(() => client.activeInboundStreams === 0);
+    expect(client.activeInboundStreams).toBe(0);
+    client.releaseInboundStreams();
+    await bridge.close();
+  });
+
   it("AC45 handles withheld media deep wrappers and quoted view-once media", async () => {
     const { bridge, client } = await start();
     client.injectInbound(
@@ -190,3 +306,12 @@ describe("restricted inbound media", () => {
     await bridge.close();
   });
 });
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("condition not reached");
+}

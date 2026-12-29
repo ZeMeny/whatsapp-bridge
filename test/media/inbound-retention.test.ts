@@ -132,9 +132,10 @@ describe("inbound retention", () => {
 });
 
 async function waitFor(predicate: () => boolean): Promise<void> {
-  for (let i = 0; i < 5000; i += 1) {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
     if (predicate()) return;
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error("condition not reached");
 }
