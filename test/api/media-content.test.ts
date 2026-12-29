@@ -1,5 +1,8 @@
+import { lstat } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bridge } from "../../src/bridge.js";
+import { deriveV2Name } from "../../src/media/inbound-files.js";
 import { FakeWhatsAppClient } from "../../src/sessions/fake.js";
 import {
   cleanupDirs,
@@ -198,32 +201,61 @@ describe("media content API", () => {
   });
 
   it("AC17 preserves shared downloads and closes disconnected responses", async () => {
-    const { bridge, client } = await start();
+    const { bridge, client, dir } = await start();
     const bytes = Buffer.from("shared-disconnect");
     await receive(client, "share", "document", bytes);
     client.holdInboundStreams();
+    const abort = new AbortController();
     const first = fetch(
       `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=share`,
-      { headers: { authorization: "Bearer test-token" } },
+      { headers: { authorization: "Bearer test-token" }, signal: abort.signal },
     );
     const second = fetch(
       `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=share`,
       { headers: { authorization: "Bearer test-token" } },
     );
     await waitFor(() => client.inboundStreamCalls === 1);
-    const abort = new AbortController();
-    const dropped = fetch(
+    abort.abort();
+    await first.catch(() => undefined);
+    client.releaseInboundStreams();
+    const kept = await second;
+    expect(kept.status).toBe(200);
+    expect(Buffer.from(await kept.arrayBuffer()).equals(bytes)).toBe(true);
+    const cached = join(dir, "media", "111_s.whatsapp.net", deriveV2Name("main", CHAT, "share"));
+    expect((await lstat(cached)).isFile()).toBe(true);
+    const again = await fetch(
       `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=share`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(again.status).toBe(200);
+    expect(Buffer.from(await again.arrayBuffer()).equals(bytes)).toBe(true);
+    expect(client.inboundStreamCalls).toBe(1);
+    await bridge.close();
+  });
+
+  it("AC17 caches an ordinary file after a single client disconnects mid-download", async () => {
+    const { bridge, client, dir } = await start();
+    const bytes = Buffer.from("single-disconnect");
+    await receive(client, "solo", "document", bytes);
+    client.holdInboundStreams();
+    const abort = new AbortController();
+    const pending = fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=solo`,
       { headers: { authorization: "Bearer test-token" }, signal: abort.signal },
     );
+    await waitFor(() => client.inboundStreamCalls === 1);
     abort.abort();
-    await dropped.catch(() => undefined);
+    await pending.catch(() => undefined);
     client.releaseInboundStreams();
-    const [a, b] = await Promise.all([first, second]);
-    expect(a.status).toBe(200);
-    expect(b.status).toBe(200);
-    expect(Buffer.from(await a.arrayBuffer()).equals(bytes)).toBe(true);
-    expect(Buffer.from(await b.arrayBuffer()).equals(bytes)).toBe(true);
+    const cached = join(dir, "media", "111_s.whatsapp.net", deriveV2Name("main", CHAT, "solo"));
+    await waitForFile(cached);
+    const again = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=solo`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(again.status).toBe(200);
+    expect(Buffer.from(await again.arrayBuffer()).equals(bytes)).toBe(true);
+    expect(client.inboundStreamCalls).toBe(1);
     await bridge.close();
   });
 
@@ -270,4 +302,17 @@ async function waitFor(predicate: () => boolean): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error("condition not reached");
+}
+
+async function waitForFile(path: string): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    try {
+      if ((await lstat(path)).isFile()) return;
+    } catch {
+      // The shared download may still be publishing the cache file.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("cache file not written");
 }
