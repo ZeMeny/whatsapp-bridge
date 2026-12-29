@@ -2,7 +2,11 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { generateWAMessage } from "baileys";
 import { afterEach, describe, expect, it } from "vitest";
-import { toBaileysContent, type AdapterSendInput } from "../../src/sessions/baileys.js";
+import {
+  baileysQuotedMessage,
+  toBaileysContent,
+  type AdapterSendInput,
+} from "../../src/sessions/baileys.js";
 import { cleanupDirs, tempDir } from "../helpers.js";
 
 afterEach(cleanupDirs);
@@ -74,9 +78,14 @@ describe("Baileys outbound media content", () => {
     const quoted: AdapterSendInput = {
       chatId: "chat@s.whatsapp.net",
       replyToId: "MSG1",
+      quote: { text: "earlier", fromMe: false, participant: "111@s.whatsapp.net" },
       media: { kind: "image", mimetype: "image/png", path, size: 7 },
     };
     expect(toBaileysContent(quoted)).toMatchObject({ image: { url: path } });
+    expect(baileysQuotedMessage(quoted)).toMatchObject({
+      key: { remoteJid: "chat@s.whatsapp.net", id: "MSG1" },
+      message: { conversation: "earlier" },
+    });
   });
 
   it("AC15 builds audio content without caption or voice note", async () => {

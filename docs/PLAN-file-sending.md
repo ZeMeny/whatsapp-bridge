@@ -173,3 +173,4 @@ Unchanged: `src/media/files.ts` inbound download behavior, `.github/workflows/ci
 ## Notes / next session
 
 - Implementation started after Gate B. Progress is tracked by the step checkboxes above.
+- 2026-12-29 — Review fix round 1: serialize outbound sweeps, recompute keep-state immediately before each delete, refuse a symlink `media` directory, and tighten AC4/AC14/AC15/AC17 coverage plus the insert-failure cleanup test.

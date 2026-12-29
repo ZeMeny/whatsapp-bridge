@@ -156,8 +156,11 @@ describe("POST /v1/send-file", () => {
     expect(byLength.status).toBe(413);
     expect(byLength.body).toMatchObject({ error: "file too large", max_bytes: 16 });
 
-    const streamed = await rawPost(url, Buffer.alloc(17, 2), {});
+    const streamed = await rawChunkedPost(url, Buffer.alloc(17, 2));
     expect(streamed.status).toBe(413);
+    expect(streamed.body).toMatchObject({ error: "file too large", max_bytes: 16 });
+    expect(await listOutbound(dir)).toEqual([]);
+    expect(bridge.listOutbox()).toEqual([]);
 
     const exact = await upload(bridge, `chat=${encodeURIComponent(CHAT)}`, Buffer.alloc(16, 3));
     expect(exact.status).toBe(202);
@@ -322,6 +325,25 @@ describe("POST /v1/send-file", () => {
     await bridge.close();
   });
 
+  it("returns 500 and deletes the staged file when the outbox insert fails", async () => {
+    const { bridge, dir } = await start();
+    const { BridgeDb } = await import("../../src/storage/db.js");
+    const { vi } = await import("vitest");
+    const spy = vi.spyOn(BridgeDb.prototype, "insertOutbox").mockImplementation(() => {
+      throw new Error("insert failed");
+    });
+    try {
+      const response = await upload(bridge, `chat=${encodeURIComponent(CHAT)}`, pdfBytes());
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({ error: "request failed" });
+      expect(await listOutbound(dir)).toEqual([]);
+      expect(bridge.listOutbox()).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+    await bridge.close();
+  });
+
   it("does not log captions filenames contents or chat ids", async () => {
     const { bridge, clock, logs, dir } = await start();
     const caption = "DISTINCTIVE_CAPTION_ZX";
@@ -387,6 +409,36 @@ function rawPost(
     );
     req.on("error", reject);
     req.end(body);
+  });
+}
+
+function rawChunkedPost(url: URL, body: Buffer): Promise<{ status: number; body: unknown }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: url.port,
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          "content-type": "application/octet-stream",
+          "transfer-encoding": "chunked",
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(chunk as Buffer));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          resolve({ status: res.statusCode ?? 0, body: text ? JSON.parse(text) : undefined });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.write(body.subarray(0, 8));
+    req.write(body.subarray(8));
+    req.end();
   });
 }
 

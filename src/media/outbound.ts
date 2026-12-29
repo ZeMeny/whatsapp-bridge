@@ -214,7 +214,9 @@ export function reservedUploads(): ReadonlySet<string> {
 
 export async function ensureOutboundDir(dataDir: string): Promise<string> {
   const mediaDir = resolve(dataDir, "media");
+  await refuseSymlinkDir(mediaDir);
   await ensurePrivateDir(mediaDir);
+  await refuseSymlinkDir(mediaDir);
   const directory = outboundDir(dataDir);
   try {
     const info = await lstat(directory);
@@ -352,16 +354,18 @@ export async function inspectOutboundMedia(
 
 let sweepChain: Promise<void> = Promise.resolve();
 
+export type OutboundKeepCheck = (id: string) => boolean;
+
 export async function sweepOutboundMedia(
   dataDir: string,
-  activeIds: Iterable<string>,
+  keepId: OutboundKeepCheck,
 ): Promise<void> {
-  const run = sweepChain.then(() => sweepOutboundOnce(dataDir, new Set(activeIds)));
+  const run = sweepChain.then(() => sweepOutboundOnce(dataDir, keepId));
   sweepChain = run.catch(() => undefined);
   await run;
 }
 
-async function sweepOutboundOnce(dataDir: string, activeIds: Set<string>): Promise<void> {
+async function sweepOutboundOnce(dataDir: string, keepId: OutboundKeepCheck): Promise<void> {
   const directory = outboundDir(dataDir);
   let entries;
   try {
@@ -379,13 +383,15 @@ async function sweepOutboundOnce(dataDir: string, activeIds: Set<string>): Promi
       continue;
     }
     const id = entry.name.endsWith(".part") ? entry.name.slice(0, -".part".length) : entry.name;
-    const reserved = reservations.has(id) || activeIds.has(id);
-    if (entry.name.endsWith(".part")) {
-      if (!reservations.has(id)) await rm(path, { force: true });
-      continue;
-    }
-    if (!reserved) await rm(path, { force: true });
+    if (shouldKeep(id, keepId)) continue;
+    // Recheck reservation and row state immediately before delete.
+    if (shouldKeep(id, keepId)) continue;
+    await rm(path, { force: true });
   }
+}
+
+function shouldKeep(id: string, keepId: OutboundKeepCheck): boolean {
+  return reservations.has(id) || keepId(id);
 }
 
 export async function removeStagedFile(dataDir: string, id: string): Promise<void> {
@@ -430,6 +436,18 @@ function errorCode(error: unknown): string | undefined {
 
 function isMissing(error: unknown): boolean {
   return errorCode(error) === "ENOENT";
+}
+
+async function refuseSymlinkDir(directory: string): Promise<void> {
+  try {
+    const info = await lstat(directory);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new StagingError(507, "staging unavailable");
+    }
+  } catch (error) {
+    if (error instanceof StagingError) throw error;
+    if (!isMissing(error)) throw mapStagingError(error);
+  }
 }
 
 export type { MediaKind };

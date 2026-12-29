@@ -140,6 +140,25 @@ describe("outbox media sending", () => {
     await bridge.close();
   });
 
+  it("AC14 forwards reply_to on a path-based media send", async () => {
+    const { bridge, client, clock } = await start();
+    client.injectInbound({
+      id: "MSG1",
+      chatId: CHAT,
+      timestamp: "2026-11-23T07:00:00.000Z",
+      fromMe: false,
+      kind: "message",
+      text: "earlier",
+    });
+    await upload(bridge, jpegBytes(), "&reply_to=MSG1&filename=photo.jpg");
+    await sendNow(clock);
+    expect(client.sent[0]?.replyToId).toBe("MSG1");
+    expect(client.sent[0]?.quote?.text).toBe("earlier");
+    const media = client.sent[0]?.media;
+    expect(media && isPathMedia(media)).toBe(true);
+    await bridge.close();
+  });
+
   it("AC15 stores an audio caption without sending it", async () => {
     const { bridge, client, clock } = await start();
     await upload(bridge, oggOpusBytes(), `&caption=${encodeURIComponent("voice caption")}`);
@@ -148,6 +167,9 @@ describe("outbox media sending", () => {
     expect(sent?.media?.kind).toBe("audio");
     expect(sent?.media?.caption).toBeUndefined();
     expect(bridge.listOutbox()[0]?.text).toBe("voice caption");
+    const stored = bridge.history({ chatId: CHAT, limit: 10 })[0];
+    expect(stored?.media?.caption).toBe("voice caption");
+    expect(stored?.text).toBe("voice caption");
     await bridge.close();
   });
 
@@ -278,10 +300,19 @@ describe("outbox media sending", () => {
     expect(retrying.bridge.listOutbox()[0]?.status).toBe("retrying");
     expect(await exists(join(retrying.dir, "media", "outbound", retryUpload.id))).toBe(true);
     retrying.client.failSend(() => undefined);
-    retrying.clock.advance(1_000);
+    retrying.clock.advance(1);
+    retrying.client.emitFrame();
+    retrying.clock.advance(5_000);
     await settle();
     retrying.client.emitFrame();
     await settle();
+    expect(retrying.bridge.listOutbox()[0]?.status).toBe("sent");
+    expect(retrying.client.sent).toHaveLength(1);
+    const retried = retrying.client.sent[0]?.media;
+    expect(retried && isPathMedia(retried) ? retried.path : "").toBe(
+      join(retrying.dir, "media", "outbound", retryUpload.id),
+    );
+    expect(await exists(join(retrying.dir, "media", "outbound", retryUpload.id))).toBe(false);
     await retrying.bridge.close();
 
     const held = await startHeld();

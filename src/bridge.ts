@@ -570,6 +570,12 @@ export class Bridge {
   }
 
   async sweepMedia(): Promise<void> {
+    const run = this.sweepTail.then(() => this.sweepMediaOnce());
+    this.sweepTail = run.catch(() => undefined);
+    await run;
+  }
+
+  private async sweepMediaOnce(): Promise<void> {
     await this.sweepOutboundOrphans();
     await deleteExpiredMedia(
       join(this.dataDir, "media"),
@@ -580,23 +586,25 @@ export class Bridge {
 
   private async sweepOutboundOrphans(): Promise<void> {
     try {
-      const keep = new Set<string>([...reservedUploads(), ...this.outbox.reserved()]);
-      for (const row of this.db.listOutbox()) {
-        if (
-          row.status === "queued" ||
-          row.status === "held_shabbat" ||
-          row.status === "sending" ||
-          row.status === "retrying"
-        ) {
-          keep.add(row.id);
-        }
-      }
-      await sweepOutboundMedia(this.dataDir, keep);
+      await sweepOutboundMedia(this.dataDir, (id) => this.keepOutboundId(id));
     } catch {
       this.log.warn?.({ event: "outbound_sweep_failed", reason: "sweep failed" });
     }
   }
 
+  /** Live reservation or a non-terminal outbox row. Rechecked immediately before each delete. */
+  private keepOutboundId(id: string): boolean {
+    if (reservedUploads().has(id) || this.outbox.reserved().has(id)) return true;
+    const row = this.db.getOutbox(id);
+    return (
+      row?.status === "queued" ||
+      row?.status === "held_shabbat" ||
+      row?.status === "sending" ||
+      row?.status === "retrying"
+    );
+  }
+
+  private sweepTail: Promise<void> = Promise.resolve();
   private qrExpiry: string | null = null;
 
   private bindClient(): void {

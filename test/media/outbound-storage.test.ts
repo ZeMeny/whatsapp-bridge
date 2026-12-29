@@ -61,6 +61,15 @@ describe("outbound staging storage", () => {
     await expect(ensureOutboundDir(dir)).rejects.toBeInstanceOf(StagingError);
   });
 
+  it("rejects a symlink media directory", async () => {
+    const dir = await tempDir();
+    const outside = join(dir, "outside-media");
+    await mkdir(outside);
+    await symlink(outside, join(dir, "media"));
+    await expect(ensureOutboundDir(dir)).rejects.toBeInstanceOf(StagingError);
+    await expect(lstat(join(outside, "outbound"))).rejects.toThrow();
+  });
+
   it("returns 413 for content length and streaming overflow and leaves no partial file", async () => {
     const dir = await tempDir();
     await expect(
@@ -226,6 +235,41 @@ describe("outbound staging storage", () => {
     releaseUpload(id);
     await bridge.sweepMedia();
     expect(await collect(dir)).not.toContain(`${id}.part`);
+    await bridge.close();
+  });
+
+  it("keeps a held staged file across overlapping sweeps and a concurrent upload", async () => {
+    const dir = await tempDir();
+    await writeBridgeFiles(dir, { shabbat: true });
+    const clock = fridayClock();
+    const bridge = await Bridge.start({
+      dataDir: dir,
+      client: new FakeWhatsAppClient(),
+      clock,
+      fetchImpl: fetchFeed(novemberFeed()),
+      postImpl: async () => ({ status: 200 }),
+      logger: { info() {} },
+    });
+    const chat = "972501234567@s.whatsapp.net";
+    const held = await fetch(`${bridge.baseUrl()}/v1/send-file?chat=${encodeURIComponent(chat)}`, {
+      method: "POST",
+      headers: { authorization: "Bearer test-token", "content-type": "application/octet-stream" },
+      body: pdfBytes(),
+    });
+    expect(held.status).toBe(202);
+    const heldId = ((await held.json()) as { id: string }).id;
+    const heldPath = join(dir, "media", "outbound", heldId);
+
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const upload = fetch(`${bridge.baseUrl()}/v1/send-file?chat=${encodeURIComponent(chat)}`, {
+        method: "POST",
+        headers: { authorization: "Bearer test-token", "content-type": "application/octet-stream" },
+        body: pdfBytes(),
+      });
+      await Promise.all([bridge.sweepMedia(), bridge.sweepMedia(), upload]);
+      expect((await lstat(heldPath)).isFile()).toBe(true);
+      expect(bridge.listOutbox().find((row) => row.id === heldId)?.status).toBe("held_shabbat");
+    }
     await bridge.close();
   });
 
