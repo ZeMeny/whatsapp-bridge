@@ -29,9 +29,11 @@ media:
   default: metadata_only # type, size, caption; download only after approval
   auto_download: [] # chat names or JIDs that download without a further approval
   retention_days: 30
+  # max_outbound_bytes: 52428800 # optional; default 50 MiB per outbound file
 retention:
   text: forever
 debounce: { quiet_sec: 20, max_wait_sec: 90 }
 rate_limit: { per_minute: 6, min_gap_sec: 4, typing: true }
 outbox: { send_timeout_ms: 30000 } # one send; a hang fails the row and is not retried
+# outbox.media_send_timeout_ms: 120000 # optional; default for a staged file send
 chat_aliases: {}

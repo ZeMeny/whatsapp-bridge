@@ -52,7 +52,7 @@ For every behavior step, write the named tests first, run them, and confirm they
 
 - [x] 11. **Privacy and log checks.** Write a test that uploads and sends a file with a distinctive caption, filename, and content, including failure paths, and asserts that the new feature's logs contain none of them and no full chat id. Sanitize filesystem errors to fixed messages before storing or logging them. Verify: that test and `test/no-personal-identifiers.test.ts` pass.
 
-- [ ] 12. **Documentation.** Document the endpoint, both URL forms, parameters, responses, detection, limits, cleanup, and the removal of `media_path` in `README.md`. Update the API and CLI sections of `docs/SPEC.md` to point to the new behavior. Add the new config keys to `config.example.yaml`. Verify: AC28 checks pass.
+- [x] 12. **Documentation.** Document the endpoint, both URL forms, parameters, responses, detection, limits, cleanup, and the removal of `media_path` in `README.md`. Update the API and CLI sections of `docs/SPEC.md` to point to the new behavior. Add the new config keys to `config.example.yaml`. Verify: AC28 checks pass.
 
 - [ ] 13. **Full verification and PR.** Run `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build`. Mark completed steps in the plan. Open exactly one PR to `main`, noting why `file-type` became a direct dependency and that `media_path` is a breaking change. CI (`.github/workflows/ci.yml`) runs lint, typecheck, and tests on pull requests; no workflow change is needed.
 

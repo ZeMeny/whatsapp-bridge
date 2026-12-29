@@ -151,7 +151,8 @@ Every request except `GET /health` sends `Authorization: Bearer <api token>`. Th
 | GET | `/v1/accounts` | Account name and `connected` / `connecting` / `needs_relink` |
 | GET | `/v1/chats?q=` | Chat list and search by name |
 | GET | `/v1/messages?chat=&limit=50&before=&since=` | History |
-| POST | `/v1/send` | `{chat, text, reply_to?, mentions?, media_path?, no_hold?}`. Returns `202 {id, status}` |
+| POST | `/v1/send` | `{chat, text, reply_to?, mentions?, no_hold?}`. Returns `202 {id, status}`. A `media_path` field is rejected; send files with `/v1/send-file`. |
+| POST | `/v1/send-file?<params>` | Raw file body. Query: `chat`, optional `caption`, `filename`, `as`, `mime`, `reply_to`, `mention`, `no_hold`. Alias: `/v1/<account>/send-file`. Details: [SPEC-file-sending.md](SPEC-file-sending.md). |
 | GET | `/v1/outbox?status=` | Outbound queue |
 | DELETE | `/v1/outbox/:id` | Cancel a message that has not been sent |
 | POST | `/v1/read` | `{chat, up_to_id}` |
@@ -164,7 +165,8 @@ Every request except `GET /health` sends `Authorization: Bearer <api token>`. Th
 wab status
 wab chats --q "Example"
 wab history --chat <jid-or-alias> --limit 30
-wab send --chat <jid-or-alias> --text "..." [--reply-to ID] [--mention JID] [--file PATH] [--no-hold]
+wab send --chat <jid-or-alias> --text "..." [--reply-to ID] [--mention JID] [--no-hold]
+wab send --chat <jid-or-alias> --file PATH [--text CAPTION | --caption CAPTION] [--as document|image|video|audio] [--filename NAME] [--mime TYPE] [--reply-to ID] [--mention JID] [--no-hold]
 wab outbox [--status STATUS] [--cancel ID]
 wab media download --chat <jid-or-alias> --id <id>
 wab qr
@@ -192,6 +194,8 @@ Tests keep a fixed feed. Fixture locations are synthetic (`Example City`, a made
 ## Media
 
 The default is metadata only: type, mimetype, size, caption, filename, and `downloaded: false`. `wab media download` or `POST /v1/media/download` saves a file under `media/` and returns the path. `media.auto_download` lists chats that download without a further request. Download is allowed during the quiet window. A downloaded file is deleted after `retention_days` (30). Text is kept.
+
+Outbound files use `POST /v1/send-file` and `wab send --file`. See [SPEC-file-sending.md](SPEC-file-sending.md). `media.max_outbound_bytes` defaults to 50 MB. There is no total disk cap for pending staged files in v1.
 
 ## Dedup and debounce
 
