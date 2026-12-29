@@ -15,6 +15,7 @@ const mediaSchema = z.object({
   caption: z.string().nullable(),
   filename: z.string().nullable(),
   path: z.string().nullable(),
+  sender_known: z.boolean().optional(),
 });
 
 const messageSchema = z.object({

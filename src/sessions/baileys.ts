@@ -591,6 +591,12 @@ export function mapBaileysMessage(
       if (phone) sender.phone = phone;
       if (typeof raw.pushName === "string" && raw.pushName.trim() !== "")
         sender.name = raw.pushName.trim();
+      if (media) {
+        const alternate = chatId.endsWith("@g.us")
+          ? raw.key?.participantAlt?.trim()
+          : raw.key?.remoteJidAlt?.trim();
+        if (alternate) sender.alternateId = alternate;
+      }
     }
   }
 

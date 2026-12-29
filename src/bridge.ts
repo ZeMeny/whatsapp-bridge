@@ -4,6 +4,7 @@ import type { Server } from "node:http";
 import { createApiServer } from "./api/server.js";
 import { healthStatus, type HealthReport, type Liveness } from "./api/health.js";
 import { ChatDirectory } from "./chats/directory.js";
+import { mediaSenderKnown } from "./contacts/identity.js";
 import { ContactStore } from "./contacts/store.js";
 import { ContactSync } from "./contacts/sync.js";
 import { resolveChat, type ChatResolution } from "./chats/resolve.js";
@@ -157,15 +158,6 @@ export class Bridge {
         save: (row) => db.saveWebhookHealth(row),
       },
     );
-    const pipeline = new InboundPipeline({
-      db,
-      directory,
-      config,
-      clock,
-      dispatcher,
-      calendar,
-      client: options.client,
-    });
     const log = await openLog(options.logger, join(options.dataDir, "logs"), clock.now());
     const contactStore = new ContactStore();
     const contacts = new ContactSync({
@@ -177,6 +169,22 @@ export class Bridge {
       log,
     });
     contacts.start();
+    const pipeline = new InboundPipeline({
+      db,
+      directory,
+      config,
+      clock,
+      dispatcher,
+      calendar,
+      client: options.client,
+      senderKnown: (message) =>
+        mediaSenderKnown({
+          message,
+          account: config.account.name,
+          contacts,
+          client: options.client,
+        }),
+    });
     const started: { bridge?: Bridge } = {};
     const outbox = new Outbox({
       db,
@@ -499,7 +507,9 @@ export class Bridge {
     before?: string;
     since?: string;
   }): StoredMessage[] {
-    return this.db.listMessages({ account: this.config.account.name, ...query });
+    return this.db
+      .listMessages({ account: this.config.account.name, ...query })
+      .map((message) => stripAlternateId(message));
   }
 
   enqueue(input: {
@@ -857,6 +867,13 @@ async function openLog(
       fileLogger.warn(obj);
     },
   };
+}
+
+function stripAlternateId(message: StoredMessage): StoredMessage {
+  if (!message.sender?.alternateId) return message;
+  const sender = { ...message.sender };
+  delete sender.alternateId;
+  return { ...message, sender };
 }
 
 function accountBody(account: string, notice: AccountNotice): Record<string, unknown> {

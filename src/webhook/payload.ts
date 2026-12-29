@@ -44,6 +44,7 @@ interface PayloadInput {
   batchId: string;
   quiet: QuietPeriod;
   replyHintTemplate?: string;
+  senderKnown?: (message: StoredMessage) => boolean;
 }
 
 const DEFAULT_REPLY_HINT = 'wab send --chat {chat} --reply-to {id} --text "..."';
@@ -84,7 +85,13 @@ function build(
       chat_type: route?.chatType ?? "private",
       wake_reason: route?.wakeReason ?? "default",
       messages: items.map((item) =>
-        toMessage(item.message, item.route, input.phone, input.accountJids ?? []),
+        toMessage(
+          item.message,
+          item.route,
+          input.phone,
+          input.accountJids ?? [],
+          input.senderKnown,
+        ),
       ),
       context_before: input.db
         .contextBefore(input.account, items[0]?.message.chatId ?? "", earliest, 5)
@@ -134,6 +141,7 @@ function toMessage(
   route: RouteDecision,
   phone: string,
   accountJids: readonly string[],
+  senderKnown?: (message: StoredMessage) => boolean,
 ) {
   const users = new Set(
     [
@@ -174,6 +182,7 @@ function toMessage(
           caption: message.media.caption ?? null,
           filename: message.media.filename ?? null,
           path: message.media.path ?? null,
+          sender_known: senderKnown ? senderKnown(message) : false,
         }
       : null,
   };

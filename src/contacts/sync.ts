@@ -90,6 +90,11 @@ export class ContactSync {
     }
   }
 
+  listRows(account: string) {
+    if (!this.isAvailable()) return [];
+    return this.options.store.list(account);
+  }
+
   /** Logout or relink. Clears persisted contacts before another account can use them. */
   invalidateAndClear(): void {
     this.generation += 1;
