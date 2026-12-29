@@ -59,6 +59,8 @@ const configSchema = z.object({
     default: z.literal("metadata_only"),
     auto_download: z.array(z.string()),
     retention_days: z.number().int().positive(),
+    /** Optional. The upload handler uses 50 MiB when this key is omitted. */
+    max_outbound_bytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
   }),
   retention: z.object({
     text: z.literal("forever"),
@@ -72,10 +74,14 @@ const configSchema = z.object({
     min_gap_sec: z.number().positive(),
     typing: z.boolean(),
   }),
-  /** Deadline for one outbox send. The outbox uses 30000 when this block is omitted. */
+  /**
+   * Deadline for one outbox send. The outbox uses 30000 when this block or
+   * `send_timeout_ms` is omitted. Media rows use `media_send_timeout_ms`, or 120000.
+   */
   outbox: z
     .object({
-      send_timeout_ms: z.number().int().positive(),
+      send_timeout_ms: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+      media_send_timeout_ms: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     })
     .optional(),
   chat_aliases: z.record(z.string(), z.string()),
