@@ -242,7 +242,7 @@ export async function publishDownload(
   try {
     await rename(staged.partPath, finalPath);
     return { path: finalPath, name: finalName };
-  } catch (error) {
+  } catch {
     await removeQuiet(staged.partPath);
     throw mapLocal();
   }
