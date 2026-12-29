@@ -262,6 +262,13 @@ export interface AdapterSocket {
    * The listener must not read the body. A test socket may omit this.
    */
   onFrame?(listener: () => void): void;
+  /** Media location updates from `messages.update`, independent of delivery status. */
+  onMediaUpdate?(
+    listener: (update: {
+      key: AdapterMessageKey;
+      update: { message?: Record<string, unknown> };
+    }) => void,
+  ): void;
 }
 
 /**
@@ -1141,9 +1148,20 @@ async function openBaileysSocket(
     const error = attrs.error;
     signals.serverAck(id, error === undefined || error === "" ? undefined : String(error));
   });
+  const mediaUpdateListeners = new Set<
+    (update: { key: AdapterMessageKey; update: { message?: Record<string, unknown> } }) => void
+  >();
   sock.ev.on("messages.update", (updates) => {
     for (const update of updates) {
       const id = update.key.id ?? "";
+      if (id !== "" && update.update.message) {
+        for (const listener of mediaUpdateListeners) {
+          listener({
+            key: update.key,
+            update: { message: update.update.message as Record<string, unknown> },
+          });
+        }
+      }
       const status = update.update.status;
       if (id === "" || typeof status !== "number") continue;
       signals.statusUpdate(id, status);
@@ -1251,6 +1269,9 @@ async function openBaileysSocket(
     },
     onServerEcho(listener) {
       echoListeners.add(listener);
+    },
+    onMediaUpdate(listener) {
+      mediaUpdateListeners.add(listener);
     },
     onFrame(listener) {
       // `onMessageReceived` emits `frame` once per decoded inbound frame.
@@ -1393,6 +1414,11 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       reupload: (input) => this.reuploadInboundMedia(input),
       persistLocation: (input) => this.persistInboundLocation(input),
       flush: () => this.mediaStore.flush(),
+      clearMemory: () => this.mediaStore.clearMemory(),
+      blockWrites: () => this.mediaStore.blockWrites(),
+      allowWrites: () => this.mediaStore.allowWrites(),
+      listProtos: async () => this.mediaStore.list(),
+      deleteProto: (chatId, messageId) => this.mediaStore.delete(chatId, messageId),
     };
   }
 
@@ -1726,7 +1752,15 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       throw new TransportError("media_unavailable", "Media is not available for that message");
     }
     const cloned = cloneMappedMediaMessage(raw, kind);
-    const updated = await socket.updateMediaMessage(cloned as AdapterMessage);
+    const updated = await Promise.race([
+      socket.updateMediaMessage(cloned as AdapterMessage),
+      new Promise<never>((_, reject) => {
+        setTimeout(
+          () => reject(Object.assign(new Error("reupload timeout"), { statusCode: 504 })),
+          30_000,
+        );
+      }),
+    ]);
     const inspection = inspectInboundMedia(updated);
     const content = inspection.content;
     const keyName =
@@ -1743,12 +1777,15 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       content && typeof content[keyName] === "object"
         ? (content[keyName] as Record<string, unknown>)
         : undefined;
-    await this.persistInboundLocation({
-      chatId: input.chatId,
-      messageId: input.messageId,
-      url: typeof media?.url === "string" ? media.url : undefined,
-      directPath: typeof media?.directPath === "string" ? media.directPath : undefined,
-    });
+    const storedAfter = await this.mediaStore.read(input.chatId, input.messageId);
+    if (storedAfter) {
+      this.mediaStore.mergeLocation(input.chatId, input.messageId, {
+        url: typeof media?.url === "string" ? media.url : undefined,
+        directPath: typeof media?.directPath === "string" ? media.directPath : undefined,
+        viewOnce: inspection.viewOnce,
+      });
+      await this.mediaStore.flush();
+    }
     const metadata = await this.readInboundMetadata(input);
     if (!metadata) {
       throw new TransportError("media_unavailable", "Media is not available for that message");
@@ -2035,6 +2072,40 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     socket.onContactsUpsert?.((contacts) => {
       if (this.socket !== socket) return;
       for (const listener of [...this.contactUpsertListeners]) listener(contacts);
+    });
+    socket.onMediaUpdate?.((update) => {
+      if (this.socket !== socket) return;
+      const chatId = update.key.remoteJid?.trim() ?? "";
+      const messageId = update.key.id?.trim() ?? "";
+      if (chatId === "" || messageId === "") return;
+      const stored = this.mediaStore.peek(chatId, messageId);
+      if (!stored) return;
+      const inspection = inspectInboundMedia({
+        key: update.key,
+        message: update.update.message ?? null,
+      });
+      const content = inspection.content;
+      const kind = inspection.kind;
+      if (!kind || !content) return;
+      const keyName =
+        kind === "image"
+          ? "imageMessage"
+          : kind === "audio"
+            ? "audioMessage"
+            : kind === "video"
+              ? "videoMessage"
+              : kind === "sticker"
+                ? "stickerMessage"
+                : "documentMessage";
+      const media =
+        typeof content[keyName] === "object"
+          ? (content[keyName] as Record<string, unknown>)
+          : undefined;
+      this.mediaStore.mergeLocation(chatId, messageId, {
+        url: typeof media?.url === "string" ? media.url : undefined,
+        directPath: typeof media?.directPath === "string" ? media.directPath : undefined,
+        viewOnce: inspection.viewOnce,
+      });
     });
   }
 

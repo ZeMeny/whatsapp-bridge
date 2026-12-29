@@ -68,7 +68,7 @@ export class InboundMediaStore {
   mergeLocation(
     chatId: string,
     messageId: string,
-    location: { url?: string; directPath?: string },
+    location: { url?: string; directPath?: string; viewOnce?: boolean },
   ): void {
     const current = this.peek(chatId, messageId);
     if (!current || !isRecord(current.proto)) return;
@@ -92,8 +92,11 @@ export class InboundMediaStore {
     if (!isRecord(media)) return;
     if (location.url) media.url = location.url;
     if (location.directPath) media.directPath = location.directPath;
+    if (location.viewOnce === true) media.viewOnce = true;
     inspection.content[keyName] = media;
-    this.remember(chatId, messageId, proto, { viewOnce: current.viewOnce || inspection.viewOnce });
+    this.remember(chatId, messageId, proto, {
+      viewOnce: current.viewOnce || inspection.viewOnce || location.viewOnce === true,
+    });
   }
 
   remember(chatId: string, messageId: string, proto: unknown, flags: { viewOnce: boolean }): void {

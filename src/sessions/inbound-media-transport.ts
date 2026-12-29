@@ -37,6 +37,11 @@ export interface InboundMediaTransport {
     directPath?: string;
   }): Promise<void>;
   flush?(): Promise<void>;
+  clearMemory?(): void;
+  blockWrites?(): void;
+  allowWrites?(): void;
+  listProtos?(): Promise<{ chatId: string; messageId: string }[]>;
+  deleteProto?(chatId: string, messageId: string): Promise<void>;
 }
 
 export function upstreamStatus(error: unknown): number | undefined {
@@ -132,7 +137,11 @@ export function metadataFromInspection(
   else if (fallback?.sizeBytes !== undefined) metadata.sizeBytes = fallback.sizeBytes;
   if (inspection.filename) metadata.filename = inspection.filename;
   else if (fallback?.filename) metadata.filename = fallback.filename;
-  if (sha256 && sha256.byteLength === 32) metadata.sha256 = sha256;
+  if (media && media.fileSha256 !== undefined && (!sha256 || sha256.byteLength !== 32)) {
+    metadata.sha256 = Buffer.alloc(0);
+  } else if (sha256 && sha256.byteLength === 32) {
+    metadata.sha256 = sha256;
+  }
   if (inspection.overflow) metadata.viewOnce = undefined;
   else metadata.viewOnce = inspection.viewOnce;
   return metadata;
