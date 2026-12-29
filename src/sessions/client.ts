@@ -40,12 +40,27 @@ export interface InboundMedia {
   filename?: string;
 }
 
-export interface OutboundMedia {
+export interface OutboundMediaBytes {
   kind: MediaKind;
   mimetype: string;
   data: Uint8Array;
   filename?: string;
   caption?: string;
+}
+
+export interface OutboundMediaPath {
+  kind: MediaKind;
+  mimetype: string;
+  path: string;
+  size: number;
+  filename?: string;
+  caption?: string;
+}
+
+export type OutboundMedia = OutboundMediaBytes | OutboundMediaPath;
+
+export function isPathMedia(media: OutboundMedia): media is OutboundMediaPath {
+  return "path" in media && typeof media.path === "string";
 }
 
 export interface DownloadedMedia {
@@ -256,7 +271,11 @@ export function assertOutboundMessage(message: OutboundMessage): void {
     if (blank(message.media.mimetype)) {
       throw new TransportError("invalid_message", "Outbound media is missing a mimetype");
     }
-    if (message.media.data.byteLength === 0) {
+    if (isPathMedia(message.media)) {
+      if (blank(message.media.path) || message.media.size <= 0) {
+        throw new TransportError("invalid_message", "Outbound media is empty");
+      }
+    } else if (message.media.data.byteLength === 0) {
       throw new TransportError("invalid_message", "Outbound media is empty");
     }
   }
