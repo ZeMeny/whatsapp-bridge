@@ -1,5 +1,6 @@
-import { statSync } from "node:fs";
-import { join } from "node:path";
+import { createReadStream, statSync } from "node:fs";
+import { basename, join } from "node:path";
+import { Readable } from "node:stream";
 import {
   loadConfig,
   loadSecrets,
@@ -7,6 +8,7 @@ import {
   type AppConfig,
   type Secrets,
 } from "../config/load.js";
+import { DEFAULT_MAX_OUTBOUND_BYTES, isOutboundKind } from "../media/outbound.js";
 
 interface Io {
   stdout: (text: string) => void;
@@ -70,7 +72,7 @@ export async function runCli(
     return 1;
   }
   try {
-    return await dispatch(command, flags, base, token, io);
+    return await dispatch(command, flags, base, token, io, config, env);
   } catch (error) {
     io.stderr(`${error instanceof Error ? error.message : "request failed"}\n`);
     return 1;
@@ -83,6 +85,8 @@ async function dispatch(
   base: string,
   token: string,
   io: Io,
+  config: AppConfig,
+  env: NodeJS.ProcessEnv,
 ): Promise<number> {
   if (command === "status") return print(io, await api(base, token, "GET", "/v1/accounts"));
   if (command === "chats") {
@@ -98,12 +102,16 @@ async function dispatch(
     return print(io, await api(base, token, "GET", `/v1/messages?${query}`));
   }
   if (command === "send") {
+    if (flags.has("file")) return sendFile(flags, base, token, io, config, env);
+    if (fileOnlyFlag(flags)) {
+      io.stderr("file flags require --file\n");
+      return 1;
+    }
     const body: Record<string, unknown> = {
       chat: required(flags, "chat"),
       text: flags.get("text")?.[0],
       reply_to: flags.get("reply-to")?.[0],
       mentions: flags.get("mention"),
-      media_path: flags.get("file")?.[0],
       no_hold: flags.has("no-hold"),
     };
     const response = await api(base, token, "POST", "/v1/send", body);
@@ -209,12 +217,137 @@ function parseFlags(args: readonly string[]): Map<string, string[]> {
   return flags;
 }
 
+const FILE_ONLY_FLAGS = ["as", "filename", "mime", "caption"];
+const DEFAULT_UPLOAD_TIMEOUT_MS = 300_000;
+
+function fileOnlyFlag(flags: Map<string, string[]>): boolean {
+  return FILE_ONLY_FLAGS.some((name) => flags.has(name));
+}
+
+async function sendFile(
+  flags: Map<string, string[]>,
+  base: string,
+  token: string,
+  io: Io,
+  config: AppConfig,
+  env: NodeJS.ProcessEnv,
+): Promise<number> {
+  const chat = required(flags, "chat");
+  const file = flags.get("file")?.[0];
+  if (!file) {
+    io.stderr("Missing --file\n");
+    return 1;
+  }
+  const text = flags.get("text")?.[0];
+  const captionFlag = flags.get("caption")?.[0];
+  if (text !== undefined && captionFlag !== undefined && text !== captionFlag) {
+    io.stderr("--text and --caption must match\n");
+    return 1;
+  }
+  const as = flags.get("as")?.[0];
+  if (as !== undefined && !isOutboundKind(as)) {
+    io.stderr("invalid --as\n");
+    return 1;
+  }
+  let info;
+  try {
+    info = statSync(file);
+  } catch {
+    io.stderr("file not found\n");
+    return 1;
+  }
+  if (!info.isFile()) {
+    io.stderr("not a regular file\n");
+    return 1;
+  }
+  if (info.size === 0) {
+    io.stderr("empty file\n");
+    return 1;
+  }
+  const maxBytes = config.media.max_outbound_bytes ?? DEFAULT_MAX_OUTBOUND_BYTES;
+  if (info.size > maxBytes) {
+    io.stderr("file too large\n");
+    return 1;
+  }
+  const timeoutMs = uploadTimeout(env.WAB_UPLOAD_TIMEOUT_MS);
+  if (timeoutMs === undefined) {
+    io.stderr("invalid WAB_UPLOAD_TIMEOUT_MS\n");
+    return 1;
+  }
+
+  const query = new URLSearchParams();
+  query.set("chat", chat);
+  const caption = captionFlag ?? text;
+  if (caption !== undefined) query.set("caption", caption);
+  query.set("filename", flags.get("filename")?.[0] ?? basename(file));
+  if (as !== undefined) query.set("as", as);
+  const mime = flags.get("mime")?.[0];
+  if (mime !== undefined) query.set("mime", mime);
+  const replyTo = flags.get("reply-to")?.[0];
+  if (replyTo !== undefined) query.set("reply_to", replyTo);
+  for (const mention of flags.get("mention") ?? []) query.append("mention", mention);
+  if (flags.has("no-hold")) query.set("no_hold", "true");
+
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), timeoutMs);
+  const stream = createReadStream(file);
+  try {
+    const response = await fetch(`${base}/v1/send-file?${query}`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/octet-stream",
+        "content-length": String(info.size),
+      },
+      body: Readable.toWeb(stream) as ReadableStream,
+      duplex: "half",
+      signal: abort.signal,
+    } as RequestInit);
+    const textBody = await response.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(textBody) as unknown;
+    } catch {
+      parsed = textBody;
+    }
+    print(io, { status: response.status, body: parsed });
+    return response.status === 202 ? 0 : 1;
+  } catch (error) {
+    const aborted = abort.signal.aborted || (error instanceof Error && error.name === "AbortError");
+    io.stderr(
+      aborted ? "upload timeout; check wab outbox before retrying\n" : `${safeError(error)}\n`,
+    );
+    return 1;
+  } finally {
+    clearTimeout(timer);
+    stream.destroy();
+  }
+}
+
+function uploadTimeout(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === "") return DEFAULT_UPLOAD_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0) return undefined;
+  return parsed;
+}
+
+function safeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : "request failed";
+  let out = "";
+  for (const char of message) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code >= 32 && code !== 127) out += char;
+  }
+  return out === "" ? "request failed" : out;
+}
+
 function usage(): string {
   return [
     "wab status",
     "wab chats --q TEXT",
     "wab history --chat CHAT --limit N",
-    "wab send --chat CHAT --text TEXT [--reply-to ID] [--mention JID] [--file PATH] [--no-hold]",
+    "wab send --chat CHAT --text TEXT [--reply-to ID] [--mention JID] [--no-hold]",
+    "wab send --chat CHAT --file PATH [--text CAPTION | --caption CAPTION] [--as document|image|video|audio] [--filename NAME] [--mime TYPE] [--reply-to ID] [--mention JID] [--no-hold]",
     "wab outbox [--status STATUS] [--cancel ID]",
     "wab media download --chat CHAT --id ID",
     "wab qr",
