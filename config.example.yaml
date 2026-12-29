@@ -30,6 +30,8 @@ media:
   auto_download: [] # chat names or JIDs that download without a further approval
   retention_days: 30
   # max_outbound_bytes: 52428800 # optional; default 50 MiB per outbound file
+  # max_inbound_bytes: 52428800          # optional; default 50 MiB per inbound file
+  # inbound_download_timeout_ms: 120000  # optional; includes reupload
 retention:
   text: forever
 debounce: { quiet_sec: 20, max_wait_sec: 90 }

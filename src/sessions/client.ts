@@ -5,6 +5,8 @@
  * in `./fake.ts`. This module does not open a network connection.
  */
 
+import type { InboundMediaTransport } from "./inbound-media-transport.js";
+
 /**
  * Session state visible to the rest of the bridge.
  *
@@ -38,6 +40,14 @@ export interface InboundMedia {
   sizeBytes?: number;
   caption?: string;
   filename?: string;
+  /** True when this message is view-once. Absent on older stored rows. */
+  viewOnce?: boolean;
+  /** True only for a voice note (`audioMessage.ptt`). */
+  voice?: boolean;
+  /** WhatsApp withheld the view-once content from this device. */
+  withheld?: boolean;
+  /** The wrapper chain could not be inspected safely. */
+  uninspectable?: boolean;
 }
 
 export interface OutboundMediaBytes {
@@ -468,6 +478,12 @@ export interface WhatsAppClient {
    * and with `media_unavailable` when the transport no longer has the file.
    */
   downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia>;
+
+  /**
+   * Streaming inbound retrieval. Absent when this client cannot stream media.
+   * Metadata reads are allowed while disconnected.
+   */
+  readonly inboundMedia?: InboundMediaTransport;
 
   /**
    * True when this socket is watching stanza writes.

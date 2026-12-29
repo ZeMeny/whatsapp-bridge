@@ -27,6 +27,22 @@ The bridge keeps a private per-account list of WhatsApp address-book identifiers
 
 Webhook media objects include `sender_known`. The value is true only when the actual sender matches a contact saved with a non-empty `fullName` or `firstName`. Display names, push names, verified names, usernames, group membership, the chat directory, and chat aliases never make a sender known. Phone and LID identifiers match only through synchronized contact pairs or stored `lid-mapping` entries. Any uncertainty, a missing sync, a failed refresh, or a lookup error produces `sender_known: false`. Message delivery continues if contact sync fails.
 
+## Inbound media
+
+`GET /v1/media/content?chat=<chat>&id=<id>` streams one received file. The compatibility alias is `GET /v1/<account>/media/content`. The same Bearer token as the other `/v1` routes is required. `POST /v1/media/download` still returns `{path}` on the server. That `path` is server-local; remote clients should use `media.download_url` or `media.fetch_hint` from the webhook.
+
+View-once media, and media whose view-once status is unknown, return 403 unless the new endpoint is called with `allow_view_once=1`. The flag applies to one request for one file. The client must ask the owner first and must say that downloading saves a copy. Own-sent media is refused. A message older than `media.retention_days` returns 410.
+
+Webhook media objects include `sender_known`, `voice`, and `view_once` when known. `download_url` and `fetch_hint` are omitted for view-once, unknown, own-sent, expired, or oversized files. The assistant client fetches automatically only when the message is addressed to the bot or is private, `sender_known` is true, and `view_once` is false. Otherwise it asks the owner.
+
+```
+wab media download --chat CHAT --id ID [--out PATH|DIR] [--remote] [--allow-view-once]
+```
+
+Without `--remote`, `wab` saves the file under `<WAB_DATA_DIR>/downloads/` with mode 0600. `--remote` keeps the legacy server-path behavior. `WAB_DOWNLOAD_TIMEOUT_MS` defaults to 300000. Deploy the server before updating the CLI.
+
+`media.max_inbound_bytes` defaults to 50 MiB. `media.inbound_download_timeout_ms` defaults to 120000 and includes one reupload.
+
 ## Health
 
 `GET /health` needs no token. Along with the status fields, it reports `socket_connected_at`, `last_frame_at`, `socket_fresh`, `frames_since_connect`, `upserts_since_connect` (`notify` and `append`), and `last_probe_ok_at`. `socket_fresh` is true when the newest frame is within 15 seconds. A send on a stale socket runs one ping probe immediately, and the answer counts as a frame. `outbox_pending` includes a row that is waiting to retry. The counts belong to the current socket and reset when the next one opens. A quiet period does not by itself change `liveness`. An answered liveness probe logs `liveness_probe_ok`. A socket close logs `socket_summary` with that socket's lifetime, frame count, upsert counts, and close code.

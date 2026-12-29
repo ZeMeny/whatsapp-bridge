@@ -9,6 +9,7 @@ import {
   type Secrets,
 } from "../config/load.js";
 import { DEFAULT_MAX_OUTBOUND_BYTES, isOutboundKind } from "../media/outbound.js";
+import { downloadMediaCli } from "./media-download.js";
 
 interface Io {
   stdout: (text: string) => void;
@@ -72,7 +73,7 @@ export async function runCli(
     return 1;
   }
   try {
-    return await dispatch(command, flags, base, token, io, config, env);
+    return await dispatch(command, flags, base, token, io, config, env, dataDir);
   } catch (error) {
     io.stderr(`${error instanceof Error ? error.message : "request failed"}\n`);
     return 1;
@@ -87,6 +88,7 @@ async function dispatch(
   io: Io,
   config: AppConfig,
   env: NodeJS.ProcessEnv,
+  dataDir: string,
 ): Promise<number> {
   if (command === "status") return print(io, await api(base, token, "GET", "/v1/accounts"));
   if (command === "chats") {
@@ -130,12 +132,7 @@ async function dispatch(
     return print(io, await api(base, token, "GET", `/v1/outbox${query}`));
   }
   if (command === "media") {
-    const response = await api(base, token, "POST", "/v1/media/download", {
-      chat: required(flags, "chat"),
-      id: required(flags, "id"),
-    });
-    print(io, response);
-    return response.status === 200 ? 0 : 1;
+    return downloadMediaCli({ flags, base, token, dataDir, env, io });
   }
   if (command === "qr") return print(io, await api(base, token, "GET", "/v1/qr"));
   if (command === "pair") {
@@ -203,7 +200,12 @@ function parseFlags(args: readonly string[]): Map<string, string[]> {
     if (!token || token === "download") continue;
     if (!token.startsWith("--")) continue;
     const name = token.slice(2);
-    if (name === "confirm" || name === "no-hold") {
+    if (
+      name === "confirm" ||
+      name === "no-hold" ||
+      name === "remote" ||
+      name === "allow-view-once"
+    ) {
       flags.set(name, ["true"]);
       continue;
     }
@@ -349,7 +351,7 @@ function usage(): string {
     "wab send --chat CHAT --text TEXT [--reply-to ID] [--mention JID] [--no-hold]",
     "wab send --chat CHAT --file PATH [--text CAPTION | --caption CAPTION] [--as document|image|video|audio] [--filename NAME] [--mime TYPE] [--reply-to ID] [--mention JID] [--no-hold]",
     "wab outbox [--status STATUS] [--cancel ID]",
-    "wab media download --chat CHAT --id ID",
+    "wab media download --chat CHAT --id ID [--out PATH|DIR] [--remote] [--allow-view-once]",
     "wab qr",
     "wab pair",
     "wab relink --confirm",

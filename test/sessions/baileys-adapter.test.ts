@@ -40,7 +40,17 @@ const roots: string[] = [];
 
 afterEach(async () => {
   vi.useRealTimers();
-  await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  for (const dir of roots.splice(0)) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await rm(dir, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (attempt === 19) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+  }
 });
 
 function useFakeTime(iso = "2026-11-21T12:00:00.000Z"): void {
@@ -70,6 +80,12 @@ class MockSocket implements AdapterSocket {
   private upsert: ((upsert: AdapterUpsert) => void) | undefined;
   private creds: (() => void) | undefined;
   private frame: (() => void) | undefined;
+  private mediaUpdate:
+    | ((update: {
+        key: NonNullable<AdapterMessage["key"]>;
+        update: { message?: Record<string, unknown> };
+      }) => void)
+    | undefined;
 
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void {
     this.connection = listener;
@@ -85,6 +101,22 @@ class MockSocket implements AdapterSocket {
 
   onFrame(listener: () => void): void {
     this.frame = listener;
+  }
+
+  onMediaUpdate(
+    listener: (update: {
+      key: NonNullable<AdapterMessage["key"]>;
+      update: { message?: Record<string, unknown> };
+    }) => void,
+  ): void {
+    this.mediaUpdate = listener;
+  }
+
+  emitMediaUpdate(update: {
+    key: NonNullable<AdapterMessage["key"]>;
+    update: { message?: Record<string, unknown> };
+  }): void {
+    this.mediaUpdate?.(update);
   }
 
   emitConnection(update: AdapterConnectionUpdate): void {
@@ -128,6 +160,13 @@ class MockSocket implements AdapterSocket {
     this.downloads.push("called");
     if (this.failDownload) throw new Error("cdn missing");
     return new Uint8Array([1, 2, 3, 4]);
+  }
+
+  async downloadMediaStream(): Promise<import("node:stream").Readable> {
+    const { Readable } = await import("node:stream");
+    this.downloads.push("stream");
+    if (this.failDownload) throw new Error("cdn missing");
+    return Readable.from([Buffer.from([1, 2, 3, 4])]);
   }
 
   end(): void {
@@ -322,6 +361,9 @@ describe("BaileysWhatsAppClient", () => {
     await vi.waitFor(async () => {
       expect((await stat(qrPath)).isFile()).toBe(true);
     });
+    await vi.waitFor(() =>
+      expect(notices.map((notice) => notice.type)).toContain("account.qr_ready"),
+    );
 
     sockets[0]?.emitConnection({ connection: "open" });
     await vi.waitFor(() => expect(client.getState()).toBe("connected"));
@@ -883,6 +925,8 @@ describe("BaileysWhatsAppClient", () => {
       mimetype: "image/jpeg",
       caption: "invoice",
       sizeBytes: 245_000,
+      viewOnce: false,
+      voice: false,
     });
     expect(delivered[2]?.text).toBe("invoice");
     expect(JSON.stringify(delivered[2])).not.toContain("mediaKey");
@@ -1972,6 +2016,114 @@ describe("BaileysWhatsAppClient", () => {
     const adapter = readFileSync(new URL("../../src/sessions/baileys.ts", import.meta.url), "utf8");
     expect(adapter).not.toMatch(/export\s+(type\s+)?\{[^}]*\}\s+from\s+["']baileys["']/);
     expect(adapter).not.toMatch(/import\s*\{[^}]*fetchLatestBaileysVersion/);
+  });
+
+  it("AC22 persists media location updates independently of delivery status", async () => {
+    const { client, sockets, authDir } = await setup({ registered: true });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[0]?.emitUpsert({
+      type: "notify",
+      messages: [
+        message({
+          key: { remoteJid: "972501234567@s.whatsapp.net", id: "loc", fromMe: false },
+          message: {
+            imageMessage: {
+              mimetype: "image/jpeg",
+              mediaKey: "keep-me",
+              fileLength: 4,
+              url: "https://example.invalid/old",
+              directPath: "/old",
+            },
+          },
+        }),
+      ],
+    });
+    await flush();
+    sockets[0]?.emitMediaUpdate?.({
+      key: { remoteJid: "972501234567@s.whatsapp.net", id: "loc", fromMe: false },
+      update: {
+        message: {
+          imageMessage: {
+            mimetype: "image/jpeg",
+            mediaKey: "keep-me",
+            url: "https://example.invalid/new",
+            directPath: "/new",
+            viewOnce: true,
+          },
+        },
+      },
+    });
+    await flush();
+    await client.inboundMedia?.flush?.();
+    const stored = JSON.parse(
+      await readFile(
+        join(
+          authDir,
+          "inbound-media",
+          `${Buffer.from("972501234567@s.whatsapp.net").toString("base64url")}--${Buffer.from("loc").toString("base64url")}.json`,
+        ),
+        "utf8",
+      ),
+    ) as { message?: { imageMessage?: { directPath?: string; viewOnce?: boolean } } };
+    expect(stored.message?.imageMessage?.directPath).toBe("/new");
+    expect(stored.message?.imageMessage?.viewOnce).not.toBe(false);
+    await client.disconnect();
+  });
+
+  it("AC22 loads a disk proto after restart before applying a media location update", async () => {
+    const { client, sockets, authDir } = await setup({ registered: true });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[0]?.emitUpsert({
+      type: "notify",
+      messages: [
+        message({
+          key: { remoteJid: "972501234567@s.whatsapp.net", id: "disk", fromMe: false },
+          message: {
+            imageMessage: {
+              mimetype: "image/jpeg",
+              mediaKey: "keep-me",
+              fileLength: 4,
+              url: "https://example.invalid/old",
+              directPath: "/old",
+            },
+          },
+        }),
+      ],
+    });
+    await flush();
+    await client.inboundMedia?.flush?.();
+    client.inboundMedia?.clearMemory?.();
+    sockets[0]?.emitMediaUpdate?.({
+      key: { remoteJid: "972501234567@s.whatsapp.net", id: "disk", fromMe: false },
+      update: {
+        message: {
+          imageMessage: {
+            mimetype: "image/jpeg",
+            mediaKey: "keep-me",
+            url: "https://example.invalid/disk",
+            directPath: "/disk",
+          },
+        },
+      },
+    });
+    await flush();
+    await client.inboundMedia?.flush?.();
+    const stored = JSON.parse(
+      await readFile(
+        join(
+          authDir,
+          "inbound-media",
+          `${Buffer.from("972501234567@s.whatsapp.net").toString("base64url")}--${Buffer.from("disk").toString("base64url")}.json`,
+        ),
+        "utf8",
+      ),
+    ) as { message?: { imageMessage?: { directPath?: string } } };
+    expect(stored.message?.imageMessage?.directPath).toBe("/disk");
+    await client.disconnect();
   });
 });
 

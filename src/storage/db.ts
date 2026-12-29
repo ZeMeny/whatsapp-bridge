@@ -293,14 +293,47 @@ export class BridgeDb {
   }
 
   setMediaPath(account: string, chatId: string, id: string, path: string): void {
+    this.mergeMedia(account, chatId, id, { path, downloaded: true });
+  }
+
+  /** Merge media fields. A true view-once or voice flag is never cleared. */
+  mergeMedia(
+    account: string,
+    chatId: string,
+    id: string,
+    patch: Partial<NonNullable<StoredMessage["media"]>>,
+  ): void {
     const current = this.getMessage(account, chatId, id);
     if (!current?.media) return;
-    const media = { ...current.media, path, downloaded: true };
+    const media = { ...current.media, ...patch };
+    if (current.media.viewOnce === true) media.viewOnce = true;
+    if (current.media.voice === true) media.voice = true;
+    if (current.media.withheld === true) media.withheld = true;
+    if (current.media.uninspectable === true) media.uninspectable = true;
     this.db
       .prepare(
         "UPDATE messages SET media_json = ? WHERE account = ? AND chat_id = ? AND msg_id = ?",
       )
       .run(JSON.stringify(media), account, chatId, id);
+  }
+
+  clearMediaDownload(account: string, chatId: string, id: string): void {
+    const current = this.getMessage(account, chatId, id);
+    if (!current?.media) return;
+    const media = { ...current.media, downloaded: false };
+    delete media.path;
+    this.db
+      .prepare(
+        "UPDATE messages SET media_json = ? WHERE account = ? AND chat_id = ? AND msg_id = ?",
+      )
+      .run(JSON.stringify(media), account, chatId, id);
+  }
+
+  listMediaMessages(account: string): StoredMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM messages WHERE account = ? AND media_json IS NOT NULL")
+      .all(account) as unknown as MessageRow[];
+    return rows.map(mapRow);
   }
 
   upsertChat(account: string, chatId: string, name: string | undefined): void {

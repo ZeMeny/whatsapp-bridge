@@ -1,5 +1,5 @@
 import type { Clock } from "./clock.js";
-import type { AppConfig } from "./config/load.js";
+import { maxInboundBytes, type AppConfig } from "./config/load.js";
 import type { ChatDirectory } from "./chats/directory.js";
 import { Debouncer, type DebounceItem } from "./debounce/debouncer.js";
 import { ingestMessage } from "./ingest/ingest.js";
@@ -184,6 +184,8 @@ export class InboundPipeline {
       quiet,
       replyHintTemplate: this.options.config.webhook?.reply_hint,
       senderKnown: this.options.senderKnown,
+      retentionDays: this.options.config.media.retention_days,
+      maxInboundBytes: maxInboundBytes(this.options.config),
     };
     const built = kind === "messages" ? buildMessagesPayload(input) : buildDigestPayload(input);
     this.options.db.setBatch(account, built.includedIds, batchId);

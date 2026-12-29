@@ -15,7 +15,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import makeWASocket, {
   Browsers,
@@ -34,6 +34,16 @@ import makeWASocket, {
   type WAMessage,
 } from "baileys";
 import { readContactSnapshot } from "./baileys-contacts.js";
+import { inspectInboundMedia, unwrapText } from "./inbound-media-inspect.js";
+import { InboundMediaStore } from "./inbound-media-store.js";
+import {
+  cloneMappedMediaMessage,
+  downloadMappedMediaStream,
+  metadataFromInspection,
+  type InboundMediaMetadata,
+  type InboundMediaTransport,
+} from "./inbound-media-transport.js";
+import type { Readable } from "node:stream";
 import {
   TransportError,
   assertDownloadMedia,
@@ -125,31 +135,10 @@ export function linkSocketConfig(purpose: LinkPurpose): {
   return { browser: BAILEYS_BROWSER };
 }
 
-const MEDIA_CACHE_LIMIT = 500;
 /** Offline appends older than this are left out. History sync is already disabled. */
 const OFFLINE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 /** How far ahead of this host an offline timestamp may be. */
 const OFFLINE_FUTURE_MS = 10 * 60 * 1000;
-const WRAPPERS = [
-  "ephemeralMessage",
-  "viewOnceMessage",
-  "viewOnceMessageV2",
-  "viewOnceMessageV2Extension",
-  "documentWithCaptionMessage",
-  "editedMessage",
-  "associatedChildMessage",
-  "groupStatusMessage",
-  "groupStatusMessageV2",
-] as const;
-
-const MEDIA_KEYS = {
-  imageMessage: "image",
-  audioMessage: "audio",
-  videoMessage: "video",
-  documentMessage: "document",
-  stickerMessage: "sticker",
-} as const satisfies Record<string, MediaKind>;
-
 /** Subset of a Baileys connection update. This is our shape, not a Baileys type. */
 export interface AdapterConnectionUpdate {
   connection?: "open" | "connecting" | "close";
@@ -164,6 +153,7 @@ export interface AdapterMessageKey {
   id?: string | null;
   participant?: string | null;
   participantAlt?: string | null;
+  isViewOnce?: boolean | null;
 }
 
 /** Subset of a Baileys message the mapper reads. */
@@ -239,6 +229,9 @@ export interface AdapterSocket {
   readMessages(input: MarkReadInput): Promise<void>;
   requestPairingCode(phoneDigits: string): Promise<string>;
   downloadMedia(message: AdapterMessage): Promise<Uint8Array>;
+  /** Stream decrypted media. Production omits Baileys reuploadRequest. */
+  downloadMediaStream?(message: AdapterMessage): Promise<import("node:stream").Readable>;
+  updateMediaMessage?(message: AdapterMessage): Promise<AdapterMessage>;
   listGroups?(): Promise<readonly { id: string; name: string }[]>;
   /** Cheap IQ. Rejects when no reply is matched. Test sockets may omit it. */
   probe?(): Promise<void>;
@@ -269,6 +262,13 @@ export interface AdapterSocket {
    * The listener must not read the body. A test socket may omit this.
    */
   onFrame?(listener: () => void): void;
+  /** Media location updates from `messages.update`, independent of delivery status. */
+  onMediaUpdate?(
+    listener: (update: {
+      key: AdapterMessageKey;
+      update: { message?: Record<string, unknown> };
+    }) => void,
+  ): void;
 }
 
 /**
@@ -425,15 +425,7 @@ function hasUserMessageContent(raw: AdapterMessage): boolean {
 }
 
 function unwrap(message: Record<string, unknown>): Record<string, unknown> {
-  let current = message;
-  for (let depth = 0; depth < 5; depth += 1) {
-    const wrapper = WRAPPERS.find((key) => isRecord(current[key]));
-    if (!wrapper) break;
-    const inner = current[wrapper];
-    if (!isRecord(inner) || !isRecord(inner.message)) break;
-    current = inner.message;
-  }
-  return current;
+  return unwrapText(message) ?? message;
 }
 
 function textOf(content: Record<string, unknown> | undefined): string | undefined {
@@ -461,21 +453,25 @@ function contextInfo(content: Record<string, unknown>): Record<string, unknown> 
   return undefined;
 }
 
-function mediaOf(content: Record<string, unknown>): InboundMedia | undefined {
-  for (const [key, kind] of Object.entries(MEDIA_KEYS) as [keyof typeof MEDIA_KEYS, MediaKind][]) {
-    const raw = content[key];
-    if (!isRecord(raw)) continue;
-    const media: InboundMedia = { kind };
-    if (typeof raw.mimetype === "string" && raw.mimetype.trim() !== "")
-      media.mimetype = raw.mimetype;
-    if (typeof raw.caption === "string" && raw.caption !== "") media.caption = raw.caption;
-    if (typeof raw.fileName === "string" && raw.fileName.trim() !== "")
-      media.filename = raw.fileName;
-    const size = asNumber(raw.fileLength);
-    if (size !== undefined && size >= 0) media.sizeBytes = size;
-    return media;
+function mediaOf(raw: AdapterMessage): InboundMedia | undefined {
+  const inspection = inspectInboundMedia(raw);
+  if (inspection.overflow) {
+    return { kind: "document", uninspectable: true, viewOnce: inspection.viewOnce };
   }
-  return undefined;
+  if (inspection.withheld) {
+    return { kind: "document", viewOnce: true, withheld: true, voice: false };
+  }
+  if (!inspection.kind) return undefined;
+  const media: InboundMedia = {
+    kind: inspection.kind,
+    viewOnce: inspection.viewOnce,
+    voice: inspection.voice,
+  };
+  if (inspection.mimetype) media.mimetype = inspection.mimetype;
+  if (inspection.caption) media.caption = inspection.caption;
+  if (inspection.filename) media.filename = inspection.filename;
+  if (inspection.sizeBytes !== undefined) media.sizeBytes = inspection.sizeBytes;
+  return media;
 }
 
 function phoneFromJid(jid: string | null | undefined): string | undefined {
@@ -490,10 +486,6 @@ function phoneFromJid(jid: string | null | undefined): string | undefined {
 function userPart(jid: string | null | undefined): string {
   if (!jid) return "";
   return jid.split("@")[0]?.split(":")[0] ?? "";
-}
-
-function mediaCacheKey(chatId: string, messageId: string): string {
-  return `${chatId}\0${messageId}`;
 }
 
 /**
@@ -546,13 +538,13 @@ export function mapBaileysMessage(
   } else if (chatId === "status@broadcast") {
     kind = "status";
     text = textOf(content);
-    media = content ? mediaOf(content) : undefined;
+    media = mediaOf(raw);
   } else if (!content && raw.messageStubType !== undefined && raw.messageStubType !== null) {
     kind = "protocol";
-  } else if (content) {
+  } else if (content || mediaOf(raw)) {
     text = textOf(content);
-    media = mediaOf(content);
-    const info = contextInfo(content);
+    media = mediaOf(raw);
+    const info = content ? contextInfo(content) : undefined;
     if (info) {
       if (Array.isArray(info.mentionedJid)) {
         const ids = info.mentionedJid.filter(
@@ -1156,9 +1148,20 @@ async function openBaileysSocket(
     const error = attrs.error;
     signals.serverAck(id, error === undefined || error === "" ? undefined : String(error));
   });
+  const mediaUpdateListeners = new Set<
+    (update: { key: AdapterMessageKey; update: { message?: Record<string, unknown> } }) => void
+  >();
   sock.ev.on("messages.update", (updates) => {
     for (const update of updates) {
       const id = update.key.id ?? "";
+      if (id !== "" && update.update.message) {
+        for (const listener of mediaUpdateListeners) {
+          listener({
+            key: update.key,
+            update: { message: update.update.message as Record<string, unknown> },
+          });
+        }
+      }
       const status = update.update.status;
       if (id === "" || typeof status !== "number") continue;
       signals.statusUpdate(id, status);
@@ -1208,6 +1211,12 @@ async function openBaileysSocket(
         },
       );
       return new Uint8Array(buffer);
+    },
+    async downloadMediaStream(message) {
+      return downloadMediaMessage(message as WAMessage, "stream", {});
+    },
+    async updateMediaMessage(message) {
+      return (await sock.updateMediaMessage(message as WAMessage)) as AdapterMessage;
     },
     end() {
       void sock.end(undefined);
@@ -1260,6 +1269,9 @@ async function openBaileysSocket(
     },
     onServerEcho(listener) {
       echoListeners.add(listener);
+    },
+    onMediaUpdate(listener) {
+      mediaUpdateListeners.add(listener);
     },
     onFrame(listener) {
       // `onMessageReceived` emits `frame` once per decoded inbound frame.
@@ -1363,7 +1375,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private credsSaved: Promise<void> = Promise.resolve();
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
-  private readonly mediaCache = new Map<string, AdapterMessage>();
+  private readonly mediaStore: InboundMediaStore;
+  readonly inboundMedia: InboundMediaTransport;
   private readonly groupCache = new GroupMetadataCache<GroupMetadata>();
   /** Bumped each time a socket is opened. An older warm must not write this cache. */
   private groupEpoch = 0;
@@ -1384,11 +1397,33 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private hookActive = false;
   private readonly accountListeners = new Set<(notice: AccountNotice) => void>();
   private readonly contactUpsertListeners = new Set<(contacts: readonly ContactUpsert[]) => void>();
+  private mediaUpdateTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: BaileysClientOptions) {
     this.qr = new QrWindow(options.qrPngPath, options.qrWindowMs ?? QR_WINDOW_MS, (notice) => {
       this.emitAccount(notice);
     });
+    this.mediaStore = new InboundMediaStore(options.authDir, {
+      warn: (obj) => {
+        if (options.logger?.warn) options.logger.warn(obj);
+        else options.logger?.info(obj);
+      },
+    });
+    this.inboundMedia = {
+      readMetadata: (input) => this.readInboundMetadata(input),
+      downloadStream: (input) => this.streamInboundMedia(input),
+      reupload: (input) => this.reuploadInboundMedia(input),
+      persistLocation: (input) => this.persistInboundLocation(input),
+      flush: async () => {
+        await this.mediaUpdateTail;
+        await this.mediaStore.flush();
+      },
+      clearMemory: () => this.mediaStore.clearMemory(),
+      blockWrites: () => this.mediaStore.blockWrites(),
+      allowWrites: () => this.mediaStore.allowWrites(),
+      listProtos: async () => this.mediaStore.list(),
+      deleteProto: (chatId, messageId) => this.mediaStore.delete(chatId, messageId),
+    };
   }
 
   getState(): ConnectionState {
@@ -1427,6 +1462,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.socket = undefined;
     socket?.end();
     if (this.state !== "disconnected") this.setState({ state: "disconnected" });
+    await this.mediaStore.flush();
   }
 
   /**
@@ -1680,12 +1716,164 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     }
   }
 
+  private async readInboundMetadata(
+    input: DownloadMediaInput,
+  ): Promise<InboundMediaMetadata | undefined> {
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    if (!stored) return undefined;
+    return metadataFromInspection(stored.proto as AdapterMessage);
+  }
+
+  private async applyMediaLocationUpdate(update: {
+    key: AdapterMessageKey;
+    update: { message?: Record<string, unknown> };
+  }): Promise<void> {
+    const chatId = update.key.remoteJid?.trim() ?? "";
+    const messageId = update.key.id?.trim() ?? "";
+    if (chatId === "" || messageId === "") return;
+    const stored = await this.mediaStore.read(chatId, messageId);
+    if (!stored) return;
+    const inspection = inspectInboundMedia({
+      key: update.key,
+      message: update.update.message ?? null,
+    });
+    const content = inspection.content;
+    const kind = inspection.kind;
+    if (!kind || !content) return;
+    const keyName =
+      kind === "image"
+        ? "imageMessage"
+        : kind === "audio"
+          ? "audioMessage"
+          : kind === "video"
+            ? "videoMessage"
+            : kind === "sticker"
+              ? "stickerMessage"
+              : "documentMessage";
+    const media =
+      typeof content[keyName] === "object"
+        ? (content[keyName] as Record<string, unknown>)
+        : undefined;
+    this.mediaStore.mergeLocation(chatId, messageId, {
+      url: typeof media?.url === "string" ? media.url : undefined,
+      directPath: typeof media?.directPath === "string" ? media.directPath : undefined,
+      viewOnce: inspection.viewOnce,
+    });
+  }
+
+  private async persistInboundLocation(input: {
+    chatId: string;
+    messageId: string;
+    url?: string;
+    directPath?: string;
+  }): Promise<void> {
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    if (!stored) return;
+    this.mediaStore.mergeLocation(input.chatId, input.messageId, {
+      url: input.url,
+      directPath: input.directPath,
+    });
+    await this.mediaStore.flush();
+  }
+
+  private async reuploadInboundMedia(input: DownloadMediaInput): Promise<InboundMediaMetadata> {
+    this.requireConnected();
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    const raw = stored?.proto as AdapterMessage | undefined;
+    if (!raw) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const mapped = mapBaileysMessage(raw, this.accountJids());
+    const kind = mapped?.media?.kind;
+    if (!kind) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const socket = this.requireSocket();
+    if (typeof socket.updateMediaMessage !== "function") {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const cloned = cloneMappedMediaMessage(raw, kind);
+    const updated = await Promise.race([
+      socket.updateMediaMessage(cloned as AdapterMessage),
+      new Promise<never>((_, reject) => {
+        setTimeout(
+          () => reject(Object.assign(new Error("reupload timeout"), { statusCode: 504 })),
+          30_000,
+        );
+      }),
+    ]);
+    const inspection = inspectInboundMedia(updated);
+    const content = inspection.content;
+    const keyName =
+      kind === "image"
+        ? "imageMessage"
+        : kind === "audio"
+          ? "audioMessage"
+          : kind === "video"
+            ? "videoMessage"
+            : kind === "sticker"
+              ? "stickerMessage"
+              : "documentMessage";
+    const media =
+      content && typeof content[keyName] === "object"
+        ? (content[keyName] as Record<string, unknown>)
+        : undefined;
+    const storedAfter = await this.mediaStore.read(input.chatId, input.messageId);
+    if (storedAfter) {
+      this.mediaStore.mergeLocation(input.chatId, input.messageId, {
+        url: typeof media?.url === "string" ? media.url : undefined,
+        directPath: typeof media?.directPath === "string" ? media.directPath : undefined,
+        viewOnce: inspection.viewOnce,
+      });
+      await this.mediaStore.flush();
+    }
+    const metadata = await this.readInboundMetadata(input);
+    if (!metadata) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    return metadata;
+  }
+
+  private async streamInboundMedia(
+    input: DownloadMediaInput & { signal?: AbortSignal },
+  ): Promise<Readable> {
+    assertDownloadMedia(input);
+    this.requireConnected();
+    if (input.signal?.aborted) {
+      throw new TransportError("not_connected", "Media download was aborted");
+    }
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    const raw = stored?.proto as AdapterMessage | undefined;
+    if (!raw) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const mapped = mapBaileysMessage(raw, this.accountJids());
+    const kind = mapped?.media?.kind;
+    if (!kind || mapped?.media?.withheld || mapped?.media?.uninspectable) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const socket = this.requireSocket();
+    if (typeof socket.downloadMediaStream !== "function") {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const stream = await downloadMappedMediaStream({
+      raw,
+      kind,
+      download: (message) => socket.downloadMediaStream!(message as AdapterMessage),
+    });
+    const onAbort = (): void => {
+      stream.destroy();
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    stream.once("close", () => input.signal?.removeEventListener("abort", onAbort));
+    return stream;
+  }
+
   async downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia> {
     assertDownloadMedia(input);
     this.requireConnected();
-    const raw =
-      this.mediaCache.get(mediaCacheKey(input.chatId, input.messageId)) ??
-      (await this.readStoredMedia(input.chatId, input.messageId));
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    const raw = stored?.proto as AdapterMessage | undefined;
     if (!raw) {
       throw new TransportError("media_unavailable", "Media is not available for that message");
     }
@@ -1936,6 +2124,12 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     socket.onContactsUpsert?.((contacts) => {
       if (this.socket !== socket) return;
       for (const listener of [...this.contactUpsertListeners]) listener(contacts);
+    });
+    socket.onMediaUpdate?.((update) => {
+      if (this.socket !== socket) return;
+      this.mediaUpdateTail = this.mediaUpdateTail
+        .then(() => this.applyMediaLocationUpdate(update))
+        .catch(() => undefined);
     });
   }
 
@@ -2191,41 +2385,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   }
 
   private rememberMedia(chatId: string, messageId: string, raw: AdapterMessage): void {
-    const key = mediaCacheKey(chatId, messageId);
-    if (!this.mediaCache.has(key) && this.mediaCache.size >= MEDIA_CACHE_LIMIT) {
-      const oldest = this.mediaCache.keys().next().value;
-      if (oldest !== undefined) this.mediaCache.delete(oldest);
-    }
-    this.mediaCache.set(key, raw);
-    void this.writeStoredMedia(chatId, messageId, raw);
-  }
-
-  private mediaFile(chatId: string, messageId: string): string {
-    const name = `${Buffer.from(chatId).toString("base64url")}--${Buffer.from(messageId).toString("base64url")}.json`;
-    return join(this.options.authDir, "inbound-media", name);
-  }
-
-  private async writeStoredMedia(
-    chatId: string,
-    messageId: string,
-    raw: AdapterMessage,
-  ): Promise<void> {
-    const file = this.mediaFile(chatId, messageId);
-    await mkdir(join(this.options.authDir, "inbound-media"), { recursive: true, mode: 0o700 });
-    await writeFile(file, JSON.stringify(raw), { mode: 0o600 });
-  }
-
-  private async readStoredMedia(
-    chatId: string,
-    messageId: string,
-  ): Promise<AdapterMessage | undefined> {
-    try {
-      return JSON.parse(
-        await readFile(this.mediaFile(chatId, messageId), "utf8"),
-      ) as AdapterMessage;
-    } catch {
-      return undefined;
-    }
+    const inspection = inspectInboundMedia(raw);
+    this.mediaStore.remember(chatId, messageId, raw, { viewOnce: inspection.viewOnce });
   }
 
   private clearTimers(): void {

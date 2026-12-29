@@ -61,6 +61,13 @@ const configSchema = z.object({
     retention_days: z.number().int().positive(),
     /** Optional. The upload handler uses 50 MiB when this key is omitted. */
     max_outbound_bytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+    /** Optional. Retrieval uses 50 MiB when this key is omitted. */
+    max_inbound_bytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
+    /**
+     * Optional. Retrieval uses 120000 when this key is omitted.
+     * Values above Node's maximum timer delay are rejected.
+     */
+    inbound_download_timeout_ms: z.number().int().positive().max(2_147_483_647).optional(),
   }),
   retention: z.object({
     text: z.literal("forever"),
@@ -105,6 +112,17 @@ const secretsSchema = z.object({
 
 export type AppConfig = z.infer<typeof configSchema>;
 export type Secrets = z.infer<typeof secretsSchema>;
+
+export const DEFAULT_MAX_INBOUND_BYTES = 52_428_800;
+export const DEFAULT_INBOUND_DOWNLOAD_TIMEOUT_MS = 120_000;
+
+export function maxInboundBytes(config: AppConfig): number {
+  return config.media.max_inbound_bytes ?? DEFAULT_MAX_INBOUND_BYTES;
+}
+
+export function inboundDownloadTimeoutMs(config: AppConfig): number {
+  return config.media.inbound_download_timeout_ms ?? DEFAULT_INBOUND_DOWNLOAD_TIMEOUT_MS;
+}
 
 export function loadConfig(dataDir: string): AppConfig {
   return parseConfig(readFileSync(join(dataDir, "config.yaml"), "utf8"));

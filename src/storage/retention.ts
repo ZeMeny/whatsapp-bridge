@@ -12,13 +12,16 @@ export async function deleteExpiredMedia(
   mediaDir: string,
   nowMs: number,
   retentionDays: number,
+  keep?: (file: string) => boolean,
 ): Promise<string[]> {
   const cutoff = nowMs - retentionDays * DAY_MS;
   const deleted: string[] = [];
   await walk(mediaDir, mediaDir, async (file) => {
+    if (keep?.(file)) return;
     const info = await stat(file);
     if (!info.isFile()) return;
     if (info.mtimeMs >= cutoff) return;
+    if (keep?.(file)) return;
     await rm(file, { force: true });
     deleted.push(file);
   });
@@ -40,6 +43,7 @@ async function walk(
   for (const entry of entries) {
     const path = join(directory, entry.name);
     if (directory === mediaDir && entry.name === "outbound") continue;
+    if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) await walk(mediaDir, path, visit);
     else if (entry.isFile()) await visit(path);
   }

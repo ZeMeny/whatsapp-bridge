@@ -1,4 +1,5 @@
-import { rm } from "node:fs/promises";
+import { lstatSync, unlinkSync } from "node:fs";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { Server } from "node:http";
 import { createApiServer } from "./api/server.js";
@@ -20,7 +21,11 @@ import {
   type AppConfig,
 } from "./config/load.js";
 import { createBridgeLogger } from "./log.js";
-import { saveMediaFile } from "./media/files.js";
+import { inboundDownloadTimeoutMs, maxInboundBytes } from "./config/load.js";
+import { InboundRetrieval, type RetrievedMedia } from "./media/inbound.js";
+import { deriveChatDir, deriveLegacyName, deriveV2Name } from "./media/inbound-files.js";
+import { inspectInboundMedia, type InspectableMessage } from "./sessions/inbound-media-inspect.js";
+import { InboundMediaStore } from "./sessions/inbound-media-store.js";
 import {
   DEFAULT_MAX_OUTBOUND_BYTES,
   reservedUploads,
@@ -105,6 +110,7 @@ export class Bridge {
     private readonly log: BridgeLog,
     private readonly apiToken: string,
     private readonly contacts: ContactSync,
+    private readonly retrieval: InboundRetrieval,
   ) {
     this.startedAt = clock.now();
     this.qrPath = runtimePaths(dataDir, config.account.session_dir).qrPngPath;
@@ -132,6 +138,8 @@ export class Bridge {
     const secrets = loadSecrets(options.dataDir);
     const apiToken = resolveApiToken(config, secrets);
     const db = await BridgeDb.open(options.dataDir);
+    await backfillInboundMedia(db, options.dataDir, config);
+    await cleanupInboundLeftovers(options.dataDir);
     const directory = await ChatDirectory.load(join(options.dataDir, "chat-directory.json"));
     const calendar = new HebcalCalendar({
       clock,
@@ -217,6 +225,16 @@ export class Bridge {
         });
       },
     });
+    const retrieval = new InboundRetrieval({
+      account: config.account.name,
+      dataDir: options.dataDir,
+      db,
+      client: options.client,
+      clock,
+      retentionDays: config.media.retention_days,
+      maxBytes: maxInboundBytes(config),
+      timeoutMs: inboundDownloadTimeoutMs(config),
+    });
     const bridge = new Bridge(
       config,
       db,
@@ -232,6 +250,7 @@ export class Bridge {
       log,
       apiToken,
       contacts,
+      retrieval,
     );
     started.bridge = bridge;
     bridge.bindClient();
@@ -260,6 +279,8 @@ export class Bridge {
     this.cancelProbeTimeout = undefined;
     this.clearNameRetry();
     this.contacts.close();
+    this.retrieval.close();
+    await this.client.inboundMedia?.flush?.();
     for (const stop of this.unsubscribers) stop();
     this.unsubscribers.length = 0;
     await this.client.disconnect();
@@ -268,6 +289,7 @@ export class Bridge {
         resolve();
         return;
       }
+      this.server.closeAllConnections?.();
       this.server.close((error) => (error ? reject(error) : resolve()));
     });
     this.db.close();
@@ -559,16 +581,29 @@ export class Bridge {
     return this.client.requestPairingCode(this.config.account.phone);
   }
 
+  async retrieveMedia(input: {
+    chatId: string;
+    id: string;
+    allowViewOnce: boolean;
+    signal?: AbortSignal;
+  }): Promise<RetrievedMedia> {
+    return this.retrieval.retrieve(input);
+  }
+
+  releaseMedia(chatId: string, id: string): void {
+    this.retrieval.releaseHold(chatId, id);
+  }
+
   async downloadMedia(chatId: string, messageId: string): Promise<string> {
-    const bytes = await this.client.downloadMedia({ chatId, messageId });
-    const path = await saveMediaFile(
-      join(this.dataDir, "media"),
+    const retrieved = await this.retrieval.retrieve({
       chatId,
-      messageId,
-      bytes.data,
-      bytes.filename,
-    );
-    this.db.setMediaPath(this.config.account.name, chatId, messageId, path);
+      id: messageId,
+      allowViewOnce: false,
+    });
+    const path = retrieved.path;
+    await retrieved.handle.close();
+    retrieved.releaseHold();
+    if (!path) throw new Error("media unavailable");
     return path;
   }
 
@@ -582,8 +617,15 @@ export class Bridge {
 
   async relink(): Promise<void> {
     this.contacts.invalidateAndClear();
+    this.retrieval.abortAll();
+    this.client.inboundMedia?.blockWrites?.();
+    await this.client.inboundMedia?.flush?.();
+    this.client.inboundMedia?.clearMemory?.();
     const authDir = runtimePaths(this.dataDir, this.config.account.session_dir).authDir;
     await rm(authDir, { recursive: true, force: true });
+    await rm(authDir, { recursive: true, force: true });
+    this.client.inboundMedia?.allowWrites?.();
+    this.retrieval.resume();
     await deleteQrPng(this.qrPath);
     this.qr.reset();
     this.qrExpiry = null;
@@ -603,11 +645,66 @@ export class Bridge {
 
   private async sweepMediaOnce(): Promise<void> {
     await this.sweepOutboundOrphans();
-    await deleteExpiredMedia(
-      join(this.dataDir, "media"),
-      this.clock.now(),
-      this.config.media.retention_days,
+    const mediaDir = join(this.dataDir, "media");
+    const cutoff = this.clock.now() - this.config.media.retention_days * 24 * 60 * 60 * 1000;
+    for (const row of this.db.listMediaMessages(this.config.account.name)) {
+      if (this.retrieval.reserved(row.chatId, row.id)) continue;
+      const ts = Date.parse(row.timestamp);
+      const expired = Number.isNaN(ts) || ts < cutoff;
+      const names = [deriveV2Name(this.config.account.name, row.chatId, row.id)];
+      try {
+        names.push(deriveLegacyName(row.id, row.media?.filename));
+      } catch {
+        // Unsafe legacy ids are skipped.
+      }
+      let chatDir: string;
+      try {
+        chatDir = deriveChatDir(row.chatId);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const file = join(mediaDir, chatDir, name);
+        if (this.retrieval.reserved(row.chatId, row.id)) break;
+        try {
+          const info = lstatSync(file);
+          if (info.isSymbolicLink() || !info.isFile()) continue;
+          if (expired || info.mtimeMs < cutoff) unlinkSync(file);
+        } catch {
+          // Missing derived files are not an error.
+        }
+      }
+      if (expired && !this.retrieval.reserved(row.chatId, row.id)) {
+        this.db.clearMediaDownload(this.config.account.name, row.chatId, row.id);
+        await this.client.inboundMedia?.deleteProto?.(row.chatId, row.id);
+      } else if (!expired) {
+        const v2 = join(mediaDir, chatDir, names[0] ?? "");
+        try {
+          lstatSync(v2);
+        } catch {
+          if (row.media?.downloaded) {
+            this.db.clearMediaDownload(this.config.account.name, row.chatId, row.id);
+          }
+        }
+      }
+    }
+    await deleteExpiredMedia(mediaDir, this.clock.now(), this.config.media.retention_days, (file) =>
+      this.keepInboundFile(file),
     );
+    await cleanupInboundLeftovers(this.dataDir, (file) => this.keepInboundFile(file));
+  }
+
+  private keepInboundFile(file: string): boolean {
+    for (const row of this.db.listMediaMessages(this.config.account.name)) {
+      if (!this.retrieval.reserved(row.chatId, row.id)) continue;
+      try {
+        const chatDir = deriveChatDir(row.chatId);
+        if (file.includes(`${chatDir}/`) || file.includes(`${chatDir}\\`)) return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
   }
 
   private async sweepOutboundOrphans(): Promise<void> {
@@ -708,9 +805,33 @@ export class Bridge {
 
   private async onMessage(inbound: InboundMessage): Promise<void> {
     let mediaPath: string | undefined;
-    if (inbound.media && this.shouldAutoDownload(inbound.chatId)) {
+    if (
+      inbound.media &&
+      this.shouldAutoDownload(inbound.chatId) &&
+      this.allowAutoDownload(inbound)
+    ) {
       try {
-        mediaPath = await this.downloadMedia(inbound.chatId, inbound.id);
+        const retrieved = await this.retrieval.retrieve({
+          chatId: inbound.chatId,
+          id: inbound.id,
+          allowViewOnce: false,
+          inbound: {
+            account: this.config.account.name,
+            chatId: inbound.chatId,
+            id: inbound.id,
+            timestamp: inbound.timestamp,
+            fromMe: inbound.fromMe,
+            kind: inbound.kind,
+            sender: inbound.sender,
+            media: { ...inbound.media, downloaded: false },
+            wakes: false,
+            held: false,
+            delivered: false,
+          },
+        });
+        mediaPath = retrieved.path;
+        await retrieved.handle.close();
+        retrieved.releaseHold();
       } catch {
         mediaPath = undefined;
       }
@@ -718,7 +839,6 @@ export class Bridge {
     this.pipeline.handle(inbound, mediaPath);
     this.log.info({
       event: "inbound",
-      chatId: inbound.chatId,
       messageId: inbound.id,
       kind: inbound.kind,
     });
@@ -736,6 +856,29 @@ export class Bridge {
   private shouldAutoDownload(chatId: string): boolean {
     const name = this.directory.nameOf(chatId);
     return this.config.media.auto_download.some((entry) => entry === chatId || entry === name);
+  }
+
+  private allowAutoDownload(inbound: InboundMessage): boolean {
+    if (!inbound.media || inbound.fromMe) return false;
+    if (inbound.media.viewOnce !== false || inbound.media.uninspectable === true) return false;
+    return mediaSenderKnown({
+      message: {
+        account: this.config.account.name,
+        chatId: inbound.chatId,
+        id: inbound.id,
+        timestamp: inbound.timestamp,
+        fromMe: inbound.fromMe,
+        kind: inbound.kind,
+        sender: inbound.sender,
+        media: inbound.media,
+        wakes: false,
+        held: false,
+        delivered: false,
+      },
+      account: this.config.account.name,
+      contacts: this.contacts,
+      client: this.client,
+    });
   }
 
   private clearNameRetry(): void {
@@ -867,6 +1010,72 @@ async function openLog(
       fileLogger.warn(obj);
     },
   };
+}
+
+async function cleanupInboundLeftovers(
+  dataDir: string,
+  keep?: (file: string) => boolean,
+): Promise<void> {
+  const mediaDir = join(dataDir, "media");
+  await walkMedia(mediaDir, mediaDir, async (file, name) => {
+    if (keep?.(file)) return;
+    if (name.startsWith(".wab-inbound-") && name.endsWith(".part")) {
+      try {
+        unlinkSync(file);
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+}
+
+async function walkMedia(
+  mediaDir: string,
+  directory: string,
+  visit: (file: string, name: string) => Promise<void>,
+): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (directory === mediaDir && entry.name === "outbound") continue;
+    if (entry.isSymbolicLink()) continue;
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) await walkMedia(mediaDir, path, visit);
+    else if (entry.isFile()) await visit(path, entry.name);
+  }
+}
+
+async function backfillInboundMedia(
+  db: BridgeDb,
+  dataDir: string,
+  config: AppConfig,
+): Promise<void> {
+  const authDir = runtimePaths(dataDir, config.account.session_dir).authDir;
+  const store = new InboundMediaStore(authDir);
+  for (const row of db.listMediaMessages(config.account.name)) {
+    if (!row.media) continue;
+    let stored;
+    try {
+      stored = await store.read(row.chatId, row.id);
+    } catch {
+      continue;
+    }
+    if (!stored) continue;
+    const inspection = inspectInboundMedia(stored.proto as InspectableMessage);
+    const patch: Partial<NonNullable<StoredMessage["media"]>> = {};
+    if (inspection.viewOnce) patch.viewOnce = true;
+    else if (row.media.viewOnce === undefined && !inspection.overflow) patch.viewOnce = false;
+    if (row.media.voice === undefined) patch.voice = inspection.voice;
+    if (inspection.withheld) patch.withheld = true;
+    if (inspection.overflow) patch.uninspectable = true;
+    if (Object.keys(patch).length > 0) {
+      db.mergeMedia(config.account.name, row.chatId, row.id, patch);
+    }
+  }
 }
 
 function stripAlternateId(message: StoredMessage): StoredMessage {

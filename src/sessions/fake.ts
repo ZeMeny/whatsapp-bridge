@@ -20,6 +20,7 @@
  */
 
 import { statSync } from "node:fs";
+import { Readable } from "node:stream";
 import {
   TransportError,
   assertDownloadMedia,
@@ -46,6 +47,7 @@ import {
   type WhatsAppClient,
   type WhatsAppClientEvents,
 } from "./client.js";
+import type { InboundMediaMetadata, InboundMediaTransport } from "./inbound-media-transport.js";
 
 interface StagedMedia {
   chatId: string;
@@ -126,6 +128,30 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private presenceFault: ((update: PresenceUpdate) => unknown) | undefined;
   private sendFault: ((message: OutboundMessage) => unknown) | undefined;
   private readonly media = new Map<string, DownloadedMedia>();
+  private readonly mediaMeta = new Map<string, InboundMediaMetadata>();
+  private readonly locations = new Map<string, { url?: string; directPath?: string }>();
+  readonly inboundMedia: InboundMediaTransport = {
+    readMetadata: async (input) => this.readInboundMetadata(input),
+    downloadStream: async (input) => this.streamInboundMedia(input),
+    reupload: async (input) => this.reuploadInbound(input),
+    persistLocation: async (input) => this.persistInboundLocation(input),
+    flush: async () => undefined,
+    clearMemory: () => {
+      this.media.clear();
+      this.mediaMeta.clear();
+    },
+    blockWrites: () => undefined,
+    allowWrites: () => undefined,
+    listProtos: async () => [],
+    deleteProto: async () => undefined,
+  };
+  reuploadCalls = 0;
+  private downloadFault: { status: number; remaining: number } | undefined;
+  private refuseReupload = false;
+  inboundStreamCalls = 0;
+  activeInboundStreams = 0;
+  private holdStreams = false;
+  private readonly heldStreams: (() => void)[] = [];
   private readonly listeners: ListenerMap = {
     message: new Set(),
     connection: new Set(),
@@ -541,6 +567,21 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   /** Deliver one inbound item to `message` listeners. */
   injectInbound(message: InboundMessage): void {
     assertInboundMessage(message);
+    if (message.media) {
+      const key = mediaKey(message.chatId, message.id);
+      const current = this.mediaMeta.get(key);
+      this.mediaMeta.set(key, {
+        kind: message.media.kind,
+        mimetype: message.media.mimetype,
+        sizeBytes: message.media.sizeBytes,
+        filename: message.media.filename,
+        voice: message.media.voice === true,
+        withheld: message.media.withheld === true,
+        uninspectable: message.media.uninspectable === true,
+        mediaKeyPresent: current?.mediaKeyPresent ?? this.media.has(key),
+        viewOnce: message.media.viewOnce,
+      });
+    }
     this.emit("message", copy(message));
   }
 
@@ -612,6 +653,145 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     assertDownloadMedia(input);
     assertDownloadedMedia(input.media);
     this.media.set(mediaKey(input.chatId, input.messageId), copy(input.media));
+    const previous = this.mediaMeta.get(mediaKey(input.chatId, input.messageId));
+    this.mediaMeta.set(mediaKey(input.chatId, input.messageId), {
+      kind: input.media.kind,
+      mimetype: input.media.mimetype,
+      sizeBytes: input.media.data.byteLength,
+      filename: input.media.filename,
+      voice: previous?.voice ?? false,
+      withheld: previous?.withheld ?? false,
+      uninspectable: previous?.uninspectable ?? false,
+      mediaKeyPresent: true,
+      viewOnce: previous?.viewOnce ?? false,
+    });
+  }
+
+  /** Restrictive flags for a staged inbound file. */
+  setInboundMetadata(
+    chatId: string,
+    messageId: string,
+    patch: Partial<InboundMediaMetadata>,
+  ): void {
+    const key = mediaKey(chatId, messageId);
+    const current = this.mediaMeta.get(key) ?? {
+      voice: false,
+      withheld: false,
+      uninspectable: false,
+      mediaKeyPresent: this.media.has(key),
+    };
+    this.mediaMeta.set(key, { ...current, ...patch });
+  }
+
+  private async readInboundMetadata(input: {
+    chatId: string;
+    messageId: string;
+  }): Promise<InboundMediaMetadata | undefined> {
+    return this.mediaMeta.get(mediaKey(input.chatId, input.messageId));
+  }
+
+  private async streamInboundMedia(input: {
+    chatId: string;
+    messageId: string;
+    signal?: AbortSignal;
+  }): Promise<Readable> {
+    assertDownloadMedia(input);
+    this.requireConnected();
+    if (this.downloadFault && this.downloadFault.remaining > 0) {
+      this.downloadFault.remaining -= 1;
+      throw Object.assign(new Error("expired"), {
+        output: { statusCode: this.downloadFault.status },
+      });
+    }
+    const media = this.media.get(mediaKey(input.chatId, input.messageId));
+    if (media === undefined) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    this.inboundStreamCalls += 1;
+    this.activeInboundStreams += 1;
+    if (this.holdStreams) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          const index = this.heldStreams.indexOf(release);
+          if (index >= 0) this.heldStreams.splice(index, 1);
+          this.activeInboundStreams -= 1;
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        };
+        const release = (): void => {
+          input.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        if (input.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        input.signal?.addEventListener("abort", onAbort, { once: true });
+        this.heldStreams.push(release);
+      });
+    }
+    this.activeInboundStreams -= 1;
+    if (input.signal?.aborted) {
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    }
+    return Readable.from([Buffer.from(media.data)]);
+  }
+
+  failInboundDownload(status: number, times = 1): void {
+    this.downloadFault = { status, remaining: times };
+  }
+
+  refuseInboundReupload(): void {
+    this.refuseReupload = true;
+  }
+
+  private async reuploadInbound(input: {
+    chatId: string;
+    messageId: string;
+  }): Promise<InboundMediaMetadata> {
+    this.requireConnected();
+    this.reuploadCalls += 1;
+    if (this.refuseReupload) {
+      throw Object.assign(new Error("refused"), { output: { statusCode: 404 } });
+    }
+    const meta = this.mediaMeta.get(mediaKey(input.chatId, input.messageId));
+    if (!meta)
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    return meta;
+  }
+
+  private async persistInboundLocation(input: {
+    chatId: string;
+    messageId: string;
+    url?: string;
+    directPath?: string;
+  }): Promise<void> {
+    const key = mediaKey(input.chatId, input.messageId);
+    const current = this.mediaMeta.get(key);
+    if (!current) return;
+    this.mediaMeta.set(key, {
+      ...current,
+      ...(input.url ? { filename: current.filename } : {}),
+    });
+    this.locations.set(key, { url: input.url, directPath: input.directPath });
+  }
+
+  locationOf(chatId: string, messageId: string): { url?: string; directPath?: string } | undefined {
+    return this.locations.get(mediaKey(chatId, messageId));
+  }
+
+  holdInboundStreams(): void {
+    this.holdStreams = true;
+  }
+
+  releaseInboundStreams(count?: number): void {
+    const limit = count ?? this.heldStreams.length;
+    for (let index = 0; index < limit; index += 1) {
+      const release = this.heldStreams.shift();
+      release?.();
+    }
+    if (this.heldStreams.length === 0)
+      this.holdStreams = count === undefined ? false : this.holdStreams;
+    if (count === undefined) this.holdStreams = false;
   }
 
   private resultId(message: OutboundMessage, explicit?: string): string {
