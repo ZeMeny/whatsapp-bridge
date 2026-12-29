@@ -112,8 +112,6 @@ export class InboundRetrieval {
     this.operations.add(op);
     const flightKey = keyOf(this.options.account, input.chatId, input.id);
     this.reserve(flightKey);
-    const onAbort = (): void => this.abortOperation(op);
-    input.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const result = await this.withTimeout(op, this.retrieveInner(input, op));
       if (op.aborted || op.generation !== this.generation) {
@@ -128,7 +126,6 @@ export class InboundRetrieval {
       this.release(flightKey);
       throw error;
     } finally {
-      input.signal?.removeEventListener("abort", onAbort);
       this.operations.delete(op);
       op.cancelTimer?.();
     }
@@ -180,7 +177,7 @@ export class InboundRetrieval {
     if (existing) {
       existing.waiters += 1;
       try {
-        return await existing.promise;
+        return await this.openOrdinaryCopy(row, await existing.promise);
       } finally {
         existing.waiters -= 1;
       }
@@ -190,7 +187,23 @@ export class InboundRetrieval {
       this.inflight.delete(flightKey);
     });
     this.inflight.set(flightKey, { promise, waiters: 1 });
-    return promise;
+    return this.openOrdinaryCopy(row, await promise);
+  }
+
+  private async openOrdinaryCopy(
+    row: StoredMessage,
+    shared: Omit<RetrievedMedia, "releaseHold">,
+  ): Promise<Omit<RetrievedMedia, "releaseHold">> {
+    if (!shared.path) return shared;
+    const name = shared.path.split(/[/\\]/).pop();
+    if (!name) return shared;
+    const opened = await openCachedFile(join(this.options.dataDir, "media"), row.chatId, name);
+    try {
+      await shared.handle.close();
+    } catch {
+      // Another waiter may already have closed the shared download handle.
+    }
+    return { ...shared, handle: opened.handle, size: opened.size, path: opened.path };
   }
 
   close(): void {

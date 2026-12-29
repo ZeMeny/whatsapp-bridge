@@ -142,6 +142,7 @@ All tests use offline vitest, fake clients, `ManualClock` or deferred promises, 
 - [ ] 23. **Independent review and merge.** An independent reviewer in a separate session reviews PR 2 against the SPEC and this plan after CI runs. Address findings with new commits and rerun checks. After review and green CI, write the short Hebrew summary for the owner. Only the repository owner merges this PR.
   - Review round 1: timeout abort, relink reopen, reservations until stream end, age-based retention, media-location updates, restricted disconnect/300s, CLI EEXIST/interrupt, and the listed non-blocking items.
   - Review round 2: CI close/wait stability, restricted reupload and error mapping, restricted disconnect abort, disk proto load for media-location updates, corrupt restricted cache deletion, and the remaining AC34/AC44 tests.
+  - Review round 3: ordinary shared downloads ignore client disconnect and keep the verified cache; restricted disconnect abort stays in place.
 
 ## Acceptance criteria and tests
 
