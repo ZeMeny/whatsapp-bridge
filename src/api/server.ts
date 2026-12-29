@@ -6,6 +6,7 @@ import {
 } from "node:http";
 import type { Bridge } from "../bridge.js";
 import { handleSendFile } from "./send-file.js";
+import { handleLegacyDownload, handleMediaContent } from "./media-content.js";
 
 export function createApiServer(bridge: Bridge): ReturnType<typeof createHttpServer> {
   return createHttpServer((req, res) => {
@@ -127,25 +128,13 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
       send(res, 200, { ok: true });
       return;
     }
+    if (req.method === "GET" && rest[0] === "media" && rest[1] === "content" && rest.length === 2) {
+      await handleMediaContent(bridge, req, res);
+      return;
+    }
     if (req.method === "POST" && rest[0] === "media" && rest[1] === "download") {
       const body = await readJson(req);
-      const chat = stringField(body, "chat");
-      const id = stringField(body, "id");
-      if (!chat || !id) {
-        send(res, 400, { error: "missing chat or message" });
-        return;
-      }
-      const resolved = bridge.resolve(chat);
-      if (!resolved.ok) {
-        send(res, 400, resolved);
-        return;
-      }
-      try {
-        const path = await bridge.downloadMedia(resolved.chatId, id);
-        send(res, 200, { path });
-      } catch {
-        send(res, 404, { error: "media unavailable" });
-      }
+      await handleLegacyDownload(bridge, req, res, body);
       return;
     }
     if (req.method === "POST" && rest[0] === "pair") {

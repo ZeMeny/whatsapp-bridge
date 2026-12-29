@@ -190,8 +190,9 @@ async function settle(): Promise<void> {
 }
 
 async function waitFor(predicate: () => boolean): Promise<void> {
-  for (let i = 0; i < 50; i += 1) {
+  for (let i = 0; i < 500; i += 1) {
     if (predicate()) return;
     await new Promise((resolve) => setImmediate(resolve));
   }
+  throw new Error("condition not reached");
 }

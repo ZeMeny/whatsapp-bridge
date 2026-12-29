@@ -46,6 +46,20 @@ async function start(options?: {
   await writeBridgeFiles(dir, options);
   const clock = options?.clock ?? mondayClock();
   const client = new FakeWhatsAppClient();
+  client.setContactSnapshot([
+    {
+      id: "972501111111@s.whatsapp.net",
+      identifiers: ["972501111111@s.whatsapp.net"],
+      saved: true,
+      pnJid: "972501111111@s.whatsapp.net",
+    },
+    {
+      id: "972501234567@s.whatsapp.net",
+      identifiers: ["972501234567@s.whatsapp.net"],
+      saved: true,
+      pnJid: "972501234567@s.whatsapp.net",
+    },
+  ]);
   const posts: Started["posts"] = [];
   const bridge = await Bridge.start({
     dataDir: dir,
@@ -413,6 +427,7 @@ describe("localhost API and CLI", () => {
         chatId: "972501111111@s.whatsapp.net",
         text: undefined,
         media: { kind: "image", mimetype: "image/jpeg", filename: "auto.jpg" },
+        sender: { id: "972501111111@s.whatsapp.net" },
         timestamp: "2026-11-23T08:00:00.000Z",
       }),
     );

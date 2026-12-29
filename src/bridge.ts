@@ -20,7 +20,8 @@ import {
   type AppConfig,
 } from "./config/load.js";
 import { createBridgeLogger } from "./log.js";
-import { saveMediaFile } from "./media/files.js";
+import { inboundDownloadTimeoutMs, maxInboundBytes } from "./config/load.js";
+import { InboundRetrieval, type RetrievedMedia } from "./media/inbound.js";
 import { inspectInboundMedia, type InspectableMessage } from "./sessions/inbound-media-inspect.js";
 import { InboundMediaStore } from "./sessions/inbound-media-store.js";
 import {
@@ -107,6 +108,7 @@ export class Bridge {
     private readonly log: BridgeLog,
     private readonly apiToken: string,
     private readonly contacts: ContactSync,
+    private readonly retrieval: InboundRetrieval,
   ) {
     this.startedAt = clock.now();
     this.qrPath = runtimePaths(dataDir, config.account.session_dir).qrPngPath;
@@ -220,6 +222,16 @@ export class Bridge {
         });
       },
     });
+    const retrieval = new InboundRetrieval({
+      account: config.account.name,
+      dataDir: options.dataDir,
+      db,
+      client: options.client,
+      clock,
+      retentionDays: config.media.retention_days,
+      maxBytes: maxInboundBytes(config),
+      timeoutMs: inboundDownloadTimeoutMs(config),
+    });
     const bridge = new Bridge(
       config,
       db,
@@ -235,6 +247,7 @@ export class Bridge {
       log,
       apiToken,
       contacts,
+      retrieval,
     );
     started.bridge = bridge;
     bridge.bindClient();
@@ -263,6 +276,7 @@ export class Bridge {
     this.cancelProbeTimeout = undefined;
     this.clearNameRetry();
     this.contacts.close();
+    this.retrieval.close();
     for (const stop of this.unsubscribers) stop();
     this.unsubscribers.length = 0;
     await this.client.disconnect();
@@ -562,16 +576,28 @@ export class Bridge {
     return this.client.requestPairingCode(this.config.account.phone);
   }
 
+  async retrieveMedia(input: {
+    chatId: string;
+    id: string;
+    allowViewOnce: boolean;
+  }): Promise<RetrievedMedia> {
+    return this.retrieval.retrieve(input);
+  }
+
+  releaseMedia(chatId: string, id: string): void {
+    void chatId;
+    void id;
+  }
+
   async downloadMedia(chatId: string, messageId: string): Promise<string> {
-    const bytes = await this.client.downloadMedia({ chatId, messageId });
-    const path = await saveMediaFile(
-      join(this.dataDir, "media"),
+    const retrieved = await this.retrieval.retrieve({
       chatId,
-      messageId,
-      bytes.data,
-      bytes.filename,
-    );
-    this.db.setMediaPath(this.config.account.name, chatId, messageId, path);
+      id: messageId,
+      allowViewOnce: false,
+    });
+    const path = retrieved.path;
+    await retrieved.handle.close();
+    if (!path) throw new Error("media unavailable");
     return path;
   }
 
@@ -711,9 +737,32 @@ export class Bridge {
 
   private async onMessage(inbound: InboundMessage): Promise<void> {
     let mediaPath: string | undefined;
-    if (inbound.media && this.shouldAutoDownload(inbound.chatId)) {
+    if (
+      inbound.media &&
+      this.shouldAutoDownload(inbound.chatId) &&
+      this.allowAutoDownload(inbound)
+    ) {
       try {
-        mediaPath = await this.downloadMedia(inbound.chatId, inbound.id);
+        const retrieved = await this.retrieval.retrieve({
+          chatId: inbound.chatId,
+          id: inbound.id,
+          allowViewOnce: false,
+          inbound: {
+            account: this.config.account.name,
+            chatId: inbound.chatId,
+            id: inbound.id,
+            timestamp: inbound.timestamp,
+            fromMe: inbound.fromMe,
+            kind: inbound.kind,
+            sender: inbound.sender,
+            media: { ...inbound.media, downloaded: false },
+            wakes: false,
+            held: false,
+            delivered: false,
+          },
+        });
+        mediaPath = retrieved.path;
+        await retrieved.handle.close();
       } catch {
         mediaPath = undefined;
       }
@@ -721,7 +770,6 @@ export class Bridge {
     this.pipeline.handle(inbound, mediaPath);
     this.log.info({
       event: "inbound",
-      chatId: inbound.chatId,
       messageId: inbound.id,
       kind: inbound.kind,
     });
@@ -739,6 +787,29 @@ export class Bridge {
   private shouldAutoDownload(chatId: string): boolean {
     const name = this.directory.nameOf(chatId);
     return this.config.media.auto_download.some((entry) => entry === chatId || entry === name);
+  }
+
+  private allowAutoDownload(inbound: InboundMessage): boolean {
+    if (!inbound.media || inbound.fromMe) return false;
+    if (inbound.media.viewOnce === true || inbound.media.uninspectable === true) return false;
+    return mediaSenderKnown({
+      message: {
+        account: this.config.account.name,
+        chatId: inbound.chatId,
+        id: inbound.id,
+        timestamp: inbound.timestamp,
+        fromMe: inbound.fromMe,
+        kind: inbound.kind,
+        sender: inbound.sender,
+        media: inbound.media,
+        wakes: false,
+        held: false,
+        delivered: false,
+      },
+      account: this.config.account.name,
+      contacts: this.contacts,
+      client: this.client,
+    });
   }
 
   private clearNameRetry(): void {

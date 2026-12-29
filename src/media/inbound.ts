@@ -84,8 +84,8 @@ export class InboundRetrieval {
     inbound?: StoredMessage;
   }): Promise<RetrievedMedia> {
     if (this.closed) throw new InboundMediaError(503, "unavailable");
-    const row =
-      input.inbound ?? this.options.db.getMessage(this.options.account, input.chatId, input.id);
+    const stored = this.options.db.getMessage(this.options.account, input.chatId, input.id);
+    const row = stored ?? input.inbound;
     if (!row || !row.media) throw new InboundMediaError(404, "not found");
     if (row.fromMe) throw new InboundMediaError(404, "own media", "own_media");
     const media = row.media;
@@ -195,10 +195,12 @@ export class InboundRetrieval {
         throw fromFile(error);
       }
       try {
-        this.options.db.mergeMedia(this.options.account, row.chatId, row.id, {
-          path: published.path,
-          downloaded: true,
-        });
+        if (this.options.db.getMessage(this.options.account, row.chatId, row.id)) {
+          this.options.db.mergeMedia(this.options.account, row.chatId, row.id, {
+            path: published.path,
+            downloaded: true,
+          });
+        }
       } catch {
         await removeQuiet(published.path);
         throw new InboundMediaError(507, "storage failure");
