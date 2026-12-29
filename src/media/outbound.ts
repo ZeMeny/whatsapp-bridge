@@ -1,8 +1,27 @@
+import { constants } from "node:fs";
+import { lstat, open, rename, rm, statfs, type FileHandle } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { fileTypeFromFile } from "file-type";
+import { ensurePrivateDir } from "../permissions.js";
 import type { MediaKind } from "../sessions/client.js";
 
 export const OUTBOUND_KINDS = ["document", "image", "video", "audio"] as const;
 export type OutboundKind = (typeof OUTBOUND_KINDS)[number];
+export const DEFAULT_MAX_OUTBOUND_BYTES = 50 * 1024 * 1024;
+
+const reservations = new Set<string>();
+
+export class StagingError extends Error {
+  readonly status: 400 | 413 | 507;
+  readonly maxBytes?: number;
+
+  constructor(status: 400 | 413 | 507, message: string, maxBytes?: number) {
+    super(message);
+    this.name = "StagingError";
+    this.status = status;
+    if (maxBytes !== undefined) this.maxBytes = maxBytes;
+  }
+}
 
 export interface DetectedMedia {
   kind: OutboundKind;
@@ -159,6 +178,146 @@ function truncateUtf8(value: string, maxBytes: number): string {
     out = next;
   }
   return out;
+}
+
+export function outboundDir(dataDir: string): string {
+  return resolve(dataDir, "media", "outbound");
+}
+
+export function outboundFilePath(dataDir: string, id: string): string {
+  return join(outboundDir(dataDir), id);
+}
+
+export function reserveUpload(id: string): void {
+  reservations.add(id);
+}
+
+export function releaseUpload(id: string): void {
+  reservations.delete(id);
+}
+
+export function reservedUploads(): ReadonlySet<string> {
+  return reservations;
+}
+
+export async function ensureOutboundDir(dataDir: string): Promise<string> {
+  const mediaDir = resolve(dataDir, "media");
+  await ensurePrivateDir(mediaDir);
+  const directory = outboundDir(dataDir);
+  try {
+    const info = await lstat(directory);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new StagingError(507, "staging unavailable");
+    }
+  } catch (error) {
+    if (error instanceof StagingError) throw error;
+    if (!isMissing(error)) throw mapStagingError(error);
+  }
+  await ensurePrivateDir(directory);
+  const again = await lstat(directory);
+  if (again.isSymbolicLink() || !again.isDirectory()) {
+    throw new StagingError(507, "staging unavailable");
+  }
+  return directory;
+}
+
+export async function stageUpload(options: {
+  dataDir: string;
+  id: string;
+  maxBytes: number;
+  source: AsyncIterable<Uint8Array>;
+  contentLength?: number;
+  signal?: AbortSignal;
+  availableBytes?: () => Promise<number>;
+  writeChunk?: (handle: FileHandle, chunk: Uint8Array) => Promise<void>;
+}): Promise<{ path: string; size: number }> {
+  if (options.contentLength !== undefined && options.contentLength > options.maxBytes) {
+    throw new StagingError(413, "file too large", options.maxBytes);
+  }
+  const directory = await ensureOutboundDir(options.dataDir);
+  const needed = options.contentLength !== undefined ? options.contentLength : 1;
+  const available = options.availableBytes
+    ? await options.availableBytes()
+    : await freeBytes(directory);
+  if (needed > available) throw new StagingError(507, "staging unavailable");
+
+  const partPath = join(directory, `${options.id}.part`);
+  const finalPath = outboundFilePath(options.dataDir, options.id);
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(
+      partPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
+      0o600,
+    );
+    await handle.chmod(0o600);
+    let size = 0;
+    for await (const chunk of options.source) {
+      if (options.signal?.aborted) throw new StagingError(400, "upload aborted");
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > options.maxBytes) throw new StagingError(413, "file too large", options.maxBytes);
+      if (options.writeChunk) await options.writeChunk(handle, buffer);
+      else await writeAll(handle, buffer);
+    }
+    if (options.signal?.aborted) throw new StagingError(400, "upload aborted");
+    if (size === 0) throw new StagingError(400, "empty file");
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await rename(partPath, finalPath);
+    return { path: finalPath, size };
+  } catch (error) {
+    if (handle) {
+      try {
+        await handle.close();
+      } catch {
+        // The partial file is removed below.
+      }
+    }
+    await rm(partPath, { force: true });
+    await rm(finalPath, { force: true });
+    if (error instanceof StagingError) throw error;
+    throw mapStagingError(error);
+  }
+}
+
+export async function removeStagedFile(dataDir: string, id: string): Promise<void> {
+  await rm(outboundFilePath(dataDir, id), { force: true });
+  await rm(join(outboundDir(dataDir), `${id}.part`), { force: true });
+}
+
+async function writeAll(handle: FileHandle, chunk: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.length) {
+    const written = await handle.write(chunk, offset, chunk.length - offset);
+    offset += written.bytesWritten;
+  }
+}
+
+async function freeBytes(directory: string): Promise<number> {
+  const info = await statfs(directory);
+  return Number(info.bavail) * Number(info.bsize);
+}
+
+function mapStagingError(error: unknown): StagingError {
+  const code = errorCode(error);
+  if (code === "ENOSPC" || code === "EDQUOT" || code === "EACCES" || code === "EPERM") {
+    return new StagingError(507, "staging unavailable");
+  }
+  return new StagingError(507, "staging unavailable");
+}
+
+function errorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
+  }
+  return undefined;
+}
+
+function isMissing(error: unknown): boolean {
+  return errorCode(error) === "ENOENT";
 }
 
 export type { MediaKind };
