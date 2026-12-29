@@ -19,7 +19,13 @@ import {
 } from "../sessions/failure-reason.js";
 import { mintWaMessageId } from "../sessions/baileys.js";
 import type { HebcalCalendar } from "../shabbat/hebcal.js";
-import { BridgeDb, type OutboxRow, type OutboxStatus, type StoredMessage } from "../storage/db.js";
+import {
+  BridgeDb,
+  type OutboxMediaMeta,
+  type OutboxRow,
+  type OutboxStatus,
+  type StoredMessage,
+} from "../storage/db.js";
 
 export type EnqueueResult = { rejected: "shabbat" } | { id: string; status: OutboxStatus };
 
@@ -123,6 +129,8 @@ export class Outbox {
   private readonly sendServer = new Map<string, string>();
   /** Clock time of `outbox_send_start`, keyed by outbox id. */
   private readonly sendStartedAt = new Map<string, number>();
+  /** Ids minted for in-flight uploads, before the outbox row exists. */
+  private readonly reservedIds = new Set<string>();
 
   constructor(
     private readonly options: {
@@ -148,6 +156,7 @@ export class Outbox {
         info?: (obj: Record<string, unknown>) => void;
         warn?: (obj: Record<string, unknown>) => void;
       };
+      dataDir?: string;
     },
   ) {
     this.options.client.on("connection", (update) => {
@@ -214,18 +223,37 @@ export class Outbox {
     }
   }
 
+  reserveId(): string {
+    const id = this.nextId();
+    this.reservedIds.add(id);
+    return id;
+  }
+
+  releaseId(id: string): void {
+    this.reservedIds.delete(id);
+  }
+
+  reserved(): ReadonlySet<string> {
+    return this.reservedIds;
+  }
+
   enqueue(input: {
     chatId: string;
     text?: string;
     replyTo?: string;
     mentions?: readonly string[];
     mediaPath?: string;
+    mediaJson?: OutboxMediaMeta;
     noHold?: boolean;
+    id?: string;
   }): EnqueueResult {
     const quiet = this.options.calendar.stateAt(this.options.clock.now());
-    if (quiet.active && input.noHold) return { rejected: "shabbat" };
+    if (quiet.active && input.noHold) {
+      if (input.id) this.reservedIds.delete(input.id);
+      return { rejected: "shabbat" };
+    }
     const account = this.options.account ?? this.options.config.account.name;
-    const id = this.nextId();
+    const id = input.id ?? this.nextId();
     const status: OutboxStatus = quiet.active ? "held_shabbat" : "queued";
     const row: OutboxRow = {
       id,
@@ -238,7 +266,12 @@ export class Outbox {
     if (input.replyTo !== undefined) row.replyTo = input.replyTo;
     if (input.mentions !== undefined) row.mentions = input.mentions;
     if (input.mediaPath !== undefined) row.mediaPath = input.mediaPath;
-    this.options.db.insertOutbox(row);
+    if (input.mediaJson !== undefined) row.mediaJson = input.mediaJson;
+    try {
+      this.options.db.insertOutbox(row);
+    } finally {
+      this.reservedIds.delete(id);
+    }
     this.arm(
       quiet.active && quiet.endsAt
         ? Math.max(0, Date.parse(quiet.endsAt) - this.options.clock.now())
@@ -1033,7 +1066,7 @@ export class Outbox {
   private nextId(): string {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const id = `ob-${this.options.clock.now().toString(36)}-${randomBytes(3).toString("hex")}`;
-      if (!this.options.db.getOutbox(id)) return id;
+      if (!this.options.db.getOutbox(id) && !this.reservedIds.has(id)) return id;
     }
     return `ob-${randomBytes(8).toString("hex")}`;
   }

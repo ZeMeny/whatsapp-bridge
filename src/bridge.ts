@@ -18,7 +18,9 @@ import {
 } from "./config/load.js";
 import { createBridgeLogger } from "./log.js";
 import { saveMediaFile } from "./media/files.js";
+import { DEFAULT_MAX_OUTBOUND_BYTES } from "./media/outbound.js";
 import { Outbox, type EnqueueResult } from "./outbox/outbox.js";
+import type { OutboxMediaMeta } from "./storage/db.js";
 import { InboundPipeline } from "./pipeline.js";
 import { deleteQrPng, QR_WINDOW_MS, QrWindow, type AccountNotice } from "./sessions/qr.js";
 import { SocketTraffic } from "./sessions/socket-traffic.js";
@@ -167,6 +169,7 @@ export class Bridge {
       client: options.client,
       logger: log,
       freshMs: FRESH_SOCKET_MS,
+      dataDir: options.dataDir,
       lastFrameAt: () => started.bridge?.frameAt(),
       ensureFresh: () => started.bridge?.ensureFresh(),
       onIqTimeout: () => {
@@ -484,9 +487,27 @@ export class Bridge {
     replyTo?: string;
     mentions?: string[];
     mediaPath?: string;
+    mediaJson?: OutboxMediaMeta;
     noHold?: boolean;
+    id?: string;
   }): EnqueueResult {
     return this.outbox.enqueue(input);
+  }
+
+  dataDirectory(): string {
+    return this.dataDir;
+  }
+
+  maxOutboundBytes(): number {
+    return this.config.media.max_outbound_bytes ?? DEFAULT_MAX_OUTBOUND_BYTES;
+  }
+
+  reserveOutboxId(): string {
+    return this.outbox.reserveId();
+  }
+
+  releaseOutboxId(id: string): void {
+    this.outbox.releaseId(id);
   }
 
   listOutbox(status?: string): OutboxRow[] {

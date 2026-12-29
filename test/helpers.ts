@@ -26,6 +26,8 @@ export async function writeBridgeFiles(
     directory?: boolean;
     replyHint?: string;
     sendTimeoutMs?: number;
+    maxOutboundBytes?: number;
+    mediaSendTimeoutMs?: number;
   },
 ): Promise<void> {
   const yaml = `
@@ -58,12 +60,18 @@ routing:
 media:
   default: metadata_only
   auto_download: [${(options?.autoDownload ?? []).map((chat) => JSON.stringify(chat)).join(", ")}]
-  retention_days: 30
+  retention_days: 30${options?.maxOutboundBytes !== undefined ? `\n  max_outbound_bytes: ${options.maxOutboundBytes}` : ""}
 retention:
   text: forever
 debounce: { quiet_sec: 20, max_wait_sec: 90 }
 rate_limit: { per_minute: 6, min_gap_sec: 4, typing: true }
-${options?.sendTimeoutMs !== undefined ? `outbox: { send_timeout_ms: ${options.sendTimeoutMs} }\n` : ""}chat_aliases: { group: "Example Group" }
+${
+  options?.sendTimeoutMs !== undefined || options?.mediaSendTimeoutMs !== undefined
+    ? `outbox: {${options?.sendTimeoutMs !== undefined ? ` send_timeout_ms: ${options.sendTimeoutMs}` : ""}${
+        options?.sendTimeoutMs !== undefined && options?.mediaSendTimeoutMs !== undefined ? "," : ""
+      }${options?.mediaSendTimeoutMs !== undefined ? ` media_send_timeout_ms: ${options.mediaSendTimeoutMs}` : ""} }\n`
+    : ""
+}chat_aliases: { group: "Example Group" }
 ${options?.replyHint ? `webhook:\n  reply_hint: ${JSON.stringify(options.replyHint)}\n` : ""}`;
   await writeFile(join(dir, "config.yaml"), yaml);
   await writeFile(
