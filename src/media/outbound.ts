@@ -1,6 +1,16 @@
 import { constants } from "node:fs";
 import { rmSync } from "node:fs";
-import { lstat, open, realpath, rename, rm, statfs, type FileHandle } from "node:fs/promises";
+import {
+  lstat,
+  open,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  statfs,
+  unlink,
+  type FileHandle,
+} from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { OutboxMediaMeta } from "../storage/db.js";
 import { fileTypeFromFile } from "file-type";
@@ -338,6 +348,44 @@ export async function inspectOutboundMedia(
     return { ok: false, reason: "media file missing" };
   }
   return { ok: true, path: fileReal, size: info.size, meta: row.mediaJson };
+}
+
+let sweepChain: Promise<void> = Promise.resolve();
+
+export async function sweepOutboundMedia(
+  dataDir: string,
+  activeIds: Iterable<string>,
+): Promise<void> {
+  const run = sweepChain.then(() => sweepOutboundOnce(dataDir, new Set(activeIds)));
+  sweepChain = run.catch(() => undefined);
+  await run;
+}
+
+async function sweepOutboundOnce(dataDir: string, activeIds: Set<string>): Promise<void> {
+  const directory = outboundDir(dataDir);
+  let entries;
+  try {
+    const info = await lstat(directory);
+    if (info.isSymbolicLink() || !info.isDirectory()) return;
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (isMissing(error)) return;
+    throw error;
+  }
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isSymbolicLink()) {
+      await unlink(path);
+      continue;
+    }
+    const id = entry.name.endsWith(".part") ? entry.name.slice(0, -".part".length) : entry.name;
+    const reserved = reservations.has(id) || activeIds.has(id);
+    if (entry.name.endsWith(".part")) {
+      if (!reservations.has(id)) await rm(path, { force: true });
+      continue;
+    }
+    if (!reserved) await rm(path, { force: true });
+  }
 }
 
 export async function removeStagedFile(dataDir: string, id: string): Promise<void> {

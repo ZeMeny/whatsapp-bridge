@@ -18,7 +18,11 @@ import {
 } from "./config/load.js";
 import { createBridgeLogger } from "./log.js";
 import { saveMediaFile } from "./media/files.js";
-import { DEFAULT_MAX_OUTBOUND_BYTES } from "./media/outbound.js";
+import {
+  DEFAULT_MAX_OUTBOUND_BYTES,
+  reservedUploads,
+  sweepOutboundMedia,
+} from "./media/outbound.js";
 import { Outbox, type EnqueueResult } from "./outbox/outbox.js";
 import type { OutboxMediaMeta } from "./storage/db.js";
 import { InboundPipeline } from "./pipeline.js";
@@ -209,6 +213,7 @@ export class Bridge {
     );
     started.bridge = bridge;
     bridge.bindClient();
+    await bridge.sweepOutboundOrphans();
     bridge.server = createApiServer(bridge);
     await new Promise<void>((resolve) => {
       bridge.server?.listen(config.api.port, config.api.host, () => resolve());
@@ -218,6 +223,7 @@ export class Bridge {
     bridge.settleNames();
     bridge.pipeline.catchUp();
     bridge.outbox.resume();
+    await bridge.sweepOutboundOrphans();
     bridge.armQuietEnd();
     bridge.armHebcal();
     log.info({ event: "listening", account: config.account.name, port: config.api.port });
@@ -564,11 +570,31 @@ export class Bridge {
   }
 
   async sweepMedia(): Promise<void> {
+    await this.sweepOutboundOrphans();
     await deleteExpiredMedia(
       join(this.dataDir, "media"),
       this.clock.now(),
       this.config.media.retention_days,
     );
+  }
+
+  private async sweepOutboundOrphans(): Promise<void> {
+    try {
+      const keep = new Set<string>([...reservedUploads(), ...this.outbox.reserved()]);
+      for (const row of this.db.listOutbox()) {
+        if (
+          row.status === "queued" ||
+          row.status === "held_shabbat" ||
+          row.status === "sending" ||
+          row.status === "retrying"
+        ) {
+          keep.add(row.id);
+        }
+      }
+      await sweepOutboundMedia(this.dataDir, keep);
+    } catch {
+      this.log.warn?.({ event: "outbound_sweep_failed", reason: "sweep failed" });
+    }
   }
 
   private qrExpiry: string | null = null;

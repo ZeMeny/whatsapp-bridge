@@ -6,7 +6,9 @@ import {
   detectOutboundMedia,
   isOutboundKind,
   isValidMime,
+  releaseUpload,
   removeStagedFile,
+  reserveUpload,
   stageUpload,
 } from "../media/outbound.js";
 
@@ -65,6 +67,7 @@ export async function handleSendFile(
   }
 
   const id = bridge.reserveOutboxId();
+  reserveUpload(id);
   const abort = new AbortController();
   const onAbort = (): void => abort.abort();
   req.on("aborted", onAbort);
@@ -112,9 +115,12 @@ export async function handleSendFile(
     } catch {
       await removeStagedFile(bridge.dataDirectory(), id);
       sendJson(res, 500, { error: "request failed" });
+    } finally {
+      releaseUpload(id);
     }
   } catch (error) {
     bridge.releaseOutboxId(id);
+    releaseUpload(id);
     await removeStagedFile(bridge.dataDirectory(), id);
     if (error instanceof StagingError) {
       if (error.status === 413) {

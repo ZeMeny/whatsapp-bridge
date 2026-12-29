@@ -6,6 +6,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /**
  * Delete downloaded media files older than `retentionDays`.
  * Message text is not touched. The database keeps text forever.
+ * Staged outbound files live in `media/outbound/` and are not aged out here.
  */
 export async function deleteExpiredMedia(
   mediaDir: string,
@@ -14,7 +15,7 @@ export async function deleteExpiredMedia(
 ): Promise<string[]> {
   const cutoff = nowMs - retentionDays * DAY_MS;
   const deleted: string[] = [];
-  await walk(mediaDir, async (file) => {
+  await walk(mediaDir, mediaDir, async (file) => {
     const info = await stat(file);
     if (!info.isFile()) return;
     if (info.mtimeMs >= cutoff) return;
@@ -24,7 +25,11 @@ export async function deleteExpiredMedia(
   return deleted;
 }
 
-async function walk(directory: string, visit: (file: string) => Promise<void>): Promise<void> {
+async function walk(
+  mediaDir: string,
+  directory: string,
+  visit: (file: string) => Promise<void>,
+): Promise<void> {
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
@@ -34,7 +39,8 @@ async function walk(directory: string, visit: (file: string) => Promise<void>): 
   }
   for (const entry of entries) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) await walk(path, visit);
+    if (directory === mediaDir && entry.name === "outbound") continue;
+    if (entry.isDirectory()) await walk(mediaDir, path, visit);
     else if (entry.isFile()) await visit(path);
   }
 }

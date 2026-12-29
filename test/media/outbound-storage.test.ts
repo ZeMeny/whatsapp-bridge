@@ -1,13 +1,25 @@
-import { lstat, mkdir, readFile, symlink } from "node:fs/promises";
+import { lstat, mkdir, readFile, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { Bridge } from "../../src/bridge.js";
 import {
   StagingError,
   ensureOutboundDir,
   outboundFilePath,
+  reserveUpload,
+  releaseUpload,
   stageUpload,
 } from "../../src/media/outbound.js";
-import { cleanupDirs, tempDir } from "../helpers.js";
+import { FakeWhatsAppClient } from "../../src/sessions/fake.js";
+import {
+  cleanupDirs,
+  fetchFeed,
+  fridayClock,
+  mondayClock,
+  novemberFeed,
+  tempDir,
+  writeBridgeFiles,
+} from "../helpers.js";
 import { pdfBytes } from "./fixtures.js";
 
 afterEach(cleanupDirs);
@@ -142,6 +154,112 @@ describe("outbound staging storage", () => {
       }),
     ).rejects.toMatchObject({ status: 507 });
     expect(await collect(dir)).toEqual([]);
+  });
+
+  it("AC19 startup and daily sweeps remove orphans and partial files", async () => {
+    const dir = await tempDir();
+    await writeBridgeFiles(dir, { shabbat: true });
+    const outbound = join(dir, "media", "outbound");
+    await mkdir(outbound, { recursive: true });
+    await writeFile(join(outbound, "orphan-file"), "gone");
+    await writeFile(join(outbound, "leftover.part"), "partial");
+    const outside = join(dir, "outside-secret");
+    await writeFile(outside, "keep-me");
+    await symlink(outside, join(outbound, "stray-link"));
+
+    const clock = fridayClock();
+    const bridge = await Bridge.start({
+      dataDir: dir,
+      client: new FakeWhatsAppClient(),
+      clock,
+      fetchImpl: fetchFeed(novemberFeed()),
+      postImpl: async () => ({ status: 200 }),
+      logger: { info() {} },
+    });
+    const held = await fetch(
+      `${bridge.baseUrl()}/v1/send-file?chat=${encodeURIComponent("972501234567@s.whatsapp.net")}`,
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-token", "content-type": "application/octet-stream" },
+        body: pdfBytes(),
+      },
+    );
+    expect(held.status).toBe(202);
+    const heldId = ((await held.json()) as { id: string }).id;
+    await writeFile(join(outbound, "daily-orphan"), "gone");
+    await writeFile(join(outbound, "daily.part"), "partial");
+    await bridge.sweepMedia();
+    const names = await collect(dir);
+    expect(names).toEqual([heldId]);
+    expect(await readFile(outside, "utf8")).toBe("keep-me");
+    await bridge.close();
+
+    const restarted = await Bridge.start({
+      dataDir: dir,
+      client: new FakeWhatsAppClient(),
+      clock,
+      fetchImpl: fetchFeed(novemberFeed()),
+      postImpl: async () => ({ status: 200 }),
+      logger: { info() {} },
+    });
+    expect(await collect(dir)).toEqual([heldId]);
+    await restarted.close();
+  });
+
+  it("AC19 daily sweep keeps concurrent in-flight uploads", async () => {
+    const dir = await tempDir();
+    await writeBridgeFiles(dir, { shabbat: false });
+    const bridge = await Bridge.start({
+      dataDir: dir,
+      client: new FakeWhatsAppClient(),
+      clock: mondayClock(),
+      fetchImpl: fetchFeed(novemberFeed()),
+      postImpl: async () => ({ status: 200 }),
+      logger: { info() {} },
+    });
+    const id = "ob-inflight";
+    reserveUpload(id);
+    await mkdir(join(dir, "media", "outbound"), { recursive: true });
+    await writeFile(join(dir, "media", "outbound", `${id}.part`), "partial");
+    await bridge.sweepMedia();
+    expect(await collect(dir)).toContain(`${id}.part`);
+    releaseUpload(id);
+    await bridge.sweepMedia();
+    expect(await collect(dir)).not.toContain(`${id}.part`);
+    await bridge.close();
+  });
+
+  it("AC20 retention deletes expired inbound media and keeps staged outbound files", async () => {
+    const dir = await tempDir();
+    await writeBridgeFiles(dir, { shabbat: true });
+    const clock = fridayClock();
+    const bridge = await Bridge.start({
+      dataDir: dir,
+      client: new FakeWhatsAppClient(),
+      clock,
+      fetchImpl: fetchFeed(novemberFeed()),
+      postImpl: async () => ({ status: 200 }),
+      logger: { info() {} },
+    });
+    const held = await fetch(
+      `${bridge.baseUrl()}/v1/send-file?chat=${encodeURIComponent("972501234567@s.whatsapp.net")}`,
+      {
+        method: "POST",
+        headers: { authorization: "Bearer test-token", "content-type": "application/octet-stream" },
+        body: pdfBytes(),
+      },
+    );
+    const heldId = ((await held.json()) as { id: string }).id;
+    const inbound = join(dir, "media", "inbound-old.bin");
+    await writeFile(inbound, "old");
+    const old = new Date(clock.now() - 40 * 24 * 60 * 60 * 1000);
+    await utimes(inbound, old, old);
+    const staged = join(dir, "media", "outbound", heldId);
+    await utimes(staged, old, old);
+    await bridge.sweepMedia();
+    await expect(lstat(inbound)).rejects.toThrow();
+    expect((await lstat(staged)).isFile()).toBe(true);
+    await bridge.close();
   });
 });
 
