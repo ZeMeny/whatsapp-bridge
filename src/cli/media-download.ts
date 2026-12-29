@@ -119,6 +119,15 @@ async function localDownload(
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeout);
   let temp: string | undefined;
+  const onSignal = (): void => {
+    abort.abort();
+    if (temp) {
+      void unlink(temp).catch(() => undefined);
+    }
+    process.exitCode = 1;
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   try {
     const response = await fetch(`${options.base}/v1/media/content?${query}`, {
       headers: {
@@ -160,8 +169,7 @@ async function localDownload(
       await handle.close();
     }
     if (written !== length) throw new Error("truncated");
-    const finalName = destination.file ?? (await nextFreeName(directory, filename));
-    const finalPath = destination.file ?? join(directory, finalName);
+    let finalPath = destination.file ?? join(directory, await nextFreeName(directory, filename));
     if (destination.file) {
       try {
         await lstat(finalPath);
@@ -171,8 +179,21 @@ async function localDownload(
           throw error;
         }
       }
+      await link(temp, finalPath);
+    } else {
+      for (let attempt = 0; attempt < 1000; attempt += 1) {
+        try {
+          await link(temp, finalPath);
+          break;
+        } catch (error) {
+          if (!(typeof error === "object" && error && "code" in error && error.code === "EEXIST")) {
+            throw error;
+          }
+          finalPath = join(directory, numberedName(filename, attempt + 1));
+          if (attempt === 999) throw error;
+        }
+      }
     }
-    await link(temp, finalPath);
     await unlink(temp);
     temp = undefined;
     const kind = response.headers.get("x-media-kind") ?? "document";
@@ -202,6 +223,8 @@ async function localDownload(
     return 1;
   } finally {
     clearTimeout(timer);
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
   }
 }
 
@@ -243,19 +266,24 @@ async function resolveDestination(
 }
 
 async function nextFreeName(directory: string, filename: string): Promise<string> {
-  const sanitized = sanitizeInboundFilename(filename) ?? "file";
-  const dot = sanitized.lastIndexOf(".");
-  const stem = dot > 0 ? sanitized.slice(0, dot) : sanitized;
-  const ext = dot > 0 ? sanitized.slice(dot) : "";
   for (let index = 0; index < 1000; index += 1) {
-    const name = index === 0 ? sanitized : `${stem} (${index})${ext}`;
+    const name = numberedName(filename, index);
     try {
       await lstat(join(directory, name));
     } catch {
       return name;
     }
   }
-  return `${stem} (${Date.now()})${ext}`;
+  return numberedName(filename, Date.now());
+}
+
+function numberedName(filename: string, index: number): string {
+  const sanitized = sanitizeInboundFilename(filename) ?? "file";
+  if (index === 0) return sanitized;
+  const dot = sanitized.lastIndexOf(".");
+  const stem = dot > 0 ? sanitized.slice(0, dot) : sanitized;
+  const ext = dot > 0 ? sanitized.slice(dot) : "";
+  return `${stem} (${index})${ext}`;
 }
 
 function filenameFromDisposition(header: string | null): string | undefined {

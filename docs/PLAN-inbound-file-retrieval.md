@@ -140,6 +140,7 @@ All tests use offline vitest, fake clients, `ManualClock` or deferred promises, 
 - [x] 22. **Full verification and PR 2.** Run `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build`. Mark completed steps in the plan. Open PR 2 to `main`, noting the intentional legacy behavior changes: own-sent and restricted media are refused, errors are no longer all 404, and the CLI default saves locally. CI (`.github/workflows/ci.yml`) needs no change.
 
 - [ ] 23. **Independent review and merge.** An independent reviewer in a separate session reviews PR 2 against the SPEC and this plan after CI runs. Address findings with new commits and rerun checks. After review and green CI, write the short Hebrew summary for the owner. Only the repository owner merges this PR.
+  - Review round 1: timeout abort, relink reopen, reservations until stream end, age-based retention, media-location updates, restricted disconnect/300s, CLI EEXIST/interrupt, and the listed non-blocking items.
 
 ## Acceptance criteria and tests
 

@@ -45,6 +45,8 @@ interface PayloadInput {
   quiet: QuietPeriod;
   replyHintTemplate?: string;
   senderKnown?: (message: StoredMessage) => boolean;
+  retentionDays?: number;
+  maxInboundBytes?: number;
 }
 
 const DEFAULT_REPLY_HINT = 'wab send --chat {chat} --reply-to {id} --text "..."';
@@ -92,6 +94,8 @@ function build(
           input.accountJids ?? [],
           input.senderKnown,
           input.sentAt,
+          input.retentionDays,
+          input.maxInboundBytes,
         ),
       ),
       context_before: input.db
@@ -144,6 +148,8 @@ function toMessage(
   accountJids: readonly string[],
   senderKnown?: (message: StoredMessage) => boolean,
   sentAt = "",
+  retentionDays?: number,
+  maxBytes?: number,
 ) {
   const users = new Set(
     [
@@ -189,7 +195,7 @@ function toMessage(
           ...(typeof message.media.viewOnce === "boolean"
             ? { view_once: message.media.viewOnce }
             : {}),
-          ...mediaHints(message, sentAt),
+          ...mediaHints(message, sentAt, retentionDays, maxBytes),
         }
       : null,
   };
@@ -198,6 +204,8 @@ function toMessage(
 function mediaHints(
   message: StoredMessage,
   sentAt: string,
+  retentionDays = 30,
+  maxInboundBytes = 52_428_800,
 ): { download_url?: string; fetch_hint?: string } {
   const media = message.media;
   if (!media) return {};
@@ -205,8 +213,8 @@ function mediaHints(
   if (media.viewOnce !== false) return {};
   if (media.uninspectable || media.withheld) return {};
   const age = Date.parse(sentAt) - Date.parse(message.timestamp);
-  if (Number.isNaN(age) || age > 30 * 24 * 60 * 60 * 1000) return {};
-  if (media.sizeBytes !== undefined && media.sizeBytes > 52428800) return {};
+  if (Number.isNaN(age) || age > retentionDays * 24 * 60 * 60 * 1000) return {};
+  if (media.sizeBytes !== undefined && media.sizeBytes > maxInboundBytes) return {};
   const download_url = `/v1/media/content?chat=${encodeURIComponent(message.chatId)}&id=${encodeURIComponent(message.id)}`;
   const fetch_hint = `wab media download --chat ${posixQuote(message.chatId)} --id ${posixQuote(message.id)}`;
   return { download_url, fetch_hint };

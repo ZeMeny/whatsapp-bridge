@@ -102,6 +102,25 @@ function extensionFor(input: { kind: MediaKind; mimetype?: string; prefix?: Uint
   return KIND_EXTENSION[input.kind];
 }
 
+export async function responseFilenameAsync(input: {
+  filename?: string;
+  kind: MediaKind;
+  messageId: string;
+  mimetype?: string;
+  prefix?: Uint8Array;
+}): Promise<string> {
+  const sanitized = sanitizeInboundFilename(input.filename);
+  if (sanitized) return sanitized;
+  const safeId = input.messageId.replace(/[^A-Za-z0-9_-]/g, "_") || "file";
+  const mime = input.mimetype?.split(";")[0]?.trim().toLowerCase();
+  if (mime && MIME_EXTENSION[mime]) return `${input.kind}-${safeId}${MIME_EXTENSION[mime]}`;
+  if (input.prefix) {
+    const detected = await detectPrefixExtension(input.prefix);
+    if (detected) return `${input.kind}-${safeId}${detected}`;
+  }
+  return `${input.kind}-${safeId}${KIND_EXTENSION[input.kind]}`;
+}
+
 function asciiFallback(filename: string): string {
   const sanitized = sanitizeInboundFilename(filename) ?? "file";
   let out = "";
