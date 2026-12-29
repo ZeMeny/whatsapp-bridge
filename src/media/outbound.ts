@@ -1,6 +1,7 @@
 import { constants } from "node:fs";
-import { lstat, open, rename, rm, statfs, type FileHandle } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { lstat, open, realpath, rename, rm, statfs, type FileHandle } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
+import type { OutboxMediaMeta } from "../storage/db.js";
 import { fileTypeFromFile } from "file-type";
 import { ensurePrivateDir } from "../permissions.js";
 import type { MediaKind } from "../sessions/client.js";
@@ -280,6 +281,62 @@ export async function stageUpload(options: {
     if (error instanceof StagingError) throw error;
     throw mapStagingError(error);
   }
+}
+
+export async function inspectOutboundMedia(
+  dataDir: string | undefined,
+  row: { id: string; mediaPath?: string; mediaJson?: OutboxMediaMeta },
+): Promise<
+  | { ok: true; path: string; size: number; meta: OutboxMediaMeta }
+  | { ok: false; reason: "media path not allowed" | "media file missing" }
+> {
+  if (!dataDir || row.mediaPath === undefined) {
+    return { ok: false, reason: "media file missing" };
+  }
+  const staging = outboundDir(dataDir);
+  const expected = outboundFilePath(dataDir, row.id);
+  const lexical = resolve(row.mediaPath);
+  if (lexical !== expected || basename(lexical) !== row.id || lexical.endsWith(".part")) {
+    return { ok: false, reason: "media path not allowed" };
+  }
+  let stagingReal: string;
+  try {
+    const stagingInfo = await lstat(staging);
+    if (stagingInfo.isSymbolicLink() || !stagingInfo.isDirectory()) {
+      return { ok: false, reason: "media path not allowed" };
+    }
+    stagingReal = await realpath(staging);
+  } catch {
+    return { ok: false, reason: "media file missing" };
+  }
+  let info;
+  try {
+    info = await lstat(lexical);
+  } catch {
+    return { ok: false, reason: "media file missing" };
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    return { ok: false, reason: "media path not allowed" };
+  }
+  let fileReal: string;
+  try {
+    fileReal = await realpath(lexical);
+  } catch {
+    return { ok: false, reason: "media file missing" };
+  }
+  if (fileReal !== join(stagingReal, row.id)) {
+    return { ok: false, reason: "media path not allowed" };
+  }
+  if (info.size <= 0 || !row.mediaJson) {
+    return { ok: false, reason: "media file missing" };
+  }
+  try {
+    const handle = await open(fileReal, "r");
+    await handle.close();
+  } catch {
+    return { ok: false, reason: "media file missing" };
+  }
+  return { ok: true, path: fileReal, size: info.size, meta: row.mediaJson };
 }
 
 export async function removeStagedFile(dataDir: string, id: string): Promise<void> {

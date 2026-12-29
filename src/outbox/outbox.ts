@@ -1,9 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { extname } from "node:path";
 import type { Clock } from "../clock.js";
 import type { AppConfig } from "../config/load.js";
 import { ingestMessage } from "../ingest/ingest.js";
+import { inspectOutboundMedia } from "../media/outbound.js";
 import type {
   InboundMessage,
   MediaKind,
@@ -29,16 +28,6 @@ import {
 
 export type EnqueueResult = { rejected: "shabbat" } | { id: string; status: OutboxStatus };
 
-const MIME: Record<string, { kind: MediaKind; mimetype: string }> = {
-  ".jpg": { kind: "image", mimetype: "image/jpeg" },
-  ".jpeg": { kind: "image", mimetype: "image/jpeg" },
-  ".png": { kind: "image", mimetype: "image/png" },
-  ".webp": { kind: "sticker", mimetype: "image/webp" },
-  ".ogg": { kind: "audio", mimetype: "audio/ogg" },
-  ".mp4": { kind: "video", mimetype: "video/mp4" },
-  ".pdf": { kind: "document", mimetype: "application/pdf" },
-};
-
 /** Transient failures before sendMessage. The next try waits for reconnect. */
 const MAX_TRANSIENT_ATTEMPTS = 2;
 /** Short delay after a connected event, so a flap does not send immediately. */
@@ -50,6 +39,8 @@ export const RECONNECT_BACKOFF_MS = 1_000;
 export const RECONNECT_DEADLINE_MS = 60_000;
 /** Used when config omits `outbox.send_timeout_ms`. Shorter than Baileys' 60s query timeout. */
 export const DEFAULT_SEND_TIMEOUT_MS = 30_000;
+/** Used when config omits `outbox.media_send_timeout_ms`. */
+export const DEFAULT_MEDIA_SEND_TIMEOUT_MS = 120_000;
 /**
  * A `retrying` row has this long, outside the quiet window, to finish one retry.
  * A send that is still in flight this long after the send timer is `retry wait expired`.
@@ -68,6 +59,14 @@ class SendAbandoned extends Error {
   constructor() {
     super("send abandoned");
     this.name = "SendAbandoned";
+  }
+}
+
+/** A staged file failed validation. The row fails immediately and is not retried. */
+class TerminalMediaError extends Error {
+  constructor(message: "media path not allowed" | "media file missing") {
+    super(message);
+    this.name = "TerminalMediaError";
   }
 }
 
@@ -390,6 +389,11 @@ export class Outbox {
         this.deferUntilReconnect(current, error.cause);
         return;
       }
+      if (error instanceof TerminalMediaError) {
+        this.fail(current, error);
+        this.forgetSend(started.id);
+        return;
+      }
       this.classifyFailure(current);
       this.forgetSend(started.id);
     } finally {
@@ -582,7 +586,10 @@ export class Outbox {
     this.options.onFailed?.({ id: row.id, chatId: row.chatId });
   }
 
-  private sendTimeoutMs(): number {
+  private sendTimeoutMs(row: OutboxRow): number {
+    if (row.mediaPath !== undefined) {
+      return this.options.config.outbox?.media_send_timeout_ms ?? DEFAULT_MEDIA_SEND_TIMEOUT_MS;
+    }
     return this.options.config.outbox?.send_timeout_ms ?? DEFAULT_SEND_TIMEOUT_MS;
   }
 
@@ -600,7 +607,7 @@ export class Outbox {
       cancelTimer = this.options.clock.setTimer(() => {
         fired = true;
         this.onSendTimeout(row.id);
-      }, this.sendTimeoutMs());
+      }, this.sendTimeoutMs(row));
     });
     return () => {
       finished = true;
@@ -1039,6 +1046,25 @@ export class Outbox {
   }
 
   /** Store the live echo. `fromMe` does not wake, and a duplicate id is ignored. */
+  private async outboundMedia(row: OutboxRow): Promise<OutboundMessage["media"]> {
+    if (row.mediaPath === undefined) return undefined;
+    const inspected = await inspectOutboundMedia(this.options.dataDir, row);
+    if (!inspected.ok) throw new TerminalMediaError(inspected.reason);
+    const kind = inspected.meta.kind;
+    if (kind !== "image" && kind !== "video" && kind !== "audio" && kind !== "document") {
+      throw new TerminalMediaError("media file missing");
+    }
+    const media: NonNullable<OutboundMessage["media"]> = {
+      kind,
+      mimetype: inspected.meta.mimetype,
+      path: inspected.path,
+      size: inspected.size,
+    };
+    if (inspected.meta.filename !== undefined) media.filename = inspected.meta.filename;
+    if (kind !== "audio" && row.text !== undefined) media.caption = row.text;
+    return media;
+  }
+
   private storeOutbound(row: OutboxRow, sent: { id: string; chatId: string }): void {
     if (sent.id.trim() === "") return;
     const account = this.options.account ?? this.options.config.account.name;
@@ -1051,7 +1077,18 @@ export class Outbox {
       kind: "message",
     };
     if (row.text !== undefined) inbound.text = row.text;
-    ingestMessage(this.options.db, inbound, seenAt, account);
+    const media = historyMedia(row);
+    if (media) inbound.media = media;
+    const stored = ingestMessage(this.options.db, inbound, seenAt, account);
+    if (!stored.stored && media) {
+      const existing = this.options.db.getMessage(account, sent.chatId, sent.id);
+      if (existing && !existing.media) {
+        this.options.db.setMessageMedia(account, sent.chatId, sent.id, {
+          ...media,
+          downloaded: false,
+        });
+      }
+    }
   }
 
   private warn(event: string, row: OutboxRow, error: unknown): void {
@@ -1117,9 +1154,8 @@ export class Outbox {
       }
     }
     this.assertActive(row.id);
-    const file = row.mediaPath ? await readOutboundMedia(row.mediaPath) : undefined;
+    const media = await this.outboundMedia(row);
     this.assertActive(row.id);
-    const media = file ? { ...file, caption: row.text } : undefined;
     const account = this.options.account ?? this.options.config.account.name;
     const stored = row.replyTo
       ? this.lookupReply(account, destination, row.chatId, row.replyTo)
@@ -1242,16 +1278,18 @@ function jidServer(jid: string): string {
   return jid.slice(at + 1);
 }
 
-async function readOutboundMedia(file: string): Promise<{
-  kind: MediaKind;
-  mimetype: string;
-  data: Uint8Array;
-  filename: string;
-}> {
-  const mapped = MIME[extname(file).toLowerCase()] ?? {
-    kind: "document" as const,
-    mimetype: "application/octet-stream",
+function historyMedia(row: OutboxRow): InboundMessage["media"] | undefined {
+  if (!row.mediaJson) return undefined;
+  const kind = row.mediaJson.kind;
+  if (kind !== "image" && kind !== "video" && kind !== "audio" && kind !== "document") {
+    return undefined;
+  }
+  const media: NonNullable<InboundMessage["media"]> = {
+    kind,
+    mimetype: row.mediaJson.mimetype,
+    sizeBytes: row.mediaJson.size,
   };
-  const data = new Uint8Array(await readFile(file));
-  return { ...mapped, data, filename: file.split("/").at(-1) ?? "file" };
+  if (row.mediaJson.filename !== undefined) media.filename = row.mediaJson.filename;
+  if (row.text !== undefined) media.caption = row.text;
+  return media;
 }

@@ -264,6 +264,22 @@ export class BridgeDb {
     return row.ts;
   }
 
+  /** Fill media metadata on a fromMe row that an earlier echo stored without it. */
+  setMessageMedia(
+    account: string,
+    chatId: string,
+    id: string,
+    media: NonNullable<StoredMessage["media"]>,
+  ): void {
+    const current = this.getMessage(account, chatId, id);
+    if (!current) return;
+    this.db
+      .prepare(
+        "UPDATE messages SET media_json = ? WHERE account = ? AND chat_id = ? AND msg_id = ?",
+      )
+      .run(JSON.stringify(media), account, chatId, id);
+  }
+
   setMediaPath(account: string, chatId: string, id: string, path: string): void {
     const current = this.getMessage(account, chatId, id);
     if (!current?.media) return;
