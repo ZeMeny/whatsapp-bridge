@@ -11,6 +11,8 @@ import {
   decodeSyncdSnapshot,
   downloadExternalPatch,
   extractSyncdPatches,
+  hkdf,
+  hmacSign,
   newLTHashState,
   proto,
   S_WHATSAPP_NET,
@@ -265,6 +267,10 @@ async function applyPatch(
     copy.externalMutations = undefined;
   }
   const mutations = copy.mutations ?? [];
+  const patchVersion = versionOf(copy.version?.version);
+  if (patchVersion === undefined || patchVersion !== state.hash.version + 1) {
+    throw new ContactSyncError("contact patch version gap");
+  }
   const decoded: { index: string[]; value: proto.ISyncActionValue | null | undefined }[] = [];
   const result = await decodeSyncdPatch(
     copy,
@@ -282,11 +288,12 @@ async function applyPatch(
   if (decoded.length !== mutations.length) {
     throw new ContactSyncError("contact patch decode count mismatch");
   }
+  await assertPatchSnapshotMac(name, copy, result.hash, patchVersion, options);
   state.hash = {
     ...state.hash,
     hash: result.hash,
     indexValueMap: result.indexValueMap,
-    version: versionOf(copy.version?.version) ?? state.hash.version,
+    version: patchVersion,
   };
   for (let index = 0; index < mutations.length; index += 1) {
     const mutation = mutations[index];
@@ -409,6 +416,35 @@ function collectionNodeOf(result: BinaryNode, name: string): BinaryNode | undefi
     : undefined;
   if (!sync || !Array.isArray(sync.content)) return undefined;
   return sync.content.find((node) => node.tag === "collection" && node.attrs.name === name);
+}
+
+async function assertPatchSnapshotMac(
+  name: WAPatchName,
+  patch: proto.ISyncdPatch,
+  hash: Uint8Array,
+  version: number,
+  options: ContactSnapshotOptions,
+): Promise<void> {
+  const keyId = patch.keyId?.id;
+  const snapshotMac = patch.snapshotMac;
+  if (!keyId || !snapshotMac) {
+    throw new ContactSyncError("contact patch integrity data is missing");
+  }
+  const base64Key = Buffer.from(keyId).toString("base64");
+  const key = await options.getAppStateSyncKey(base64Key);
+  if (!key?.keyData) throw new ContactSyncError("contact patch key is missing");
+  const expanded = hkdf(Buffer.from(key.keyData), 160, { info: "WhatsApp Mutation Keys" });
+  const snapshotMacKey = expanded.subarray(96, 128);
+  const versionBytes = Buffer.alloc(8);
+  versionBytes.writeUInt32BE(version, 4);
+  const computed = hmacSign(
+    Buffer.concat([Buffer.from(hash), versionBytes, Buffer.from(name, "utf8")]),
+    snapshotMacKey,
+    "sha256",
+  );
+  if (Buffer.compare(Buffer.from(computed), Buffer.from(snapshotMac)) !== 0) {
+    throw new ContactSyncError("contact patch integrity mac mismatch");
+  }
 }
 
 function versionOf(value: unknown): number | undefined {

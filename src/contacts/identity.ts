@@ -10,6 +10,12 @@ export interface SenderKnownInput {
   client: WhatsAppClient;
 }
 
+interface ResolvedIdentity {
+  identifiers: string[];
+  phones: Set<string>;
+  lids: Set<string>;
+}
+
 /** Compute `media.sender_known` from the stored sender and current contacts. */
 export function mediaSenderKnown(input: SenderKnownInput): boolean {
   try {
@@ -30,16 +36,30 @@ function resolveSenderIdentity(input: SenderKnownInput): string[] | undefined {
   if (!senderId) return undefined;
   const group = message.chatId.endsWith("@g.us");
   if (group && senderId === message.chatId) return undefined;
-  const start = [senderId];
-  if (message.sender?.alternateId) start.push(message.sender.alternateId);
-  if (!group) start.push(message.chatId);
 
+  const senderStart = [senderId];
+  if (message.sender?.alternateId) senderStart.push(message.sender.alternateId);
+  const sender = closeIdentity(input, senderStart);
+  if (!sender) return undefined;
+
+  if (!group) {
+    const counterpart = closeIdentity(input, [message.chatId]);
+    if (!counterpart) return undefined;
+    if (!sameIdentity(sender, counterpart)) return undefined;
+  }
+  return sender.identifiers;
+}
+
+function closeIdentity(
+  input: SenderKnownInput,
+  start: readonly string[],
+): ResolvedIdentity | undefined {
   const phones = new Set<string>();
   const lids = new Set<string>();
   const queue = [...start];
   const seen = new Set<string>();
-
   const rows = input.contacts.listRows(input.account);
+
   while (queue.length > 0) {
     const raw = queue.pop();
     if (!raw) continue;
@@ -65,17 +85,19 @@ function resolveSenderIdentity(input: SenderKnownInput): string[] | undefined {
   }
 
   if (phones.size > 1 || lids.size > 1) return undefined;
-  if (!group) {
-    const chat = normalizeUserId(message.chatId);
-    const sender = normalizeUserId(senderId);
-    if (chat && sender && chat !== sender) {
-      const chatPhone = chat.endsWith("@s.whatsapp.net") ? chat : undefined;
-      const chatLid = chat.endsWith("@lid") ? chat : undefined;
-      if (chatPhone && phones.size > 0 && !phones.has(chatPhone)) return undefined;
-      if (chatLid && lids.size > 0 && !lids.has(chatLid)) return undefined;
-    }
+  if (phones.size === 0 && lids.size === 0) return undefined;
+  return { identifiers: [...phones, ...lids], phones, lids };
+}
+
+function sameIdentity(left: ResolvedIdentity, right: ResolvedIdentity): boolean {
+  if (left.phones.size !== right.phones.size || left.lids.size !== right.lids.size) return false;
+  for (const phone of left.phones) {
+    if (!right.phones.has(phone)) return false;
   }
-  return [...phones, ...lids];
+  for (const lid of left.lids) {
+    if (!right.lids.has(lid)) return false;
+  }
+  return true;
 }
 
 function lookupMapping(client: WhatsAppClient, id: string): LidMappingRead {

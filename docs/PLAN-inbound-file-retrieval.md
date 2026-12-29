@@ -291,4 +291,4 @@ None. Reuse Baileys, `file-type`, Zod, and Node built-ins.
 
 ## Notes / next session
 
-- Waiting for the owner's Gate B go-ahead. No implementation has started.
+- PR 1 review round 1: private-chat identity now requires the sender and counterpart to resolve to the same identity; contact patches now verify version continuity and LTHash/`snapshotMac`. Independent re-review remains.

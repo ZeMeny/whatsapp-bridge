@@ -513,4 +513,77 @@ describe("read-only contact app-state sync", () => {
       }),
     ).rejects.toThrow(/deadline|timeout/i);
   });
+
+  it("fails closed on a patch LTHash mismatch or a version gap", async () => {
+    const key = fixtureKey();
+    const first = await encodeSequence(key, "critical_unblock_low", [
+      contactPatch({ id: "111@s.whatsapp.net", fullName: "Pat" }),
+    ]);
+    const second = await encodeSyncdPatch(
+      contactPatch({ id: "444@s.whatsapp.net", firstName: "Riley" }),
+      key.keyId,
+      first.state,
+      key.getAppStateSyncKey,
+    );
+    const blobs = new Map<string, Buffer>();
+    installDownloads(blobs);
+
+    const orphan = fakeQuery(() =>
+      iqResult(
+        {
+          critical_unblock_low: {
+            version: "2",
+            patches: [second.patch],
+          },
+        },
+        blobs,
+      ),
+    );
+    await expect(
+      readContactSnapshot({
+        query: (node) => orphan.query(node),
+        getAppStateSyncKey: key.getAppStateSyncKey,
+      }),
+    ).rejects.toThrow(/integrity|mac|incomplete|gap/i);
+
+    const gapped = fakeQuery(() =>
+      iqResult(
+        {
+          critical_unblock_low: {
+            version: "3",
+            snapshot: first.snapshot,
+            patches: [{ ...second.patch, version: { version: 3 } }],
+          },
+        },
+        blobs,
+      ),
+    );
+    await expect(
+      readContactSnapshot({
+        query: (node) => gapped.query(node),
+        getAppStateSyncKey: key.getAppStateSyncKey,
+      }),
+    ).rejects.toThrow(/integrity|mac|incomplete|gap/i);
+
+    const tamperedMac = Buffer.from(second.patch.snapshotMac ?? []);
+    if (tamperedMac.length > 0) tamperedMac[0] = (tamperedMac[0] ?? 0) ^ 0xff;
+    const badSnapshotMac = fakeQuery(() =>
+      iqResult(
+        {
+          critical_unblock_low: {
+            version: "2",
+            snapshot: first.snapshot,
+            patches: [{ ...second.patch, snapshotMac: tamperedMac }],
+          },
+        },
+        blobs,
+      ),
+    );
+    await expect(
+      readContactSnapshot({
+        query: (node) => badSnapshotMac.query(node),
+        getAppStateSyncKey: key.getAppStateSyncKey,
+      }),
+    ).rejects.toThrow(/integrity|mac|incomplete/i);
+  });
 });

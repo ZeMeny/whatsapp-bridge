@@ -215,6 +215,20 @@ describe("webhook sender_known", () => {
     const missing = messagesPayloadSchema.parse(JSON.parse(group.posts.at(-1)?.body ?? "{}"));
     expect(missing.chats[0]?.messages[0]?.media?.sender_known).toBe(false);
     await group.bridge.close();
+
+    const mismatched = await start({
+      contacts: [{ id: PN, identifiers: [PN], saved: true }],
+    });
+    mismatched.client.injectInbound(
+      mediaMessage({
+        chatId: PN,
+        sender: { id: "999@lid" },
+      }),
+    );
+    await deliver(mismatched.clock);
+    const unrelated = messagesPayloadSchema.parse(JSON.parse(mismatched.posts[0]?.body ?? "{}"));
+    expect(unrelated.chats[0]?.messages[0]?.media?.sender_known).toBe(false);
+    await mismatched.bridge.close();
   });
 
   it("strips the internal alternate identifier from history", async () => {
@@ -281,6 +295,27 @@ describe("webhook sender_known", () => {
       [],
     );
     expect(text?.sender?.alternateId).toBeUndefined();
+  });
+
+  it("AC50 delivers media webhooks with sender_known false after a failed refresh", async () => {
+    const started = await start({
+      contacts: [{ id: PN, identifiers: [PN], saved: true }],
+    });
+    started.client.injectInbound(mediaMessage({ id: "before-fail" }));
+    await deliver(started.clock);
+    const before = messagesPayloadSchema.parse(JSON.parse(started.posts[0]?.body ?? "{}"));
+    expect(before.chats[0]?.messages[0]?.media?.sender_known).toBe(true);
+
+    started.client.failContactSnapshot();
+    started.clock.advance(15 * 60 * 1000);
+    await settle();
+    started.client.injectInbound(mediaMessage({ id: "after-fail" }));
+    await deliver(started.clock);
+    expect(started.posts.length).toBeGreaterThan(1);
+    const after = messagesPayloadSchema.parse(JSON.parse(started.posts.at(-1)?.body ?? "{}"));
+    expect(after.chats[0]?.messages[0]?.id).toBe("after-fail");
+    expect(after.chats[0]?.messages[0]?.media?.sender_known).toBe(false);
+    await started.bridge.close();
   });
 
   it("emits sender_known false when contact sync has not completed", async () => {

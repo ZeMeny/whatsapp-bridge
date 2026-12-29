@@ -1927,6 +1927,24 @@ describe("BaileysWhatsAppClient", () => {
     await second.disconnect();
   });
 
+  it("reads local lid-mapping files and distinguishes missing reverse and corrupt entries", async () => {
+    const { client, authDir } = await setup({ registered: true, meId: "111@s.whatsapp.net" });
+    await mkdir(authDir, { recursive: true });
+    expect(client.readLidMapping("111")).toEqual({ status: "missing" });
+    expect(client.readLidMapping("222_reverse")).toEqual({ status: "missing" });
+
+    await writeFile(join(authDir, "lid-mapping-111.json"), JSON.stringify("222"));
+    await writeFile(join(authDir, "lid-mapping-222_reverse.json"), JSON.stringify("111"));
+    expect(client.readLidMapping("111")).toEqual({ status: "ok", value: "222" });
+    expect(client.readLidMapping("222_reverse")).toEqual({ status: "ok", value: "111" });
+
+    await writeFile(join(authDir, "lid-mapping-333.json"), "{not-json");
+    expect(client.readLidMapping("333")).toEqual({ status: "error" });
+    await writeFile(join(authDir, "lid-mapping-444.json"), JSON.stringify({ lid: "555" }));
+    expect(client.readLidMapping("444")).toEqual({ status: "error" });
+    expect(client.readLidMapping("not-numeric")).toEqual({ status: "error" });
+  });
+
   it("pins Baileys to the patched rc and keeps the dependency inside the adapter", () => {
     expect(DisconnectReason.loggedOut).toBe(401);
     const packageJson = JSON.parse(
