@@ -38,6 +38,14 @@ export interface InboundMedia {
   sizeBytes?: number;
   caption?: string;
   filename?: string;
+  /** True when this message is view-once. Absent on older stored rows. */
+  viewOnce?: boolean;
+  /** True only for a voice note (`audioMessage.ptt`). */
+  voice?: boolean;
+  /** WhatsApp withheld the view-once content from this device. */
+  withheld?: boolean;
+  /** The wrapper chain could not be inspected safely. */
+  uninspectable?: boolean;
 }
 
 export interface OutboundMediaBytes {

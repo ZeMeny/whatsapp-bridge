@@ -21,6 +21,8 @@ import {
 } from "./config/load.js";
 import { createBridgeLogger } from "./log.js";
 import { saveMediaFile } from "./media/files.js";
+import { inspectInboundMedia, type InspectableMessage } from "./sessions/inbound-media-inspect.js";
+import { InboundMediaStore } from "./sessions/inbound-media-store.js";
 import {
   DEFAULT_MAX_OUTBOUND_BYTES,
   reservedUploads,
@@ -132,6 +134,7 @@ export class Bridge {
     const secrets = loadSecrets(options.dataDir);
     const apiToken = resolveApiToken(config, secrets);
     const db = await BridgeDb.open(options.dataDir);
+    await backfillInboundMedia(db, options.dataDir, config);
     const directory = await ChatDirectory.load(join(options.dataDir, "chat-directory.json"));
     const calendar = new HebcalCalendar({
       clock,
@@ -867,6 +870,35 @@ async function openLog(
       fileLogger.warn(obj);
     },
   };
+}
+
+async function backfillInboundMedia(
+  db: BridgeDb,
+  dataDir: string,
+  config: AppConfig,
+): Promise<void> {
+  const authDir = runtimePaths(dataDir, config.account.session_dir).authDir;
+  const store = new InboundMediaStore(authDir);
+  for (const row of db.listMediaMessages(config.account.name)) {
+    if (!row.media) continue;
+    let stored;
+    try {
+      stored = await store.read(row.chatId, row.id);
+    } catch {
+      continue;
+    }
+    if (!stored) continue;
+    const inspection = inspectInboundMedia(stored.proto as InspectableMessage);
+    const patch: Partial<NonNullable<StoredMessage["media"]>> = {};
+    if (inspection.viewOnce) patch.viewOnce = true;
+    else if (row.media.viewOnce === undefined && !inspection.overflow) patch.viewOnce = false;
+    if (row.media.voice === undefined) patch.voice = inspection.voice;
+    if (inspection.withheld) patch.withheld = true;
+    if (inspection.overflow) patch.uninspectable = true;
+    if (Object.keys(patch).length > 0) {
+      db.mergeMedia(config.account.name, row.chatId, row.id, patch);
+    }
+  }
 }
 
 function stripAlternateId(message: StoredMessage): StoredMessage {

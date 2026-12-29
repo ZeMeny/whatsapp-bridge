@@ -883,6 +883,8 @@ describe("BaileysWhatsAppClient", () => {
       mimetype: "image/jpeg",
       caption: "invoice",
       sizeBytes: 245_000,
+      viewOnce: false,
+      voice: false,
     });
     expect(delivered[2]?.text).toBe("invoice");
     expect(JSON.stringify(delivered[2])).not.toContain("mediaKey");
