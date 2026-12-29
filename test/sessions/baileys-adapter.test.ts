@@ -1946,6 +1946,7 @@ describe("BaileysWhatsAppClient", () => {
     const files = walk("src").filter((file) => file.endsWith(".ts"));
     for (const file of files) {
       if (file.endsWith(`${join("src", "sessions", "baileys.ts")}`)) continue;
+      if (file.endsWith(`${join("src", "sessions", "baileys-contacts.ts")}`)) continue;
       const source = readFileSync(file, "utf8");
       expect(source).not.toContain('from "baileys"');
       expect(source).not.toContain("from 'baileys'");

@@ -31,12 +31,15 @@ import {
   assertPresenceUpdate,
   type ConnectionState,
   type ConnectionUpdate,
+  type ContactUpsert,
   type DownloadMediaInput,
   type DownloadedMedia,
   type InboundMessage,
+  type LidMappingRead,
   type MarkReadInput,
   type OutboundMessage,
   type PresenceUpdate,
+  type SavedContactSnapshot,
   type SendResult,
   type Unsubscribe,
   type ReceiptKind,
@@ -113,6 +116,13 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     reject: (error: Error) => void;
   }[] = [];
   private readonly lidByPn = new Map<string, string>();
+  private readonly lidReverse = new Map<string, string>();
+  private contactSnapshot: SavedContactSnapshot[] | undefined;
+  private contactSnapshotHold: Promise<SavedContactSnapshot[]> | undefined;
+  private contactSnapshotError: Error | undefined;
+  private readonly contactListeners = new Set<(contacts: readonly ContactUpsert[]) => void>();
+  private lidMappingError = false;
+  private releaseHeldSnapshot: ((contacts: SavedContactSnapshot[]) => void) | undefined;
   private presenceFault: ((update: PresenceUpdate) => unknown) | undefined;
   private sendFault: ((message: OutboundMessage) => unknown) | undefined;
   private readonly media = new Map<string, DownloadedMedia>();
@@ -396,10 +406,78 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   /** Remember a PN JID → LID JID mapping. Does not query WhatsApp. */
   setLidMapping(pnJid: string, lidJid: string): void {
     this.lidByPn.set(pnJid, lidJid);
+    const pnUser = pnJid.split("@")[0]?.split(":")[0];
+    const lidUser = lidJid.split("@")[0]?.split(":")[0];
+    if (pnUser && lidUser) this.lidReverse.set(lidUser, pnUser);
   }
 
   lidForPn(pnJid: string): string | undefined {
     return this.lidByPn.get(pnJid);
+  }
+
+  /** Contacts returned by the next {@link readContactSnapshot}. */
+  setContactSnapshot(contacts: readonly SavedContactSnapshot[]): void {
+    this.contactSnapshot = contacts.map((contact) => ({
+      ...contact,
+      identifiers: [...contact.identifiers],
+    }));
+    this.contactSnapshotError = undefined;
+  }
+
+  /** Leave {@link readContactSnapshot} pending until {@link releaseContactSnapshot}. */
+  holdContactSnapshot(): void {
+    this.contactSnapshotHold = new Promise((resolve) => {
+      this.releaseHeldSnapshot = resolve;
+    });
+  }
+
+  releaseContactSnapshot(): void {
+    this.releaseHeldSnapshot?.(this.contactSnapshot ?? []);
+    this.contactSnapshotHold = undefined;
+    this.releaseHeldSnapshot = undefined;
+  }
+
+  failContactSnapshot(error = new Error("contact sync failed")): void {
+    this.contactSnapshotError = error;
+  }
+
+  async readContactSnapshot(): Promise<readonly SavedContactSnapshot[]> {
+    if (this.contactSnapshotError) throw this.contactSnapshotError;
+    if (this.contactSnapshotHold) return this.contactSnapshotHold;
+    return (this.contactSnapshot ?? []).map((contact) => ({
+      ...contact,
+      identifiers: [...contact.identifiers],
+    }));
+  }
+
+  readLidMapping(id: string): LidMappingRead {
+    if (this.lidMappingError) return { status: "error" };
+    if (id.endsWith("_reverse")) {
+      const lidUser = id.slice(0, -"_reverse".length);
+      const pnUser = this.lidReverse.get(lidUser);
+      return pnUser ? { status: "ok", value: pnUser } : { status: "missing" };
+    }
+    for (const [pnJid, lidJid] of this.lidByPn) {
+      const pnUser = pnJid.split("@")[0]?.split(":")[0];
+      const lidUser = lidJid.split("@")[0]?.split(":")[0];
+      if (pnUser === id && lidUser) return { status: "ok", value: lidUser };
+    }
+    return { status: "missing" };
+  }
+
+  failLidMapping(): void {
+    this.lidMappingError = true;
+  }
+
+  onContactsUpsert(listener: (contacts: readonly ContactUpsert[]) => void): Unsubscribe {
+    this.contactListeners.add(listener);
+    return () => {
+      this.contactListeners.delete(listener);
+    };
+  }
+
+  emitContactsUpsert(contacts: readonly ContactUpsert[]): void {
+    for (const listener of [...this.contactListeners]) listener(contacts);
   }
 
   async markRead(input: MarkReadInput): Promise<void> {
