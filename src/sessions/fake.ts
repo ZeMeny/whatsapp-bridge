@@ -20,6 +20,7 @@
  */
 
 import { statSync } from "node:fs";
+import { Readable } from "node:stream";
 import {
   TransportError,
   assertDownloadMedia,
@@ -46,6 +47,7 @@ import {
   type WhatsAppClient,
   type WhatsAppClientEvents,
 } from "./client.js";
+import type { InboundMediaMetadata, InboundMediaTransport } from "./inbound-media-transport.js";
 
 interface StagedMedia {
   chatId: string;
@@ -126,6 +128,11 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private presenceFault: ((update: PresenceUpdate) => unknown) | undefined;
   private sendFault: ((message: OutboundMessage) => unknown) | undefined;
   private readonly media = new Map<string, DownloadedMedia>();
+  private readonly mediaMeta = new Map<string, InboundMediaMetadata>();
+  readonly inboundMedia: InboundMediaTransport = {
+    readMetadata: async (input) => this.readInboundMetadata(input),
+    downloadStream: async (input) => this.streamInboundMedia(input),
+  };
   private readonly listeners: ListenerMap = {
     message: new Set(),
     connection: new Set(),
@@ -541,6 +548,21 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   /** Deliver one inbound item to `message` listeners. */
   injectInbound(message: InboundMessage): void {
     assertInboundMessage(message);
+    if (message.media) {
+      const key = mediaKey(message.chatId, message.id);
+      const current = this.mediaMeta.get(key);
+      this.mediaMeta.set(key, {
+        kind: message.media.kind,
+        mimetype: message.media.mimetype,
+        sizeBytes: message.media.sizeBytes,
+        filename: message.media.filename,
+        voice: message.media.voice === true,
+        withheld: message.media.withheld === true,
+        uninspectable: message.media.uninspectable === true,
+        mediaKeyPresent: current?.mediaKeyPresent ?? this.media.has(key),
+        viewOnce: message.media.viewOnce,
+      });
+    }
     this.emit("message", copy(message));
   }
 
@@ -612,6 +634,54 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     assertDownloadMedia(input);
     assertDownloadedMedia(input.media);
     this.media.set(mediaKey(input.chatId, input.messageId), copy(input.media));
+    const previous = this.mediaMeta.get(mediaKey(input.chatId, input.messageId));
+    this.mediaMeta.set(mediaKey(input.chatId, input.messageId), {
+      kind: input.media.kind,
+      mimetype: input.media.mimetype,
+      sizeBytes: input.media.data.byteLength,
+      filename: input.media.filename,
+      voice: previous?.voice ?? false,
+      withheld: previous?.withheld ?? false,
+      uninspectable: previous?.uninspectable ?? false,
+      mediaKeyPresent: true,
+      viewOnce: previous?.viewOnce ?? false,
+    });
+  }
+
+  /** Restrictive flags for a staged inbound file. */
+  setInboundMetadata(
+    chatId: string,
+    messageId: string,
+    patch: Partial<InboundMediaMetadata>,
+  ): void {
+    const key = mediaKey(chatId, messageId);
+    const current = this.mediaMeta.get(key) ?? {
+      voice: false,
+      withheld: false,
+      uninspectable: false,
+      mediaKeyPresent: this.media.has(key),
+    };
+    this.mediaMeta.set(key, { ...current, ...patch });
+  }
+
+  private async readInboundMetadata(input: {
+    chatId: string;
+    messageId: string;
+  }): Promise<InboundMediaMetadata | undefined> {
+    return this.mediaMeta.get(mediaKey(input.chatId, input.messageId));
+  }
+
+  private async streamInboundMedia(input: {
+    chatId: string;
+    messageId: string;
+  }): Promise<Readable> {
+    assertDownloadMedia(input);
+    this.requireConnected();
+    const media = this.media.get(mediaKey(input.chatId, input.messageId));
+    if (media === undefined) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    return Readable.from([Buffer.from(media.data)]);
   }
 
   private resultId(message: OutboundMessage, explicit?: string): string {

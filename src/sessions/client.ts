@@ -5,6 +5,8 @@
  * in `./fake.ts`. This module does not open a network connection.
  */
 
+import type { InboundMediaTransport } from "./inbound-media-transport.js";
+
 /**
  * Session state visible to the rest of the bridge.
  *
@@ -476,6 +478,12 @@ export interface WhatsAppClient {
    * and with `media_unavailable` when the transport no longer has the file.
    */
   downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia>;
+
+  /**
+   * Streaming inbound retrieval. Absent when this client cannot stream media.
+   * Metadata reads are allowed while disconnected.
+   */
+  readonly inboundMedia?: InboundMediaTransport;
 
   /**
    * True when this socket is watching stanza writes.

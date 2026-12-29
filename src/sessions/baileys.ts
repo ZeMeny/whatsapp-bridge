@@ -37,6 +37,13 @@ import { readContactSnapshot } from "./baileys-contacts.js";
 import { inspectInboundMedia, unwrapText } from "./inbound-media-inspect.js";
 import { InboundMediaStore } from "./inbound-media-store.js";
 import {
+  downloadMappedMediaStream,
+  metadataFromInspection,
+  type InboundMediaMetadata,
+  type InboundMediaTransport,
+} from "./inbound-media-transport.js";
+import type { Readable } from "node:stream";
+import {
   TransportError,
   assertDownloadMedia,
   assertDownloadedMedia,
@@ -221,6 +228,9 @@ export interface AdapterSocket {
   readMessages(input: MarkReadInput): Promise<void>;
   requestPairingCode(phoneDigits: string): Promise<string>;
   downloadMedia(message: AdapterMessage): Promise<Uint8Array>;
+  /** Stream decrypted media. Production omits Baileys reuploadRequest. */
+  downloadMediaStream?(message: AdapterMessage): Promise<import("node:stream").Readable>;
+  updateMediaMessage?(message: AdapterMessage): Promise<AdapterMessage>;
   listGroups?(): Promise<readonly { id: string; name: string }[]>;
   /** Cheap IQ. Rejects when no reply is matched. Test sockets may omit it. */
   probe?(): Promise<void>;
@@ -1183,6 +1193,12 @@ async function openBaileysSocket(
       );
       return new Uint8Array(buffer);
     },
+    async downloadMediaStream(message) {
+      return downloadMediaMessage(message as WAMessage, "stream", {});
+    },
+    async updateMediaMessage(message) {
+      return (await sock.updateMediaMessage(message as WAMessage)) as AdapterMessage;
+    },
     end() {
       void sock.end(undefined);
     },
@@ -1338,6 +1354,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private qrTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly mediaStore: InboundMediaStore;
+  readonly inboundMedia: InboundMediaTransport;
   private readonly groupCache = new GroupMetadataCache<GroupMetadata>();
   /** Bumped each time a socket is opened. An older warm must not write this cache. */
   private groupEpoch = 0;
@@ -1369,6 +1386,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
         else options.logger?.info(obj);
       },
     });
+    this.inboundMedia = {
+      readMetadata: (input) => this.readInboundMetadata(input),
+      downloadStream: (input) => this.streamInboundMedia(input),
+    };
   }
 
   getState(): ConnectionState {
@@ -1658,6 +1679,38 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       if (error instanceof TransportError) throw error;
       throw new TransportError("invalid_message", "WhatsApp did not accept the read receipt");
     }
+  }
+
+  private async readInboundMetadata(
+    input: DownloadMediaInput,
+  ): Promise<InboundMediaMetadata | undefined> {
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    if (!stored) return undefined;
+    return metadataFromInspection(stored.proto as AdapterMessage);
+  }
+
+  private async streamInboundMedia(input: DownloadMediaInput): Promise<Readable> {
+    assertDownloadMedia(input);
+    this.requireConnected();
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    const raw = stored?.proto as AdapterMessage | undefined;
+    if (!raw) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const mapped = mapBaileysMessage(raw, this.accountJids());
+    const kind = mapped?.media?.kind;
+    if (!kind || mapped?.media?.withheld || mapped?.media?.uninspectable) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const socket = this.requireSocket();
+    if (typeof socket.downloadMediaStream !== "function") {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    return downloadMappedMediaStream({
+      raw,
+      kind,
+      download: (message) => socket.downloadMediaStream!(message as AdapterMessage),
+    });
   }
 
   async downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia> {

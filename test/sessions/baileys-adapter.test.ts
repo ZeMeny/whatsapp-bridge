@@ -130,6 +130,13 @@ class MockSocket implements AdapterSocket {
     return new Uint8Array([1, 2, 3, 4]);
   }
 
+  async downloadMediaStream(): Promise<import("node:stream").Readable> {
+    const { Readable } = await import("node:stream");
+    this.downloads.push("stream");
+    if (this.failDownload) throw new Error("cdn missing");
+    return Readable.from([Buffer.from([1, 2, 3, 4])]);
+  }
+
   end(): void {
     this.ended = true;
   }
