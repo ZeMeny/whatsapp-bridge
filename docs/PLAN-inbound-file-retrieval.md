@@ -88,7 +88,7 @@ All tests use offline vitest, fake clients, `ManualClock` or deferred promises, 
   - Expose safe metadata (view-once state, size, plaintext hash, availability) separately from bytes, and allow local metadata reads while disconnected.
   - Verify: adapter tests with a mocked Baileys download confirm the selected content for all five kinds and no automatic Baileys retry.
 
-- [ ] 11. **Shared retrieval service and cache (AC1, AC6, AC7, AC8, AC13–AC16, AC27).** Write service tests. Create `src/media/inbound.ts` with one service for the new endpoint, legacy endpoint, and auto-download. Enforce the SPEC check order and typed errors with fixed messages.
+- [x] 11. **Shared retrieval service and cache (AC1, AC6, AC7, AC8, AC13–AC16, AC27).** Write service tests. Create `src/media/inbound.ts` with one service for the new endpoint, legacy endpoint, and auto-download. Enforce the SPEC check order and typed errors with fixed messages.
   - Register an in-flight entry and a reference-counted retention reservation synchronously, before the first filesystem await. Share ordinary downloads by `(account, chat, id)`. Use one FIFO limiter with two slots shared by ordinary, restricted, and automatic downloads.
   - Validate cached files as specified, serving valid cache while disconnected. Delete corrupt derived cache files and download again. Publish by atomic rename, then update the database, then open and return a handle. If the database update fails, remove the newly published file and clear any downloaded state where possible.
   - For auto-download, accept the received inbound message through an internal method. If no row exists yet, return the verified path while holding the reservation until the pipeline stores it. If the row already exists, update it normally.

@@ -133,6 +133,10 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     readMetadata: async (input) => this.readInboundMetadata(input),
     downloadStream: async (input) => this.streamInboundMedia(input),
   };
+  inboundStreamCalls = 0;
+  activeInboundStreams = 0;
+  private holdStreams = false;
+  private readonly heldStreams: (() => void)[] = [];
   private readonly listeners: ListenerMap = {
     message: new Set(),
     connection: new Set(),
@@ -681,7 +685,30 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     if (media === undefined) {
       throw new TransportError("media_unavailable", "Media is not available for that message");
     }
+    this.inboundStreamCalls += 1;
+    this.activeInboundStreams += 1;
+    if (this.holdStreams) {
+      await new Promise<void>((resolve) => {
+        this.heldStreams.push(resolve);
+      });
+    }
+    this.activeInboundStreams -= 1;
     return Readable.from([Buffer.from(media.data)]);
+  }
+
+  holdInboundStreams(): void {
+    this.holdStreams = true;
+  }
+
+  releaseInboundStreams(count?: number): void {
+    const limit = count ?? this.heldStreams.length;
+    for (let index = 0; index < limit; index += 1) {
+      const release = this.heldStreams.shift();
+      release?.();
+    }
+    if (this.heldStreams.length === 0)
+      this.holdStreams = count === undefined ? false : this.holdStreams;
+    if (count === undefined) this.holdStreams = false;
   }
 
   private resultId(message: OutboundMessage, explicit?: string): string {
