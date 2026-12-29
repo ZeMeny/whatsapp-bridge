@@ -43,9 +43,14 @@ function resolveSenderIdentity(input: SenderKnownInput): string[] | undefined {
   if (!sender) return undefined;
 
   if (!group) {
-    const counterpart = closeIdentity(input, [message.chatId]);
-    if (!counterpart) return undefined;
-    if (!sameIdentity(sender, counterpart)) return undefined;
+    const senderIdNormalized = normalizeUserId(senderId);
+    const chatIdNormalized = normalizeUserId(message.chatId);
+    if (!senderIdNormalized || !chatIdNormalized) return undefined;
+    if (senderIdNormalized !== chatIdNormalized) {
+      const counterpart = closeIdentity(input, [message.chatId]);
+      if (!counterpart) return undefined;
+      if (!compatibleIdentity(sender, counterpart)) return undefined;
+    }
   }
   return sender.identifiers;
 }
@@ -89,15 +94,22 @@ function closeIdentity(
   return { identifiers: [...phones, ...lids], phones, lids };
 }
 
-function sameIdentity(left: ResolvedIdentity, right: ResolvedIdentity): boolean {
-  if (left.phones.size !== right.phones.size || left.lids.size !== right.lids.size) return false;
+function compatibleIdentity(left: ResolvedIdentity, right: ResolvedIdentity): boolean {
   for (const phone of left.phones) {
-    if (!right.phones.has(phone)) return false;
+    if (right.phones.size > 0 && !right.phones.has(phone)) return false;
+  }
+  for (const phone of right.phones) {
+    if (left.phones.size > 0 && !left.phones.has(phone)) return false;
   }
   for (const lid of left.lids) {
-    if (!right.lids.has(lid)) return false;
+    if (right.lids.size > 0 && !right.lids.has(lid)) return false;
   }
-  return true;
+  for (const lid of right.lids) {
+    if (left.lids.size > 0 && !left.lids.has(lid)) return false;
+  }
+  const sharedPhone = [...left.phones].some((phone) => right.phones.has(phone));
+  const sharedLid = [...left.lids].some((lid) => right.lids.has(lid));
+  return sharedPhone || sharedLid;
 }
 
 function lookupMapping(client: WhatsAppClient, id: string): LidMappingRead {

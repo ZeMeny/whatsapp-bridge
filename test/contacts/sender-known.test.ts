@@ -229,6 +229,37 @@ describe("webhook sender_known", () => {
     const unrelated = messagesPayloadSchema.parse(JSON.parse(mismatched.posts[0]?.body ?? "{}"));
     expect(unrelated.chats[0]?.messages[0]?.media?.sender_known).toBe(false);
     await mismatched.bridge.close();
+
+    const alternate = await start({
+      contacts: [{ id: PN, identifiers: [PN], saved: true }],
+    });
+    alternate.client.injectInbound(
+      mediaMessage({
+        chatId: PN,
+        sender: { id: PN, alternateId: LID },
+      }),
+    );
+    await deliver(alternate.clock);
+    const withAlt = messagesPayloadSchema.parse(JSON.parse(alternate.posts[0]?.body ?? "{}"));
+    expect(withAlt.chats[0]?.messages[0]?.media?.sender_known).toBe(true);
+    await alternate.bridge.close();
+
+    const mappedConflict = await start({
+      contacts: [{ id: PN, identifiers: [PN], saved: true }],
+    });
+    mappedConflict.client.setLidMapping(PN, "999@lid");
+    mappedConflict.client.injectInbound(
+      mediaMessage({
+        chatId: PN,
+        sender: { id: PN, alternateId: LID },
+      }),
+    );
+    await deliver(mappedConflict.clock);
+    const conflictedAlt = messagesPayloadSchema.parse(
+      JSON.parse(mappedConflict.posts[0]?.body ?? "{}"),
+    );
+    expect(conflictedAlt.chats[0]?.messages[0]?.media?.sender_known).toBe(false);
+    await mappedConflict.bridge.close();
   });
 
   it("strips the internal alternate identifier from history", async () => {

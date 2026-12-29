@@ -546,13 +546,19 @@ describe("read-only contact app-state sync", () => {
       }),
     ).rejects.toThrow(/integrity|mac|incomplete|gap/i);
 
+    const third = await encodeSyncdPatch(
+      contactPatch({ id: "555@s.whatsapp.net", fullName: "Gap" }),
+      key.keyId,
+      second.state,
+      key.getAppStateSyncKey,
+    );
     const gapped = fakeQuery(() =>
       iqResult(
         {
           critical_unblock_low: {
             version: "3",
             snapshot: first.snapshot,
-            patches: [{ ...second.patch, version: { version: 3 } }],
+            patches: [{ ...third.patch, version: { version: 3 } }],
           },
         },
         blobs,
@@ -563,7 +569,7 @@ describe("read-only contact app-state sync", () => {
         query: (node) => gapped.query(node),
         getAppStateSyncKey: key.getAppStateSyncKey,
       }),
-    ).rejects.toThrow(/integrity|mac|incomplete|gap/i);
+    ).rejects.toThrow(/version gap/i);
 
     const tamperedMac = Buffer.from(second.patch.snapshotMac ?? []);
     if (tamperedMac.length > 0) tamperedMac[0] = (tamperedMac[0] ?? 0) ^ 0xff;

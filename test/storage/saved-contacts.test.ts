@@ -234,4 +234,18 @@ describe("saved contact storage", () => {
     expect(JSON.stringify(rows)).not.toMatch(/fullName|firstName|notify|Ada/);
     db.close();
   });
+
+  it("ignores webhook health writes after the database closes", async () => {
+    const dir = await tempDir();
+    const db = await BridgeDb.open(dir);
+    db.saveWebhookHealth({ bot: "assistant", failures: [] });
+    db.close();
+    expect(() =>
+      db.saveWebhookHealth({
+        bot: "assistant",
+        lastFailureAt: 1,
+        failures: [1],
+      }),
+    ).not.toThrow();
+  });
 });
