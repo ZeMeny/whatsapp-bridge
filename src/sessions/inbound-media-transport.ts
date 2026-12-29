@@ -28,7 +28,11 @@ export interface InboundMediaTransport {
     chatId: string;
     messageId: string;
   }): Promise<InboundMediaMetadata | undefined>;
-  downloadStream(input: { chatId: string; messageId: string }): Promise<Readable>;
+  downloadStream(input: {
+    chatId: string;
+    messageId: string;
+    signal?: AbortSignal;
+  }): Promise<Readable>;
   reupload?(input: { chatId: string; messageId: string }): Promise<InboundMediaMetadata>;
   persistLocation?(input: {
     chatId: string;

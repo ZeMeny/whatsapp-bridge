@@ -693,6 +693,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private async streamInboundMedia(input: {
     chatId: string;
     messageId: string;
+    signal?: AbortSignal;
   }): Promise<Readable> {
     assertDownloadMedia(input);
     this.requireConnected();
@@ -709,11 +710,29 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     this.inboundStreamCalls += 1;
     this.activeInboundStreams += 1;
     if (this.holdStreams) {
-      await new Promise<void>((resolve) => {
-        this.heldStreams.push(resolve);
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = (): void => {
+          const index = this.heldStreams.indexOf(release);
+          if (index >= 0) this.heldStreams.splice(index, 1);
+          this.activeInboundStreams -= 1;
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+        };
+        const release = (): void => {
+          input.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        if (input.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        input.signal?.addEventListener("abort", onAbort, { once: true });
+        this.heldStreams.push(release);
       });
     }
     this.activeInboundStreams -= 1;
+    if (input.signal?.aborted) {
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    }
     return Readable.from([Buffer.from(media.data)]);
   }
 

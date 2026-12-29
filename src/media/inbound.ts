@@ -112,6 +112,8 @@ export class InboundRetrieval {
     this.operations.add(op);
     const flightKey = keyOf(this.options.account, input.chatId, input.id);
     this.reserve(flightKey);
+    const onAbort = (): void => this.abortOperation(op);
+    input.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const result = await this.withTimeout(op, this.retrieveInner(input, op));
       if (op.aborted || op.generation !== this.generation) {
@@ -126,6 +128,7 @@ export class InboundRetrieval {
       this.release(flightKey);
       throw error;
     } finally {
+      input.signal?.removeEventListener("abort", onAbort);
       this.operations.delete(op);
       op.cancelTimer?.();
     }
@@ -283,9 +286,31 @@ export class InboundRetrieval {
     try {
       this.guard(op);
       if (signal?.aborted) throw new InboundMediaError(503, "disconnected");
-      const stream = await transport.downloadStream({ chatId: row.chatId, messageId: row.id });
+      const onAbort = (): void => this.abortOperation(op);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      let stream: Readable;
+      try {
+        try {
+          stream = await transport.downloadStream({
+            chatId: row.chatId,
+            messageId: row.id,
+            signal,
+          });
+        } catch (error) {
+          if (signal?.aborted || op.aborted) {
+            throw new InboundMediaError(503, "disconnected");
+          }
+          stream = await this.reuploadAndRetry(row, op, true, error);
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
       op.stream = stream;
       this.guard(op);
+      if (signal?.aborted) {
+        stream.destroy();
+        throw new InboundMediaError(503, "disconnected");
+      }
       const partName = `.wab-inbound-${Date.now().toString(16)}${Math.random().toString(16).slice(2)}.part`;
       const staged = await stageDownload({
         mediaDir,
@@ -320,7 +345,12 @@ export class InboundRetrieval {
       };
     } catch (error) {
       if (op.partPath) await removeQuiet(op.partPath);
-      throw error instanceof InboundMediaError ? error : fromFile(error);
+      if (error instanceof InboundMediaError) throw error;
+      if (error instanceof InboundFileError) throw fromFile(error);
+      if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) {
+        throw new InboundMediaError(503, "disconnected");
+      }
+      throw mapTransport(error, this.options.client.getState() !== "connected");
     } finally {
       if (op.slotHeld) {
         this.releaseSlot();
@@ -351,12 +381,16 @@ export class InboundRetrieval {
         }
         if (media.sizeBytes !== undefined && opened.size !== media.sizeBytes) {
           await opened.handle.close();
+          await removeQuiet(opened.path);
           continue;
         }
         if (metadata?.sha256 && metadata.sha256.byteLength === 32) {
           const hashed = await hashHandle(opened.handle, this.options.maxBytes);
           await opened.handle.close();
-          if (!hashed.sha256.equals(metadata.sha256)) continue;
+          if (!hashed.sha256.equals(metadata.sha256)) {
+            await removeQuiet(opened.path);
+            continue;
+          }
         } else {
           await opened.handle.close();
         }
@@ -490,22 +524,25 @@ export class InboundRetrieval {
       throw mapTransport(error, this.options.client.getState() !== "connected");
     }
     const remaining = Math.min(REUPLOAD_MS, this.options.timeoutMs);
+    let cancelReupload: (() => void) | undefined;
     try {
       const refreshed = await Promise.race([
         transport.reupload({ chatId: row.chatId, messageId: row.id }),
         new Promise<never>((_, reject) => {
-          this.options.clock.setTimer(
+          cancelReupload = this.options.clock.setTimer(
             () => reject(new InboundMediaError(504, "timeout")),
             remaining,
           );
         }),
       ]);
+      cancelReupload?.();
       this.guard(op);
       if (refreshed.viewOnce === true) {
         this.options.db.mergeMedia(this.options.account, row.chatId, row.id, { viewOnce: true });
         if (!allowViewOnce) throw new InboundMediaError(403, "view once", "view_once");
       }
     } catch (reuploadError) {
+      cancelReupload?.();
       if (reuploadError instanceof InboundMediaError) throw reuploadError;
       const reuploadStatus = upstreamStatus(reuploadError);
       if (reuploadStatus === 403 || reuploadStatus === 404 || reuploadStatus === 410) {

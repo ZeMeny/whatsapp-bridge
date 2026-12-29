@@ -289,6 +289,7 @@ export class Bridge {
         resolve();
         return;
       }
+      this.server.closeAllConnections?.();
       this.server.close((error) => (error ? reject(error) : resolve()));
     });
     this.db.close();

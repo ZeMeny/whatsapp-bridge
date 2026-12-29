@@ -1397,6 +1397,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private hookActive = false;
   private readonly accountListeners = new Set<(notice: AccountNotice) => void>();
   private readonly contactUpsertListeners = new Set<(contacts: readonly ContactUpsert[]) => void>();
+  private mediaUpdateTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: BaileysClientOptions) {
     this.qr = new QrWindow(options.qrPngPath, options.qrWindowMs ?? QR_WINDOW_MS, (notice) => {
@@ -1413,7 +1414,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       downloadStream: (input) => this.streamInboundMedia(input),
       reupload: (input) => this.reuploadInboundMedia(input),
       persistLocation: (input) => this.persistInboundLocation(input),
-      flush: () => this.mediaStore.flush(),
+      flush: async () => {
+        await this.mediaUpdateTail;
+        await this.mediaStore.flush();
+      },
       clearMemory: () => this.mediaStore.clearMemory(),
       blockWrites: () => this.mediaStore.blockWrites(),
       allowWrites: () => this.mediaStore.allowWrites(),
@@ -1720,6 +1724,43 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     return metadataFromInspection(stored.proto as AdapterMessage);
   }
 
+  private async applyMediaLocationUpdate(update: {
+    key: AdapterMessageKey;
+    update: { message?: Record<string, unknown> };
+  }): Promise<void> {
+    const chatId = update.key.remoteJid?.trim() ?? "";
+    const messageId = update.key.id?.trim() ?? "";
+    if (chatId === "" || messageId === "") return;
+    const stored = await this.mediaStore.read(chatId, messageId);
+    if (!stored) return;
+    const inspection = inspectInboundMedia({
+      key: update.key,
+      message: update.update.message ?? null,
+    });
+    const content = inspection.content;
+    const kind = inspection.kind;
+    if (!kind || !content) return;
+    const keyName =
+      kind === "image"
+        ? "imageMessage"
+        : kind === "audio"
+          ? "audioMessage"
+          : kind === "video"
+            ? "videoMessage"
+            : kind === "sticker"
+              ? "stickerMessage"
+              : "documentMessage";
+    const media =
+      typeof content[keyName] === "object"
+        ? (content[keyName] as Record<string, unknown>)
+        : undefined;
+    this.mediaStore.mergeLocation(chatId, messageId, {
+      url: typeof media?.url === "string" ? media.url : undefined,
+      directPath: typeof media?.directPath === "string" ? media.directPath : undefined,
+      viewOnce: inspection.viewOnce,
+    });
+  }
+
   private async persistInboundLocation(input: {
     chatId: string;
     messageId: string;
@@ -1793,9 +1834,14 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     return metadata;
   }
 
-  private async streamInboundMedia(input: DownloadMediaInput): Promise<Readable> {
+  private async streamInboundMedia(
+    input: DownloadMediaInput & { signal?: AbortSignal },
+  ): Promise<Readable> {
     assertDownloadMedia(input);
     this.requireConnected();
+    if (input.signal?.aborted) {
+      throw new TransportError("not_connected", "Media download was aborted");
+    }
     const stored = await this.mediaStore.read(input.chatId, input.messageId);
     const raw = stored?.proto as AdapterMessage | undefined;
     if (!raw) {
@@ -1810,11 +1856,17 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     if (typeof socket.downloadMediaStream !== "function") {
       throw new TransportError("media_unavailable", "Media is not available for that message");
     }
-    return downloadMappedMediaStream({
+    const stream = await downloadMappedMediaStream({
       raw,
       kind,
       download: (message) => socket.downloadMediaStream!(message as AdapterMessage),
     });
+    const onAbort = (): void => {
+      stream.destroy();
+    };
+    input.signal?.addEventListener("abort", onAbort, { once: true });
+    stream.once("close", () => input.signal?.removeEventListener("abort", onAbort));
+    return stream;
   }
 
   async downloadMedia(input: DownloadMediaInput): Promise<DownloadedMedia> {
@@ -2075,37 +2127,9 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     });
     socket.onMediaUpdate?.((update) => {
       if (this.socket !== socket) return;
-      const chatId = update.key.remoteJid?.trim() ?? "";
-      const messageId = update.key.id?.trim() ?? "";
-      if (chatId === "" || messageId === "") return;
-      const stored = this.mediaStore.peek(chatId, messageId);
-      if (!stored) return;
-      const inspection = inspectInboundMedia({
-        key: update.key,
-        message: update.update.message ?? null,
-      });
-      const content = inspection.content;
-      const kind = inspection.kind;
-      if (!kind || !content) return;
-      const keyName =
-        kind === "image"
-          ? "imageMessage"
-          : kind === "audio"
-            ? "audioMessage"
-            : kind === "video"
-              ? "videoMessage"
-              : kind === "sticker"
-                ? "stickerMessage"
-                : "documentMessage";
-      const media =
-        typeof content[keyName] === "object"
-          ? (content[keyName] as Record<string, unknown>)
-          : undefined;
-      this.mediaStore.mergeLocation(chatId, messageId, {
-        url: typeof media?.url === "string" ? media.url : undefined,
-        directPath: typeof media?.directPath === "string" ? media.directPath : undefined,
-        viewOnce: inspection.viewOnce,
-      });
+      this.mediaUpdateTail = this.mediaUpdateTail
+        .then(() => this.applyMediaLocationUpdate(update))
+        .catch(() => undefined);
     });
   }
 

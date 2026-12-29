@@ -27,6 +27,8 @@ export async function handleMediaContent(
     const abort = new AbortController();
     const onReqClose = (): void => abort.abort();
     req.on("close", onReqClose);
+    res.on("close", onReqClose);
+    if (req.aborted || req.destroyed) abort.abort();
     const retrieved = await bridge.retrieveMedia({
       chatId: resolved.chatId,
       id: parsed.id,
@@ -34,6 +36,7 @@ export async function handleMediaContent(
       signal: abort.signal,
     });
     req.off("close", onReqClose);
+    res.off("close", onReqClose);
     const prefix = Buffer.alloc(16);
     await retrieved.handle.read(prefix, 0, 16, 0);
     const filename = await responseFilenameAsync({
