@@ -4,6 +4,8 @@ import type { Server } from "node:http";
 import { createApiServer } from "./api/server.js";
 import { healthStatus, type HealthReport, type Liveness } from "./api/health.js";
 import { ChatDirectory } from "./chats/directory.js";
+import { ContactStore } from "./contacts/store.js";
+import { ContactSync } from "./contacts/sync.js";
 import { resolveChat, type ChatResolution } from "./chats/resolve.js";
 import type { Clock } from "./clock.js";
 import { systemClock } from "./clock.js";
@@ -101,6 +103,7 @@ export class Bridge {
     private readonly version: string,
     private readonly log: BridgeLog,
     private readonly apiToken: string,
+    private readonly contacts: ContactSync,
   ) {
     this.startedAt = clock.now();
     this.qrPath = runtimePaths(dataDir, config.account.session_dir).qrPngPath;
@@ -164,6 +167,16 @@ export class Bridge {
       client: options.client,
     });
     const log = await openLog(options.logger, join(options.dataDir, "logs"), clock.now());
+    const contactStore = new ContactStore();
+    const contacts = new ContactSync({
+      account: config.account.name,
+      db,
+      store: contactStore,
+      client: options.client,
+      clock,
+      log,
+    });
+    contacts.start();
     const started: { bridge?: Bridge } = {};
     const outbox = new Outbox({
       db,
@@ -210,6 +223,7 @@ export class Bridge {
       options.version ?? "0.1.0",
       log,
       apiToken,
+      contacts,
     );
     started.bridge = bridge;
     bridge.bindClient();
@@ -237,6 +251,7 @@ export class Bridge {
     this.cancelProbeTimer = undefined;
     this.cancelProbeTimeout = undefined;
     this.clearNameRetry();
+    this.contacts.close();
     for (const stop of this.unsubscribers) stop();
     this.unsubscribers.length = 0;
     await this.client.disconnect();
@@ -556,6 +571,7 @@ export class Bridge {
   }
 
   async relink(): Promise<void> {
+    this.contacts.invalidateAndClear();
     const authDir = runtimePaths(this.dataDir, this.config.account.session_dir).authDir;
     await rm(authDir, { recursive: true, force: true });
     await deleteQrPng(this.qrPath);
@@ -636,6 +652,7 @@ export class Bridge {
         // That hop still belongs to the link that was `needs_relink`.
         if (update.state !== "connecting") this.previousState = update.state;
         this.log.info({ event: "connection", state: update.state, reason: update.reason ?? null });
+        this.contacts.onConnection(update);
         if (update.state === "connected") {
           this.traffic.open(this.clock.now());
           this.nameAttempt = 0;
