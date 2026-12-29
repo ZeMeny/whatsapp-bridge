@@ -91,7 +91,7 @@ export async function ensureChatDir(mediaDir: string, chatId: string): Promise<s
     }
   } catch (error) {
     if (error instanceof InboundFileError) throw error;
-    if (!isMissing(error)) throw mapLocal(error);
+    if (!isMissing(error)) throw mapLocal();
   }
   await ensurePrivateDir(chatDir);
   await refuseUnsafeDir(chatDir, true);
@@ -132,7 +132,7 @@ export async function openCachedFile(
     info = await lstat(file);
   } catch (error) {
     if (isMissing(error)) throw new InboundFileError(404, "not found");
-    throw mapLocal(error);
+    throw mapLocal();
   }
   if (info.isSymbolicLink() || !info.isFile()) {
     throw new InboundFileError(403, "unsafe path", "unsafe_path");
@@ -229,7 +229,7 @@ export async function stageDownload(options: {
     }
     await removeQuiet(partPath);
     if (error instanceof InboundFileError) throw error;
-    throw mapLocal(error);
+    throw mapLocal();
   }
 }
 
@@ -244,7 +244,7 @@ export async function publishDownload(
     return { path: finalPath, name: finalName };
   } catch (error) {
     await removeQuiet(staged.partPath);
-    throw mapLocal(error);
+    throw mapLocal();
   }
 }
 
@@ -288,7 +288,7 @@ async function refuseUnsafeDir(directory: string, required: boolean): Promise<vo
     if (!required && isMissing(error)) return;
     if (isMissing(error) && !required) return;
     if (isMissing(error)) throw new InboundFileError(404, "not found");
-    throw mapLocal(error);
+    throw mapLocal();
   }
 }
 
@@ -305,7 +305,7 @@ async function writeAll(handle: FileHandle, buffer: Buffer): Promise<void> {
   }
 }
 
-function mapLocal(_error: unknown): InboundFileError {
+function mapLocal(): InboundFileError {
   return new InboundFileError(507, "storage failure");
 }
 
