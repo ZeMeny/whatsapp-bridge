@@ -16,6 +16,10 @@ const mediaSchema = z.object({
   filename: z.string().nullable(),
   path: z.string().nullable(),
   sender_known: z.boolean().optional(),
+  voice: z.boolean().optional(),
+  view_once: z.boolean().optional(),
+  download_url: z.string().optional(),
+  fetch_hint: z.string().optional(),
 });
 
 const messageSchema = z.object({

@@ -40,6 +40,7 @@ async function walk(
   for (const entry of entries) {
     const path = join(directory, entry.name);
     if (directory === mediaDir && entry.name === "outbound") continue;
+    if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) await walk(mediaDir, path, visit);
     else if (entry.isFile()) await visit(path);
   }

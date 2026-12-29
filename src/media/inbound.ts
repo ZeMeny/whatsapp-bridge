@@ -84,6 +84,15 @@ export class InboundRetrieval {
     inbound?: StoredMessage;
   }): Promise<RetrievedMedia> {
     if (this.closed) throw new InboundMediaError(503, "unavailable");
+    return this.withTimeout(this.retrieveInner(input));
+  }
+
+  private async retrieveInner(input: {
+    chatId: string;
+    id: string;
+    allowViewOnce: boolean;
+    inbound?: StoredMessage;
+  }): Promise<RetrievedMedia> {
     const stored = this.options.db.getMessage(this.options.account, input.chatId, input.id);
     const row = stored ?? input.inbound;
     if (!row || !row.media) throw new InboundMediaError(404, "not found");
@@ -142,6 +151,28 @@ export class InboundRetrieval {
 
   close(): void {
     this.closed = true;
+  }
+
+  abortAll(): void {
+    this.closed = true;
+  }
+
+  private withTimeout<T>(work: Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new InboundMediaError(504, "timeout"));
+      }, this.options.timeoutMs);
+      work.then(
+        (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        (error: unknown) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      );
+    });
   }
 
   private async retrieveRestricted(

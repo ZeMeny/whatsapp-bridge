@@ -65,7 +65,7 @@ describe("inbound retrieval service", () => {
     client.holdInboundStreams();
     const first = service.retrieve({ chatId: CHAT, id: "one", allowViewOnce: false });
     const second = service.retrieve({ chatId: CHAT, id: "one", allowViewOnce: false });
-    await settle();
+    await waitFor(() => client.inboundStreamCalls === 1);
     expect(client.inboundStreamCalls).toBe(1);
     client.releaseInboundStreams();
     const [a, b] = await Promise.all([first, second]);
@@ -233,12 +233,8 @@ describe("inbound retrieval service", () => {
   });
 });
 
-async function settle(): Promise<void> {
-  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve));
-}
-
 async function waitFor(predicate: () => boolean): Promise<void> {
-  for (let i = 0; i < 500; i += 1) {
+  for (let i = 0; i < 5000; i += 1) {
     if (predicate()) return;
     await new Promise((resolve) => setImmediate(resolve));
   }

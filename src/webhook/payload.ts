@@ -91,6 +91,7 @@ function build(
           input.phone,
           input.accountJids ?? [],
           input.senderKnown,
+          input.sentAt,
         ),
       ),
       context_before: input.db
@@ -142,6 +143,7 @@ function toMessage(
   phone: string,
   accountJids: readonly string[],
   senderKnown?: (message: StoredMessage) => boolean,
+  sentAt = "",
 ) {
   const users = new Set(
     [
@@ -183,9 +185,35 @@ function toMessage(
           filename: message.media.filename ?? null,
           path: message.media.path ?? null,
           sender_known: senderKnown ? senderKnown(message) : false,
+          voice: message.media.voice === true,
+          ...(typeof message.media.viewOnce === "boolean"
+            ? { view_once: message.media.viewOnce }
+            : {}),
+          ...mediaHints(message, sentAt),
         }
       : null,
   };
+}
+
+function mediaHints(
+  message: StoredMessage,
+  sentAt: string,
+): { download_url?: string; fetch_hint?: string } {
+  const media = message.media;
+  if (!media) return {};
+  if (message.fromMe) return {};
+  if (media.viewOnce !== false) return {};
+  if (media.uninspectable || media.withheld) return {};
+  const age = Date.parse(sentAt) - Date.parse(message.timestamp);
+  if (Number.isNaN(age) || age > 30 * 24 * 60 * 60 * 1000) return {};
+  if (media.sizeBytes !== undefined && media.sizeBytes > 52428800) return {};
+  const download_url = `/v1/media/content?chat=${encodeURIComponent(message.chatId)}&id=${encodeURIComponent(message.id)}`;
+  const fetch_hint = `wab media download --chat ${posixQuote(message.chatId)} --id ${posixQuote(message.id)}`;
+  return { download_url, fetch_hint };
+}
+
+function posixQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 export function makeBatchId(account: string, bot: string, nowMs: number, suffix: string): string {

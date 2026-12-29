@@ -611,6 +611,7 @@ export class Bridge {
 
   async relink(): Promise<void> {
     this.contacts.invalidateAndClear();
+    this.retrieval.abortAll();
     const authDir = runtimePaths(this.dataDir, this.config.account.session_dir).authDir;
     await rm(authDir, { recursive: true, force: true });
     await deleteQrPng(this.qrPath);
@@ -637,6 +638,23 @@ export class Bridge {
       this.clock.now(),
       this.config.media.retention_days,
     );
+    const cutoff = this.clock.now() - this.config.media.retention_days * 24 * 60 * 60 * 1000;
+    for (const row of this.db.listMediaMessages(this.config.account.name)) {
+      const ts = Date.parse(row.timestamp);
+      if (!Number.isNaN(ts) && ts >= cutoff) {
+        if (row.media?.downloaded && row.media.path) {
+          try {
+            const { lstat } = await import("node:fs/promises");
+            await lstat(row.media.path);
+          } catch {
+            this.db.clearMediaDownload(this.config.account.name, row.chatId, row.id);
+          }
+        }
+        continue;
+      }
+      if (this.retrieval.reserved(row.chatId, row.id)) continue;
+      this.db.clearMediaDownload(this.config.account.name, row.chatId, row.id);
+    }
   }
 
   private async sweepOutboundOrphans(): Promise<void> {

@@ -156,7 +156,8 @@ Every request except `GET /health` sends `Authorization: Bearer <api token>`. Th
 | GET | `/v1/outbox?status=` | Outbound queue |
 | DELETE | `/v1/outbox/:id` | Cancel a message that has not been sent |
 | POST | `/v1/read` | `{chat, up_to_id}` |
-| POST | `/v1/media/download` | `{chat, id}` downloads one file and returns a path |
+| GET | `/v1/media/content?chat=&id=` | Streams one received file. Alias: `/v1/<account>/media/content`. See [SPEC-inbound-file-retrieval.md](SPEC-inbound-file-retrieval.md). |
+| POST | `/v1/media/download` | `{chat, id}` downloads one file through the shared retrieval service and returns a server-local path |
 | GET | `/v1/qr` | `{status, qr_png_path, expires_at}` |
 | POST | `/v1/pair` | Returns an 8-character pairing code |
 | POST | `/v1/relink` | `{confirm: true}` deletes `session_dir` and starts pairing |
@@ -168,7 +169,7 @@ wab history --chat <jid-or-alias> --limit 30
 wab send --chat <jid-or-alias> --text "..." [--reply-to ID] [--mention JID] [--no-hold]
 wab send --chat <jid-or-alias> --file PATH [--text CAPTION | --caption CAPTION] [--as document|image|video|audio] [--filename NAME] [--mime TYPE] [--reply-to ID] [--mention JID] [--no-hold]
 wab outbox [--status STATUS] [--cancel ID]
-wab media download --chat <jid-or-alias> --id <id>
+wab media download --chat <jid-or-alias> --id <id> [--out PATH|DIR] [--remote] [--allow-view-once]
 wab qr
 wab pair
 wab relink --confirm
@@ -193,7 +194,7 @@ Tests keep a fixed feed. Fixture locations are synthetic (`Example City`, a made
 
 ## Media
 
-The default is metadata only: type, mimetype, size, caption, filename, and `downloaded: false`. `wab media download` or `POST /v1/media/download` saves a file under `media/` and returns the path. `media.auto_download` lists chats that download without a further request. Download is allowed during the quiet window. A downloaded file is deleted after `retention_days` (30). Text is kept.
+The default is metadata only: type, mimetype, size, caption, filename, and `downloaded: false`. `GET /v1/media/content` streams a received file to the client. `POST /v1/media/download` still returns a server-local path. `wab media download` saves the file on the client machine unless `--remote` is set. View-once media requires `allow_view_once=1` or `--allow-view-once` on that one request. `media.auto_download` lists chats that download without a further request, skipping unknown senders and view-once media. Download is allowed during the quiet window. A downloaded file is deleted after `retention_days` (30). Text is kept. Details: [SPEC-inbound-file-retrieval.md](SPEC-inbound-file-retrieval.md).
 
 Outbound files use `POST /v1/send-file` and `wab send --file`. See [SPEC-file-sending.md](SPEC-file-sending.md). `media.max_outbound_bytes` defaults to 50 MB. There is no total disk cap for pending staged files in v1.
 
