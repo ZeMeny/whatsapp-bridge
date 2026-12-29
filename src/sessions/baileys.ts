@@ -1392,6 +1392,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       downloadStream: (input) => this.streamInboundMedia(input),
       reupload: (input) => this.reuploadInboundMedia(input),
       persistLocation: (input) => this.persistInboundLocation(input),
+      flush: () => this.mediaStore.flush(),
     };
   }
 
@@ -1431,6 +1432,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.socket = undefined;
     socket?.end();
     if (this.state !== "disconnected") this.setState({ state: "disconnected" });
+    await this.mediaStore.flush();
   }
 
   /**

@@ -135,6 +135,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     downloadStream: async (input) => this.streamInboundMedia(input),
     reupload: async (input) => this.reuploadInbound(input),
     persistLocation: async (input) => this.persistInboundLocation(input),
+    flush: async () => undefined,
   };
   reuploadCalls = 0;
   private downloadFault: { status: number; remaining: number } | undefined;

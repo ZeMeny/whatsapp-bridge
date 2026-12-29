@@ -90,7 +90,15 @@ export async function writeQrPng(pngPath: string, qr: string): Promise<void> {
     margin: 2,
     width: 512,
   });
-  await ensurePrivateFile(pngPath);
+  try {
+    await ensurePrivateFile(pngPath);
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+}
+
+function isMissing(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
 export async function deleteQrPng(pngPath: string): Promise<void> {

@@ -40,7 +40,17 @@ const roots: string[] = [];
 
 afterEach(async () => {
   vi.useRealTimers();
-  await Promise.all(roots.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  for (const dir of roots.splice(0)) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      try {
+        await rm(dir, { recursive: true, force: true });
+        break;
+      } catch (error) {
+        if (attempt === 19) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+  }
 });
 
 function useFakeTime(iso = "2026-11-21T12:00:00.000Z"): void {
@@ -329,6 +339,9 @@ describe("BaileysWhatsAppClient", () => {
     await vi.waitFor(async () => {
       expect((await stat(qrPath)).isFile()).toBe(true);
     });
+    await vi.waitFor(() =>
+      expect(notices.map((notice) => notice.type)).toContain("account.qr_ready"),
+    );
 
     sockets[0]?.emitConnection({ connection: "open" });
     await vi.waitFor(() => expect(client.getState()).toBe("connected"));

@@ -36,6 +36,7 @@ export interface InboundMediaTransport {
     url?: string;
     directPath?: string;
   }): Promise<void>;
+  flush?(): Promise<void>;
 }
 
 export function upstreamStatus(error: unknown): number | undefined {

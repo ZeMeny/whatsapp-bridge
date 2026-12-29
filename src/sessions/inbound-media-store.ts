@@ -119,6 +119,8 @@ export class InboundMediaStore {
   }
 
   async read(chatId: string, messageId: string): Promise<StoredProto | undefined> {
+    const pending = this.writes.get(cacheKey(chatId, messageId));
+    if (pending) await pending;
     const cached = this.peek(chatId, messageId);
     if (cached) return cached;
     const file = join(this.directory(), protoFileName(chatId, messageId));

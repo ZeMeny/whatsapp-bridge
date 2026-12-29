@@ -277,6 +277,7 @@ export class Bridge {
     this.clearNameRetry();
     this.contacts.close();
     this.retrieval.close();
+    await this.client.inboundMedia?.flush?.();
     for (const stop of this.unsubscribers) stop();
     this.unsubscribers.length = 0;
     await this.client.disconnect();
