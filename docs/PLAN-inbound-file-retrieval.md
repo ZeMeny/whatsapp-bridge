@@ -1,6 +1,6 @@
 # PLAN: Inbound file retrieval
 
-Spec: [SPEC-inbound-file-retrieval.md](SPEC-inbound-file-retrieval.md) | Branches: `cursor/saved-contact-sync-4ad8` (PR 1), `feat/inbound-file-retrieval` (PR 2) | Status: in progress
+Spec: [SPEC-inbound-file-retrieval.md](SPEC-inbound-file-retrieval.md) | Branches: `cursor/saved-contact-sync-4ad8` (PR 1), `feat/inbound-file-retrieval` (PR 2) | Status: PR 1 implemented, awaiting review
 
 Gate A approved by the repository owner on 2026-12-29. Gate B go-ahead recorded on 2026-12-29. Baseline: `8d11b23` (Baileys 7.0.0-rc14). The implementation branch uses the cloud-agent naming required for this session; the plan originally named `feat/saved-contact-sync` for PR 1.
 
@@ -64,7 +64,7 @@ All tests use offline vitest, fake clients, `ManualClock` or deferred promises, 
   - Add optional `media.sender_known` to `src/webhook/schema.ts` and compute it in `src/webhook/payload.ts` for messages and digests. Strip `alternateId` from `Bridge.history`. Catch lookup errors and emit false. Leave dispatcher retries unchanged.
   - Document `sender_known` and its fail-closed behavior in `README.md`. Verify: AC47–AC50 tests and existing webhook, history, and pipeline tests pass.
 
-- [ ] 6. **PR 1 verification and merge.** Run the full checks listed in step 22 and open PR 1 to `main`. Obtain an independent review and green CI, then send the owner a short summary in Hebrew. Only the owner merges. PR 1 needs no CLI update.
+- [x] 6. **PR 1 verification and merge.** Run the full checks listed in step 22 and open PR 1 to `main`. Obtain an independent review and green CI, then send the owner a short summary in Hebrew. Only the owner merges. PR 1 needs no CLI update. Verification and the PR are done; independent review and the owner merge remain.
 
 ### PR 2: retrieval
 
