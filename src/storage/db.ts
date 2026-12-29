@@ -11,6 +11,15 @@ import type {
   QuotedMessage,
 } from "../sessions/client.js";
 
+export type SavedContactRecordType = "contact" | "mapping";
+
+export interface SavedContactRow {
+  recordType: SavedContactRecordType;
+  recordKey: string;
+  identifiers: string[];
+  saved: boolean;
+}
+
 export interface StoredMessage {
   account: string;
   chatId: string;
@@ -405,6 +414,77 @@ export class BridgeDb {
     return row.ts;
   }
 
+  /** Replace one account's saved-contact rows. A failure rolls the previous rows back. */
+  replaceSavedContacts(account: string, rows: readonly SavedContactRow[]): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM saved_contacts WHERE account = ?").run(account);
+      const insert = this.db.prepare(
+        `INSERT INTO saved_contacts (account, record_type, record_key, identifiers_json, saved)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      for (const row of rows) {
+        insert.run(
+          account,
+          row.recordType,
+          row.recordKey,
+          JSON.stringify(row.identifiers),
+          row.saved ? 1 : 0,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  listSavedContacts(account: string): SavedContactRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT record_type, record_key, identifiers_json, saved
+         FROM saved_contacts WHERE account = ? ORDER BY record_type, record_key`,
+      )
+      .all(account) as {
+      record_type: string;
+      record_key: string;
+      identifiers_json: string;
+      saved: number;
+    }[];
+    return rows.map((row) => ({
+      recordType: row.record_type as SavedContactRecordType,
+      recordKey: row.record_key,
+      identifiers: JSON.parse(row.identifiers_json) as string[],
+      saved: row.saved === 1,
+    }));
+  }
+
+  /** Mark contact rows whose identifiers overlap `identifiers` as unknown. */
+  markSavedContactsUnknown(account: string, identifiers: readonly string[]): void {
+    if (identifiers.length === 0) return;
+    const wanted = new Set(identifiers);
+    const rows = this.listSavedContacts(account);
+    this.db.exec("BEGIN");
+    try {
+      const update = this.db.prepare(
+        "UPDATE saved_contacts SET saved = 0 WHERE account = ? AND record_type = ? AND record_key = ?",
+      );
+      for (const row of rows) {
+        if (row.recordType !== "contact") continue;
+        if (!row.identifiers.some((id) => wanted.has(id)) && !wanted.has(row.recordKey)) continue;
+        update.run(account, row.recordType, row.recordKey);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  clearSavedContacts(account: string): void {
+    this.db.prepare("DELETE FROM saved_contacts WHERE account = ?").run(account);
+  }
+
   listWebhookHealth(): WebhookHealthRow[] {
     const rows = this.db.prepare("SELECT * FROM webhook_health").all() as unknown as {
       bot: string;
@@ -510,6 +590,14 @@ export class BridgeDb {
         stanza_state TEXT,
         retry_count INTEGER NOT NULL DEFAULT 0,
         retry_deadline TEXT
+      );
+      CREATE TABLE IF NOT EXISTS saved_contacts (
+        account TEXT NOT NULL,
+        record_type TEXT NOT NULL,
+        record_key TEXT NOT NULL,
+        identifiers_json TEXT NOT NULL,
+        saved INTEGER NOT NULL,
+        PRIMARY KEY (account, record_type, record_key)
       );
     `);
   }
