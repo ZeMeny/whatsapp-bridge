@@ -570,7 +570,7 @@ export class FakeWhatsAppClient implements WhatsAppClient {
         withheld: message.media.withheld === true,
         uninspectable: message.media.uninspectable === true,
         mediaKeyPresent: current?.mediaKeyPresent ?? this.media.has(key),
-        viewOnce: message.media.viewOnce ?? false,
+        viewOnce: message.media.viewOnce,
       });
     }
     this.emit("message", copy(message));

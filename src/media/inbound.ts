@@ -101,7 +101,7 @@ export class InboundRetrieval {
       );
     }
     if (restriction !== "open") {
-      throw new InboundMediaError(403, "view once", "view_once");
+      return this.retrieveRestricted(row, media);
     }
 
     try {
@@ -142,6 +142,109 @@ export class InboundRetrieval {
 
   close(): void {
     this.closed = true;
+  }
+
+  private async retrieveRestricted(
+    row: StoredMessage,
+    media: NonNullable<StoredMessage["media"]>,
+  ): Promise<RetrievedMedia> {
+    if (media.withheld) throw new InboundMediaError(404, "media unavailable", "media_unavailable");
+    const metadata = await this.options.client.inboundMedia?.readMetadata({
+      chatId: row.chatId,
+      messageId: row.id,
+    });
+    if (metadata?.withheld) {
+      throw new InboundMediaError(404, "media unavailable", "media_unavailable");
+    }
+    if (this.expired(row.timestamp)) throw new InboundMediaError(410, "expired");
+    if (media.sizeBytes !== undefined && media.sizeBytes > this.options.maxBytes) {
+      throw new InboundMediaError(413, "file too large", undefined, this.options.maxBytes);
+    }
+
+    const mediaDir = join(this.options.dataDir, "media");
+    const cached = await this.openRestrictedCache(row, media, mediaDir);
+    if (cached) return cached;
+
+    if (this.options.client.getState() !== "connected") {
+      throw new InboundMediaError(503, "disconnected");
+    }
+    const transport = this.options.client.inboundMedia;
+    if (!transport) throw new InboundMediaError(404, "media unavailable", "media_unavailable");
+    await this.acquire();
+    try {
+      const stream = await transport.downloadStream({ chatId: row.chatId, messageId: row.id });
+      const partName = `.wab-inbound-${Date.now().toString(16)}${Math.random().toString(16).slice(2)}.part`;
+      const staged = await stageDownload({
+        mediaDir,
+        chatId: row.chatId,
+        maxBytes: this.options.maxBytes,
+        source: stream,
+        declaredSize: media.sizeBytes ?? metadata?.sizeBytes,
+        expectedSha256: metadata?.sha256,
+        availableBytes: this.availableBytes,
+        partName,
+      });
+      const opened = await openCachedFile(mediaDir, row.chatId, partName);
+      try {
+        await removeQuiet(staged.partPath);
+      } catch {
+        await opened.handle.close();
+        await removeQuiet(staged.partPath);
+        throw new InboundMediaError(507, "storage failure");
+      }
+      try {
+        const { lstat } = await import("node:fs/promises");
+        await lstat(staged.partPath);
+        await opened.handle.close();
+        throw new InboundMediaError(507, "storage failure");
+      } catch (error) {
+        if (error instanceof InboundMediaError) throw error;
+      }
+      return {
+        handle: opened.handle,
+        size: opened.size,
+        kind: media.kind,
+        mimetype: media.mimetype,
+        filename: media.filename,
+        restricted: true,
+      };
+    } catch (error) {
+      throw error instanceof InboundMediaError ? error : fromFile(error);
+    } finally {
+      this.releaseSlot();
+    }
+  }
+
+  private async openRestrictedCache(
+    row: StoredMessage,
+    media: NonNullable<StoredMessage["media"]>,
+    mediaDir: string,
+  ): Promise<RetrievedMedia | undefined> {
+    const names = [deriveV2Name(this.options.account, row.chatId, row.id)];
+    try {
+      names.push(deriveLegacyName(row.id, media.filename));
+    } catch {
+      // Ignore unsafe legacy names.
+    }
+    for (const name of names) {
+      try {
+        const opened = await openCachedFile(mediaDir, row.chatId, name);
+        await removeQuiet(opened.path);
+        this.options.db.clearMediaDownload(this.options.account, row.chatId, row.id);
+        return {
+          handle: opened.handle,
+          size: opened.size,
+          kind: media.kind,
+          mimetype: media.mimetype,
+          filename: media.filename,
+          restricted: true,
+        };
+      } catch (error) {
+        if (error instanceof InboundFileError && error.status === 404) continue;
+        throw fromFile(error);
+      }
+    }
+    return undefined;
   }
 
   private async retrieveOrdinary(

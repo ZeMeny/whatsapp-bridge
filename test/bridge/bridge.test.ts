@@ -392,7 +392,7 @@ describe("localhost API and CLI", () => {
       inbound({
         id: "pic",
         text: undefined,
-        media: { kind: "image", mimetype: "image/jpeg", sizeBytes: 3 },
+        media: { kind: "image", mimetype: "image/jpeg", sizeBytes: 3, viewOnce: false },
       }),
     );
     clock.advance(20_000);
@@ -426,7 +426,7 @@ describe("localhost API and CLI", () => {
         id: "auto",
         chatId: "972501111111@s.whatsapp.net",
         text: undefined,
-        media: { kind: "image", mimetype: "image/jpeg", filename: "auto.jpg" },
+        media: { kind: "image", mimetype: "image/jpeg", filename: "auto.jpg", viewOnce: false },
         sender: { id: "972501111111@s.whatsapp.net" },
         timestamp: "2026-11-23T08:00:00.000Z",
       }),
