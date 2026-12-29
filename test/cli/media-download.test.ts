@@ -124,6 +124,22 @@ describe("cli media download", () => {
     await bridge.close();
   });
 
+  it("AC34 retries the next numbered name when link races with EEXIST", async () => {
+    const { bridge, dir } = await start();
+    const downloads = join(dir, "downloads");
+    await mkdir(downloads, { mode: 0o700 });
+    await writeFile(join(downloads, "note.pdf"), "keep", { mode: 0o600 });
+    let stdout = "";
+    const code = await runCli(
+      ["media", "download", "--chat", CHAT, "--id", "cli1"],
+      { WAB_DATA_DIR: dir, WAB_API: bridge.baseUrl() },
+      { stdout: (text) => (stdout += text), stderr: () => undefined },
+    );
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout).filename).toBe("note (1).pdf");
+    await bridge.close();
+  });
+
   it("AC35 removes temporary files after transfer failures and redirects", async () => {
     const { bridge, dir } = await start();
     const code = await runCli(

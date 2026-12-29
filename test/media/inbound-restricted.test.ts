@@ -141,6 +141,26 @@ describe("restricted inbound media", () => {
       `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=missing&allow_view_once=1`,
     );
     expect(missing.status).toBe(401);
+    const unknown = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=nope&allow_view_once=1`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(unknown.status).toBe(404);
+    client.injectInbound(
+      inbound({
+        id: "mine",
+        chatId: CHAT,
+        fromMe: true,
+        text: undefined,
+        media: { kind: "image", viewOnce: true, sizeBytes: 2 },
+      }),
+    );
+    await settle();
+    const own = await fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=mine&allow_view_once=1`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    expect(own.status).toBe(404);
     await bridge.close();
   });
 

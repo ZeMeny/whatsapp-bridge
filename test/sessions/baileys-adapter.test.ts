@@ -80,6 +80,12 @@ class MockSocket implements AdapterSocket {
   private upsert: ((upsert: AdapterUpsert) => void) | undefined;
   private creds: (() => void) | undefined;
   private frame: (() => void) | undefined;
+  private mediaUpdate:
+    | ((update: {
+        key: NonNullable<AdapterMessage["key"]>;
+        update: { message?: Record<string, unknown> };
+      }) => void)
+    | undefined;
 
   onConnection(listener: (update: AdapterConnectionUpdate) => void): void {
     this.connection = listener;
@@ -95,6 +101,22 @@ class MockSocket implements AdapterSocket {
 
   onFrame(listener: () => void): void {
     this.frame = listener;
+  }
+
+  onMediaUpdate(
+    listener: (update: {
+      key: NonNullable<AdapterMessage["key"]>;
+      update: { message?: Record<string, unknown> };
+    }) => void,
+  ): void {
+    this.mediaUpdate = listener;
+  }
+
+  emitMediaUpdate(update: {
+    key: NonNullable<AdapterMessage["key"]>;
+    update: { message?: Record<string, unknown> };
+  }): void {
+    this.mediaUpdate?.(update);
   }
 
   emitConnection(update: AdapterConnectionUpdate): void {
@@ -1994,6 +2016,60 @@ describe("BaileysWhatsAppClient", () => {
     const adapter = readFileSync(new URL("../../src/sessions/baileys.ts", import.meta.url), "utf8");
     expect(adapter).not.toMatch(/export\s+(type\s+)?\{[^}]*\}\s+from\s+["']baileys["']/);
     expect(adapter).not.toMatch(/import\s*\{[^}]*fetchLatestBaileysVersion/);
+  });
+
+  it("AC22 persists media location updates independently of delivery status", async () => {
+    const { client, sockets, authDir } = await setup({ registered: true });
+    await client.connect();
+    sockets[0]?.emitConnection({ connection: "open" });
+    await flush();
+    sockets[0]?.emitUpsert({
+      type: "notify",
+      messages: [
+        message({
+          key: { remoteJid: "972501234567@s.whatsapp.net", id: "loc", fromMe: false },
+          message: {
+            imageMessage: {
+              mimetype: "image/jpeg",
+              mediaKey: "keep-me",
+              fileLength: 4,
+              url: "https://example.invalid/old",
+              directPath: "/old",
+            },
+          },
+        }),
+      ],
+    });
+    await flush();
+    sockets[0]?.emitMediaUpdate?.({
+      key: { remoteJid: "972501234567@s.whatsapp.net", id: "loc", fromMe: false },
+      update: {
+        message: {
+          imageMessage: {
+            mimetype: "image/jpeg",
+            mediaKey: "keep-me",
+            url: "https://example.invalid/new",
+            directPath: "/new",
+            viewOnce: true,
+          },
+        },
+      },
+    });
+    await flush();
+    await client.inboundMedia?.flush?.();
+    const stored = JSON.parse(
+      await readFile(
+        join(
+          authDir,
+          "inbound-media",
+          `${Buffer.from("972501234567@s.whatsapp.net").toString("base64url")}--${Buffer.from("loc").toString("base64url")}.json`,
+        ),
+        "utf8",
+      ),
+    ) as { message?: { imageMessage?: { directPath?: string; viewOnce?: boolean } } };
+    expect(stored.message?.imageMessage?.directPath).toBe("/new");
+    expect(stored.message?.imageMessage?.viewOnce).not.toBe(false);
+    await client.disconnect();
   });
 });
 

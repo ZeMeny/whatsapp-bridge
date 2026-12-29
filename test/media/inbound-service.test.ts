@@ -87,7 +87,7 @@ describe("inbound retrieval service", () => {
     const pending = ["a", "b", "c"].map((id) =>
       service.retrieve({ chatId: CHAT, id, allowViewOnce: false }),
     );
-    await waitFor(() => client.inboundStreamCalls === 2 && client.activeInboundStreams === 2);
+    await waitFor(() => client.inboundStreamCalls >= 2 && client.activeInboundStreams === 2);
     expect(client.inboundStreamCalls).toBe(2);
     client.releaseInboundStreams(1);
     await waitFor(() => client.inboundStreamCalls === 3);

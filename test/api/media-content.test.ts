@@ -197,6 +197,36 @@ describe("media content API", () => {
     await bridge.close();
   });
 
+  it("AC17 preserves shared downloads and closes disconnected responses", async () => {
+    const { bridge, client } = await start();
+    const bytes = Buffer.from("shared-disconnect");
+    await receive(client, "share", "document", bytes);
+    client.holdInboundStreams();
+    const first = fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=share`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    const second = fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=share`,
+      { headers: { authorization: "Bearer test-token" } },
+    );
+    await waitFor(() => client.inboundStreamCalls === 1);
+    const abort = new AbortController();
+    const dropped = fetch(
+      `${bridge.baseUrl()}/v1/media/content?chat=${encodeURIComponent(CHAT)}&id=share`,
+      { headers: { authorization: "Bearer test-token" }, signal: abort.signal },
+    );
+    abort.abort();
+    await dropped.catch(() => undefined);
+    client.releaseInboundStreams();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    expect(Buffer.from(await a.arrayBuffer()).equals(bytes)).toBe(true);
+    expect(Buffer.from(await b.arrayBuffer()).equals(bytes)).toBe(true);
+    await bridge.close();
+  });
+
   it("AC18 ignores range headers and returns the full file", async () => {
     const { bridge, client } = await start();
     const bytes = Buffer.from("full-file");
@@ -232,3 +262,11 @@ describe("media content API", () => {
     await bridge.close();
   });
 });
+
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let i = 0; i < 5000; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  throw new Error("condition not reached");
+}
