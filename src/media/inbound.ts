@@ -1,7 +1,7 @@
 import type { FileHandle } from "node:fs/promises";
 import type { Clock } from "../clock.js";
 import type { InboundMedia, MediaKind, WhatsAppClient } from "../sessions/client.js";
-import type { InboundMediaMetadata } from "../sessions/inbound-media-transport.js";
+import { upstreamStatus, type InboundMediaMetadata } from "../sessions/inbound-media-transport.js";
 import type { BridgeDb, StoredMessage } from "../storage/db.js";
 import {
   InboundFileError,
@@ -169,7 +169,32 @@ export class InboundRetrieval {
       try {
         stream = await transport.downloadStream({ chatId: row.chatId, messageId: row.id });
       } catch (error) {
-        throw mapTransport(error, this.options.client.getState() !== "connected");
+        const status = upstreamStatus(error);
+        if (
+          (status === 403 || status === 404 || status === 410) &&
+          typeof transport.reupload === "function"
+        ) {
+          try {
+            await transport.reupload({ chatId: row.chatId, messageId: row.id });
+          } catch (reuploadError) {
+            const reuploadStatus = upstreamStatus(reuploadError);
+            if (reuploadStatus === 403 || reuploadStatus === 404 || reuploadStatus === 410) {
+              throw new InboundMediaError(410, "expired");
+            }
+            throw mapTransport(reuploadError, this.options.client.getState() !== "connected");
+          }
+          try {
+            stream = await transport.downloadStream({ chatId: row.chatId, messageId: row.id });
+          } catch (retryError) {
+            const retryStatus = upstreamStatus(retryError);
+            if (retryStatus === 403 || retryStatus === 404 || retryStatus === 410) {
+              throw new InboundMediaError(410, "expired");
+            }
+            throw mapTransport(retryError, this.options.client.getState() !== "connected");
+          }
+        } else {
+          throw mapTransport(error, this.options.client.getState() !== "connected");
+        }
       }
       const mediaDir = join(this.options.dataDir, "media");
       let staged;

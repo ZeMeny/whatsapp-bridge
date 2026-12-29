@@ -30,6 +30,12 @@ export interface InboundMediaTransport {
   }): Promise<InboundMediaMetadata | undefined>;
   downloadStream(input: { chatId: string; messageId: string }): Promise<Readable>;
   reupload?(input: { chatId: string; messageId: string }): Promise<InboundMediaMetadata>;
+  persistLocation?(input: {
+    chatId: string;
+    messageId: string;
+    url?: string;
+    directPath?: string;
+  }): Promise<void>;
 }
 
 export function upstreamStatus(error: unknown): number | undefined {

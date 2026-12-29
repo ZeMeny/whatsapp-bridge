@@ -147,6 +147,54 @@ describe("inbound retrieval service", () => {
     db.close();
   });
 
+  it("AC20 reuploads expired media once and persists the refreshed location", async () => {
+    const { db, client, service } = await setup();
+    const bytes = Buffer.from("fresh");
+    storeMessage(db, "exp", { sizeBytes: bytes.length, viewOnce: false });
+    client.stageMedia({
+      chatId: CHAT,
+      messageId: "exp",
+      media: { kind: "document", mimetype: "application/pdf", data: bytes },
+    });
+    client.failInboundDownload(404, 1);
+    const retrieved = await service.retrieve({ chatId: CHAT, id: "exp", allowViewOnce: false });
+    expect(retrieved.size).toBe(bytes.length);
+    expect(client.reuploadCalls).toBe(1);
+    await retrieved.handle.close();
+    db.close();
+  });
+
+  it("AC21 does not repeat or incorrectly trigger reuploads", async () => {
+    const refused = await setup();
+    storeMessage(refused.db, "ref", { sizeBytes: 1, viewOnce: false });
+    refused.client.stageMedia({
+      chatId: CHAT,
+      messageId: "ref",
+      media: { kind: "document", mimetype: "application/pdf", data: Buffer.from("x") },
+    });
+    refused.client.failInboundDownload(410, 2);
+    refused.client.refuseInboundReupload();
+    await expect(
+      refused.service.retrieve({ chatId: CHAT, id: "ref", allowViewOnce: false }),
+    ).rejects.toMatchObject({ status: 410 });
+    expect(refused.client.reuploadCalls).toBe(1);
+    refused.db.close();
+
+    const server = await setup();
+    storeMessage(server.db, "five", { sizeBytes: 1, viewOnce: false });
+    server.client.stageMedia({
+      chatId: CHAT,
+      messageId: "five",
+      media: { kind: "document", mimetype: "application/pdf", data: Buffer.from("x") },
+    });
+    server.client.failInboundDownload(500, 1);
+    await expect(
+      server.service.retrieve({ chatId: CHAT, id: "five", allowViewOnce: false }),
+    ).rejects.toMatchObject({ status: 502 });
+    expect(server.client.reuploadCalls).toBe(0);
+    server.db.close();
+  });
+
   it("AC16 maps disconnection and local storage failures", async () => {
     const disconnected = await setup({ connected: false });
     storeMessage(disconnected.db, "miss", { sizeBytes: 1, viewOnce: false });

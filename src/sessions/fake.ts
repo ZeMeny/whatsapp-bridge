@@ -129,10 +129,16 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   private sendFault: ((message: OutboundMessage) => unknown) | undefined;
   private readonly media = new Map<string, DownloadedMedia>();
   private readonly mediaMeta = new Map<string, InboundMediaMetadata>();
+  private readonly locations = new Map<string, { url?: string; directPath?: string }>();
   readonly inboundMedia: InboundMediaTransport = {
     readMetadata: async (input) => this.readInboundMetadata(input),
     downloadStream: async (input) => this.streamInboundMedia(input),
+    reupload: async (input) => this.reuploadInbound(input),
+    persistLocation: async (input) => this.persistInboundLocation(input),
   };
+  reuploadCalls = 0;
+  private downloadFault: { status: number; remaining: number } | undefined;
+  private refuseReupload = false;
   inboundStreamCalls = 0;
   activeInboundStreams = 0;
   private holdStreams = false;
@@ -681,6 +687,12 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   }): Promise<Readable> {
     assertDownloadMedia(input);
     this.requireConnected();
+    if (this.downloadFault && this.downloadFault.remaining > 0) {
+      this.downloadFault.remaining -= 1;
+      throw Object.assign(new Error("expired"), {
+        output: { statusCode: this.downloadFault.status },
+      });
+    }
     const media = this.media.get(mediaKey(input.chatId, input.messageId));
     if (media === undefined) {
       throw new TransportError("media_unavailable", "Media is not available for that message");
@@ -694,6 +706,49 @@ export class FakeWhatsAppClient implements WhatsAppClient {
     }
     this.activeInboundStreams -= 1;
     return Readable.from([Buffer.from(media.data)]);
+  }
+
+  failInboundDownload(status: number, times = 1): void {
+    this.downloadFault = { status, remaining: times };
+  }
+
+  refuseInboundReupload(): void {
+    this.refuseReupload = true;
+  }
+
+  private async reuploadInbound(input: {
+    chatId: string;
+    messageId: string;
+  }): Promise<InboundMediaMetadata> {
+    this.requireConnected();
+    this.reuploadCalls += 1;
+    if (this.refuseReupload) {
+      throw Object.assign(new Error("refused"), { output: { statusCode: 404 } });
+    }
+    const meta = this.mediaMeta.get(mediaKey(input.chatId, input.messageId));
+    if (!meta)
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    return meta;
+  }
+
+  private async persistInboundLocation(input: {
+    chatId: string;
+    messageId: string;
+    url?: string;
+    directPath?: string;
+  }): Promise<void> {
+    const key = mediaKey(input.chatId, input.messageId);
+    const current = this.mediaMeta.get(key);
+    if (!current) return;
+    this.mediaMeta.set(key, {
+      ...current,
+      ...(input.url ? { filename: current.filename } : {}),
+    });
+    this.locations.set(key, { url: input.url, directPath: input.directPath });
+  }
+
+  locationOf(chatId: string, messageId: string): { url?: string; directPath?: string } | undefined {
+    return this.locations.get(mediaKey(chatId, messageId));
   }
 
   holdInboundStreams(): void {

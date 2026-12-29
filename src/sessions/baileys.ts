@@ -37,6 +37,7 @@ import { readContactSnapshot } from "./baileys-contacts.js";
 import { inspectInboundMedia, unwrapText } from "./inbound-media-inspect.js";
 import { InboundMediaStore } from "./inbound-media-store.js";
 import {
+  cloneMappedMediaMessage,
   downloadMappedMediaStream,
   metadataFromInspection,
   type InboundMediaMetadata,
@@ -1389,6 +1390,8 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.inboundMedia = {
       readMetadata: (input) => this.readInboundMetadata(input),
       downloadStream: (input) => this.streamInboundMedia(input),
+      reupload: (input) => this.reuploadInboundMedia(input),
+      persistLocation: (input) => this.persistInboundLocation(input),
     };
   }
 
@@ -1687,6 +1690,68 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     const stored = await this.mediaStore.read(input.chatId, input.messageId);
     if (!stored) return undefined;
     return metadataFromInspection(stored.proto as AdapterMessage);
+  }
+
+  private async persistInboundLocation(input: {
+    chatId: string;
+    messageId: string;
+    url?: string;
+    directPath?: string;
+  }): Promise<void> {
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    if (!stored) return;
+    this.mediaStore.mergeLocation(input.chatId, input.messageId, {
+      url: input.url,
+      directPath: input.directPath,
+    });
+    await this.mediaStore.flush();
+  }
+
+  private async reuploadInboundMedia(input: DownloadMediaInput): Promise<InboundMediaMetadata> {
+    this.requireConnected();
+    const stored = await this.mediaStore.read(input.chatId, input.messageId);
+    const raw = stored?.proto as AdapterMessage | undefined;
+    if (!raw) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const mapped = mapBaileysMessage(raw, this.accountJids());
+    const kind = mapped?.media?.kind;
+    if (!kind) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const socket = this.requireSocket();
+    if (typeof socket.updateMediaMessage !== "function") {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    const cloned = cloneMappedMediaMessage(raw, kind);
+    const updated = await socket.updateMediaMessage(cloned as AdapterMessage);
+    const inspection = inspectInboundMedia(updated);
+    const content = inspection.content;
+    const keyName =
+      kind === "image"
+        ? "imageMessage"
+        : kind === "audio"
+          ? "audioMessage"
+          : kind === "video"
+            ? "videoMessage"
+            : kind === "sticker"
+              ? "stickerMessage"
+              : "documentMessage";
+    const media =
+      content && typeof content[keyName] === "object"
+        ? (content[keyName] as Record<string, unknown>)
+        : undefined;
+    await this.persistInboundLocation({
+      chatId: input.chatId,
+      messageId: input.messageId,
+      url: typeof media?.url === "string" ? media.url : undefined,
+      directPath: typeof media?.directPath === "string" ? media.directPath : undefined,
+    });
+    const metadata = await this.readInboundMetadata(input);
+    if (!metadata) {
+      throw new TransportError("media_unavailable", "Media is not available for that message");
+    }
+    return metadata;
   }
 
   private async streamInboundMedia(input: DownloadMediaInput): Promise<Readable> {

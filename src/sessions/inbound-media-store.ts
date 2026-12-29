@@ -65,6 +65,37 @@ export class InboundMediaStore {
     return this.memory.get(cacheKey(chatId, messageId));
   }
 
+  mergeLocation(
+    chatId: string,
+    messageId: string,
+    location: { url?: string; directPath?: string },
+  ): void {
+    const current = this.peek(chatId, messageId);
+    if (!current || !isRecord(current.proto)) return;
+    const proto = structuredClone(current.proto) as {
+      message?: Record<string, unknown>;
+      key?: unknown;
+    };
+    const inspection = inspectInboundMedia(proto as InspectableMessage);
+    if (!inspection.kind || !inspection.content) return;
+    const keyName =
+      inspection.kind === "image"
+        ? "imageMessage"
+        : inspection.kind === "audio"
+          ? "audioMessage"
+          : inspection.kind === "video"
+            ? "videoMessage"
+            : inspection.kind === "sticker"
+              ? "stickerMessage"
+              : "documentMessage";
+    const media = inspection.content[keyName];
+    if (!isRecord(media)) return;
+    if (location.url) media.url = location.url;
+    if (location.directPath) media.directPath = location.directPath;
+    inspection.content[keyName] = media;
+    this.remember(chatId, messageId, proto, { viewOnce: current.viewOnce || inspection.viewOnce });
+  }
+
   remember(chatId: string, messageId: string, proto: unknown, flags: { viewOnce: boolean }): void {
     const key = cacheKey(chatId, messageId);
     const previous = this.memory.get(key);
