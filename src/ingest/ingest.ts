@@ -35,7 +35,10 @@ export function ingestMessage(
     held: false,
     delivered: false,
   };
-  if (inbound.sender) record.sender = inbound.sender;
+  if (inbound.sender) {
+    record.sender = { ...inbound.sender };
+    if (!inbound.media) delete record.sender.alternateId;
+  }
   if (inbound.text !== undefined) record.text = inbound.text;
   if (inbound.quoted) record.quoted = inbound.quoted;
   if (inbound.mentions) record.mentions = [...inbound.mentions];

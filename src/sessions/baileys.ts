@@ -14,6 +14,7 @@
  * as latest.
  */
 
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import makeWASocket, {
@@ -32,6 +33,7 @@ import makeWASocket, {
   type GroupMetadata,
   type WAMessage,
 } from "baileys";
+import { readContactSnapshot } from "./baileys-contacts.js";
 import {
   TransportError,
   assertDownloadMedia,
@@ -50,10 +52,13 @@ import {
   type InboundMedia,
   type InboundMessage,
   type InboundReaction,
+  type ContactUpsert,
+  type LidMappingRead,
   type MarkReadInput,
   type MediaKind,
   type MessageParticipant,
   type OutboundMessage,
+  type SavedContactSnapshot,
   isPathMedia,
   type PresenceUpdate,
   type QuotedMessage,
@@ -242,6 +247,14 @@ export interface AdapterSocket {
   onStanza?(listener: (id: string) => void): void;
   /** Any `xml send` trace. The xml is not included. */
   onHookTrace?(listener: () => void): void;
+  /** Read-only IQ. Used for the separate contact snapshot. Test sockets may omit it. */
+  query?(node: BinaryNode): Promise<BinaryNode>;
+  /** Read-only app-state sync key lookup. Must not write the key store. */
+  getAppStateSyncKey?(keyId: string): Promise<{ keyData?: Uint8Array | null } | null | undefined>;
+  /** Read-only stored app-state version. Used only to judge an empty collection. */
+  getAppStateSyncVersion?(name: string): Promise<number | undefined>;
+  /** Address-book upserts. Test sockets may omit this. */
+  onContactsUpsert?(listener: (contacts: readonly ContactUpsert[]) => void): void;
   /** Server ack, including one with `error`. */
   onAck?(listener: (ack: { id: string; error?: string }) => void): void;
   /** Receipt at SERVER_ACK or above. `kind` is delivery, read, server_ack, or participant. */
@@ -324,6 +337,10 @@ function defaultReconnectDelay(attempt: number): number {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isMissingFile(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
 function asNumber(value: unknown): number | undefined {
@@ -574,6 +591,12 @@ export function mapBaileysMessage(
       if (phone) sender.phone = phone;
       if (typeof raw.pushName === "string" && raw.pushName.trim() !== "")
         sender.name = raw.pushName.trim();
+      if (media) {
+        const alternate = chatId.endsWith("@g.us")
+          ? raw.key?.participantAlt?.trim()
+          : raw.key?.remoteJidAlt?.trim();
+        if (alternate) sender.alternateId = alternate;
+      }
     }
   }
 
@@ -1260,6 +1283,35 @@ async function openBaileysSocket(
       const result: unknown = await sock.query(livenessProbeNode());
       if (!result) throw new Error("probe was not answered");
     },
+    async query(node) {
+      const result: unknown = await sock.query(node);
+      if (!result || typeof result !== "object") {
+        throw new Error("contact query was not answered");
+      }
+      return result as BinaryNode;
+    },
+    async getAppStateSyncKey(keyId) {
+      const stored = await auth.keys.get("app-state-sync-key", [keyId]);
+      return stored[keyId];
+    },
+    async getAppStateSyncVersion(name) {
+      const stored = await auth.keys.get("app-state-sync-version", [name]);
+      const state = stored[name] as { version?: number } | undefined;
+      return typeof state?.version === "number" ? state.version : undefined;
+    },
+    onContactsUpsert(listener) {
+      sock.ev.on("contacts.upsert", (contacts) => {
+        listener(
+          contacts.map((contact) => {
+            const item: ContactUpsert = { id: contact.id };
+            if (typeof contact.name === "string") item.name = contact.name;
+            if (typeof contact.lid === "string") item.lid = contact.lid;
+            if (typeof contact.phoneNumber === "string") item.phoneNumber = contact.phoneNumber;
+            return item;
+          }),
+        );
+      });
+    },
   };
 }
 
@@ -1331,6 +1383,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   /** The attached socket installed a stanza hook. */
   private hookActive = false;
   private readonly accountListeners = new Set<(notice: AccountNotice) => void>();
+  private readonly contactUpsertListeners = new Set<(contacts: readonly ContactUpsert[]) => void>();
 
   constructor(private readonly options: BaileysClientOptions) {
     this.qr = new QrWindow(options.qrPngPath, options.qrWindowMs ?? QR_WINDOW_MS, (notice) => {
@@ -1486,6 +1539,49 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Read-only full contact snapshot through the current socket.
+   * Does not write app-state versions, enable history sync, or relink.
+   */
+  async readContactSnapshot(): Promise<readonly SavedContactSnapshot[]> {
+    const socket = this.socket;
+    if (!socket?.query || !socket.getAppStateSyncKey) {
+      throw new TransportError("not_connected", "WhatsApp client cannot read contacts");
+    }
+    const snapshot = await readContactSnapshot({
+      query: (node) => socket.query!(node),
+      getAppStateSyncKey: (keyId) => socket.getAppStateSyncKey!(keyId),
+      ...(socket.getAppStateSyncVersion
+        ? { getStoredVersion: (name) => socket.getAppStateSyncVersion!(name) }
+        : {}),
+    });
+    return snapshot.contacts;
+  }
+
+  /**
+   * Read one local lid-mapping file. Missing is distinct from a read or parse error.
+   * Only numeric identifiers and `<lid>_reverse` keys are accepted.
+   */
+  readLidMapping(id: string): LidMappingRead {
+    if (!/^\d+(_reverse)?$/.test(id)) return { status: "error" };
+    try {
+      const raw = readFileSync(join(this.options.authDir, `lid-mapping-${id}.json`), "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== "string" || !/^\d+$/.test(parsed)) return { status: "error" };
+      return { status: "ok", value: parsed };
+    } catch (error) {
+      if (isMissingFile(error)) return { status: "missing" };
+      return { status: "error" };
+    }
+  }
+
+  onContactsUpsert(listener: (contacts: readonly ContactUpsert[]) => void): Unsubscribe {
+    this.contactUpsertListeners.add(listener);
+    return () => {
+      this.contactUpsertListeners.delete(listener);
+    };
   }
 
   async probe(): Promise<void> {
@@ -1836,6 +1932,10 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
       // Relink removes the auth directory. A save already in flight must not
       // surface as an unhandled rejection when the files are gone.
       this.noteCredsSave(auth.saveCreds());
+    });
+    socket.onContactsUpsert?.((contacts) => {
+      if (this.socket !== socket) return;
+      for (const listener of [...this.contactUpsertListeners]) listener(contacts);
     });
   }
 

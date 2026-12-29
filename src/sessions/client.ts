@@ -77,7 +77,33 @@ export interface MessageParticipant {
   phone?: string;
   /** Display name when the transport knows it. */
   name?: string;
+  /**
+   * Sender-specific alternate identifier from the transport key.
+   * Internal only: webhooks and history must not expose it.
+   */
+  alternateId?: string;
 }
+
+/** One saved-contact row from a read-only address-book snapshot. Names are omitted. */
+export interface SavedContactSnapshot {
+  id: string;
+  identifiers: string[];
+  saved: boolean;
+  lidJid?: string;
+  pnJid?: string;
+}
+
+/** Contact event used only to invalidate a saved name, never as proof of saving. */
+export interface ContactUpsert {
+  id: string;
+  name?: string;
+  lid?: string;
+  phoneNumber?: string;
+}
+
+/** Result of a local lid-mapping file read. */
+export type LidMappingRead =
+  { status: "missing" } | { status: "ok"; value: string } | { status: "error" };
 
 /**
  * Inbound item as the transport sees it.
@@ -408,6 +434,21 @@ export interface WhatsAppClient {
    * reason to query the network; callers keep the phone-number JID.
    */
   lidForPn?(pnJid: string): string | undefined | Promise<string | undefined>;
+
+  /**
+   * Read-only full address-book snapshot. Does not change stored sync versions.
+   * Absent when this client cannot read contacts.
+   */
+  readContactSnapshot?(): Promise<readonly SavedContactSnapshot[]>;
+
+  /**
+   * Local `lid-mapping` lookup. Distinguishes a missing entry from a read error.
+   * Must not perform a network lookup.
+   */
+  readLidMapping?(id: string): LidMappingRead;
+
+  /** Contact upsert events. A missing or empty name is not proof of a saved contact. */
+  onContactsUpsert?(listener: (contacts: readonly ContactUpsert[]) => void): Unsubscribe;
 
   /**
    * Account presence, or a typing / recording indicator in one chat.

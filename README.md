@@ -21,6 +21,12 @@ Do not run a live link from CI. Deployment-specific notes live in a separate pri
 
 Every socket open, including a reconnect, looks up the current WhatsApp Web revision and passes that version to Baileys. The lookup is aborted after 5 seconds. If it does not report a current revision, the bridge uses `2.3000.1056658690` instead of the revision shipped with Baileys, which WhatsApp rejects. Set `account.wa_version` to `[major, minor, revision]` to force a version and skip the lookup. Restart the process to pick up a change. The linked session stays.
 
+## Saved contacts
+
+The bridge keeps a private per-account list of WhatsApp address-book identifiers. It does not store contact names. After each connection it reads a full app-state snapshot without changing Baileys sync versions or enabling history sync, then refreshes every 15 minutes and after contact events.
+
+Webhook media objects include `sender_known`. The value is true only when the actual sender matches a contact saved with a non-empty `fullName` or `firstName`. Display names, push names, verified names, usernames, group membership, the chat directory, and chat aliases never make a sender known. Phone and LID identifiers match only through synchronized contact pairs or stored `lid-mapping` entries. Any uncertainty, a missing sync, a failed refresh, or a lookup error produces `sender_known: false`. Message delivery continues if contact sync fails.
+
 ## Health
 
 `GET /health` needs no token. Along with the status fields, it reports `socket_connected_at`, `last_frame_at`, `socket_fresh`, `frames_since_connect`, `upserts_since_connect` (`notify` and `append`), and `last_probe_ok_at`. `socket_fresh` is true when the newest frame is within 15 seconds. A send on a stale socket runs one ping probe immediately, and the answer counts as a frame. `outbox_pending` includes a row that is waiting to retry. The counts belong to the current socket and reset when the next one opens. A quiet period does not by itself change `liveness`. An answered liveness probe logs `liveness_probe_ok`. A socket close logs `socket_summary` with that socket's lifetime, frame count, upsert counts, and close code.

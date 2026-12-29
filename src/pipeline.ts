@@ -6,7 +6,7 @@ import { ingestMessage } from "./ingest/ingest.js";
 import { routeMessage } from "./router/router.js";
 import type { WhatsAppClient, InboundMessage } from "./sessions/client.js";
 import type { HebcalCalendar } from "./shabbat/hebcal.js";
-import { BridgeDb } from "./storage/db.js";
+import { BridgeDb, type StoredMessage } from "./storage/db.js";
 import { WebhookDispatcher } from "./webhook/dispatcher.js";
 import {
   buildDigestPayload,
@@ -37,6 +37,7 @@ export class InboundPipeline {
       calendar: HebcalCalendar;
       client: WhatsAppClient;
       account?: string;
+      senderKnown?: (message: StoredMessage) => boolean;
     },
   ) {
     this.debouncer = new Debouncer(
@@ -182,6 +183,7 @@ export class InboundPipeline {
       batchId,
       quiet,
       replyHintTemplate: this.options.config.webhook?.reply_hint,
+      senderKnown: this.options.senderKnown,
     };
     const built = kind === "messages" ? buildMessagesPayload(input) : buildDigestPayload(input);
     this.options.db.setBatch(account, built.includedIds, batchId);
