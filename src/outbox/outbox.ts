@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Clock } from "../clock.js";
 import type { AppConfig } from "../config/load.js";
 import { ingestMessage } from "../ingest/ingest.js";
-import { inspectOutboundMedia } from "../media/outbound.js";
+import { inspectOutboundMedia, removeStagedFileSync } from "../media/outbound.js";
 import type {
   InboundMessage,
   MediaKind,
@@ -285,6 +285,7 @@ export class Outbox {
     if (row.status === "sent" || row.status === "sending" || row.status === "cancelled")
       return false;
     this.options.db.updateOutbox(id, { status: "cancelled" });
+    this.cleanupStaged(id);
     return true;
   }
 
@@ -583,6 +584,7 @@ export class Outbox {
       error: reason,
     });
     this.logSend("outbox_failed", current, reason);
+    this.cleanupStaged(row.id);
     this.options.onFailed?.({ id: row.id, chatId: row.chatId });
   }
 
@@ -824,6 +826,7 @@ export class Outbox {
     this.options.db.updateOutbox(row.id, { status: "sent", attempts: 0, error: undefined });
     this.sendResolved.add(row.id);
     this.logSend("outbox_sent", current);
+    this.cleanupStaged(row.id);
     this.retryFrameAfter.delete(row.id);
   }
 
@@ -960,6 +963,7 @@ export class Outbox {
     }
     this.options.db.updateOutbox(row.id, { status: "failed", error: reason });
     this.logSend("outbox_failed", current, reason);
+    this.cleanupStaged(row.id);
     this.options.onFailed?.({ id: row.id, chatId: row.chatId });
   }
 
@@ -1001,7 +1005,23 @@ export class Outbox {
     this.options.db.updateOutbox(row.id, { status: "sent", attempts: 0, error: undefined });
     this.sendResolved.add(row.id);
     this.logSend("outbox_confirmed", current);
+    this.cleanupStaged(row.id);
     this.retryFrameAfter.delete(row.id);
+  }
+
+  /** Delete the server-derived staged file after a terminal status is stored. */
+  private cleanupStaged(id: string): void {
+    const dataDir = this.options.dataDir;
+    if (!dataDir) return;
+    try {
+      removeStagedFileSync(dataDir, id);
+    } catch {
+      this.options.logger?.warn?.({
+        event: "outbox_media_cleanup_failed",
+        id,
+        reason: "cleanup failed",
+      });
+    }
   }
 
   private rowByWaId(waId: string): OutboxRow | undefined {

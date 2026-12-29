@@ -1,4 +1,5 @@
 import { constants } from "node:fs";
+import { rmSync } from "node:fs";
 import { lstat, open, realpath, rename, rm, statfs, type FileHandle } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import type { OutboxMediaMeta } from "../storage/db.js";
@@ -342,6 +343,12 @@ export async function inspectOutboundMedia(
 export async function removeStagedFile(dataDir: string, id: string): Promise<void> {
   await rm(outboundFilePath(dataDir, id), { force: true });
   await rm(join(outboundDir(dataDir), `${id}.part`), { force: true });
+}
+
+/** Delete only the server-derived staged path. Never follow a stored legacy media_path. */
+export function removeStagedFileSync(dataDir: string, id: string): void {
+  rmSync(outboundFilePath(dataDir, id), { force: true });
+  rmSync(join(outboundDir(dataDir), `${id}.part`), { force: true });
 }
 
 async function writeAll(handle: FileHandle, chunk: Uint8Array): Promise<void> {

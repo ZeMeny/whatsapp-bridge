@@ -1,4 +1,4 @@
-import { mkdir, symlink, writeFile, readFile, unlink } from "node:fs/promises";
+import { lstat, mkdir, symlink, writeFile, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Bridge } from "../../src/bridge.js";
@@ -8,6 +8,7 @@ import { isPathMedia } from "../../src/sessions/client.js";
 import {
   cleanupDirs,
   fetchFeed,
+  fridayClock,
   mondayClock,
   novemberFeed,
   settle,
@@ -257,4 +258,145 @@ describe("outbox media sending", () => {
     await echoBridge.bridge.close();
     await bridge.close();
   });
+
+  it("AC17 keeps staged files across rate limits retries and restarts", async () => {
+    const limited = await start();
+    const first = await upload(limited.bridge, pdfBytes());
+    await sendNow(limited.clock);
+    const second = await upload(limited.bridge, pdfBytes());
+    expect(await exists(join(limited.dir, "media", "outbound", first.id))).toBe(false);
+    expect(await exists(join(limited.dir, "media", "outbound", second.id))).toBe(true);
+    limited.clock.advance(5_000);
+    await settle();
+    expect(limited.client.sent.length).toBe(2);
+    await limited.bridge.close();
+
+    const retrying = await start();
+    retrying.client.failSend(() => new Error("temporary"));
+    const retryUpload = await upload(retrying.bridge, pdfBytes());
+    await sendNow(retrying.clock);
+    expect(retrying.bridge.listOutbox()[0]?.status).toBe("retrying");
+    expect(await exists(join(retrying.dir, "media", "outbound", retryUpload.id))).toBe(true);
+    retrying.client.failSend(() => undefined);
+    retrying.clock.advance(1_000);
+    await settle();
+    retrying.client.emitFrame();
+    await settle();
+    await retrying.bridge.close();
+
+    const held = await startHeld();
+    const heldUpload = await upload(held.bridge, pdfBytes());
+    expect(held.bridge.listOutbox()[0]?.status).toBe("held_shabbat");
+    await held.bridge.close();
+    expect(await exists(join(held.dir, "media", "outbound", heldUpload.id))).toBe(true);
+    const restarted = await restart(held.dir, fridayClock());
+    expect(await exists(join(held.dir, "media", "outbound", heldUpload.id))).toBe(true);
+    await restarted.bridge.close();
+  });
+
+  it("AC17 deletes the staged file on sent and does not keep it for unconfirmed", async () => {
+    const { bridge, client, clock, dir } = await start();
+    const uploaded = await upload(bridge, pdfBytes());
+    await sendNow(clock);
+    const staged = join(dir, "media", "outbound", uploaded.id);
+    expect(await exists(staged)).toBe(false);
+    const waId = client.sent[0]?.messageId ?? "";
+    client.emitStatusError(waId);
+    client.ackError(waId, 479);
+    await settle();
+    expect(bridge.listOutbox()[0]?.status).toBe("unconfirmed");
+    expect(await exists(staged)).toBe(false);
+    await bridge.close();
+    const again = await restart(dir, mondayClock());
+    expect(await exists(staged)).toBe(false);
+    await again.bridge.close();
+  });
+
+  it("AC18 deletes staged files on sent failed and cancelled", async () => {
+    const sent = await start();
+    const sentUpload = await upload(sent.bridge, pdfBytes());
+    await sendNow(sent.clock);
+    expect(await exists(join(sent.dir, "media", "outbound", sentUpload.id))).toBe(false);
+    await sent.bridge.close();
+
+    const cancelled = await startHeld();
+    const cancelUpload = await upload(cancelled.bridge, pdfBytes());
+    const cancelPath = join(cancelled.dir, "media", "outbound", cancelUpload.id);
+    expect(await exists(cancelPath)).toBe(true);
+    const deleted = await fetch(`${cancelled.bridge.baseUrl()}/v1/outbox/${cancelUpload.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    expect(deleted.status).toBe(200);
+    expect(await exists(cancelPath)).toBe(false);
+    await cancelled.bridge.close();
+
+    const failed = await start();
+    const failUpload = await upload(failed.bridge, pdfBytes());
+    await sendNow(failed.clock);
+    const waId = failed.client.sent[0]?.messageId ?? "";
+    failed.client.ackError(waId, 463);
+    await settle();
+    expect(failed.bridge.listOutbox()[0]?.status).toBe("failed");
+    expect(await exists(join(failed.dir, "media", "outbound", failUpload.id))).toBe(false);
+    await failed.bridge.close();
+
+    const interrupted = await start({ hold: true });
+    const heldSend = await upload(interrupted.bridge, pdfBytes());
+    await sendNow(interrupted.clock);
+    expect(interrupted.bridge.listOutbox()[0]?.status).toBe("sending");
+    const interruptedPath = join(interrupted.dir, "media", "outbound", heldSend.id);
+    expect(await exists(interruptedPath)).toBe(true);
+    await interrupted.bridge.close();
+    const recovered = await restart(interrupted.dir, mondayClock());
+    expect(recovered.bridge.listOutbox()[0]?.status).toBe("failed");
+    expect(await exists(interruptedPath)).toBe(false);
+    await recovered.bridge.close();
+  });
 });
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function startHeld(): Promise<{
+  bridge: Bridge;
+  client: FakeWhatsAppClient;
+  clock: ManualClock;
+  dir: string;
+}> {
+  const dir = await tempDir();
+  await writeBridgeFiles(dir, { shabbat: true });
+  const clock = fridayClock();
+  const client = new FakeWhatsAppClient();
+  const bridge = await Bridge.start({
+    dataDir: dir,
+    client,
+    clock,
+    fetchImpl: fetchFeed(novemberFeed()),
+    postImpl: async () => ({ status: 200 }),
+    logger: { info() {} },
+  });
+  return { bridge, client, clock, dir };
+}
+
+async function restart(
+  dir: string,
+  clock: ManualClock,
+): Promise<{ bridge: Bridge; client: FakeWhatsAppClient }> {
+  const client = new FakeWhatsAppClient();
+  const bridge = await Bridge.start({
+    dataDir: dir,
+    client,
+    clock,
+    fetchImpl: fetchFeed(novemberFeed()),
+    postImpl: async () => ({ status: 200 }),
+    logger: { info() {} },
+  });
+  return { bridge, client };
+}
