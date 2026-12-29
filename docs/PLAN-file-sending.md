@@ -1,6 +1,6 @@
 # PLAN: Outbound file sending
 
-Spec: [SPEC-file-sending.md](SPEC-file-sending.md) | Branch: `cursor/outbound-file-sending-b89d` | Status: in progress
+Spec: [SPEC-file-sending.md](SPEC-file-sending.md) | Branch: `cursor/outbound-file-sending-b89d` | Status: implemented, awaiting review
 
 Gate A approved by the repository owner on 2026-12-29. Gate B go-ahead recorded on 2026-12-29. Baseline: `be20500` (Baileys 7.0.0-rc14). The implementation branch uses the cloud-agent naming required for this session; the plan originally named `feat/outbound-file-sending`.
 
@@ -54,7 +54,7 @@ For every behavior step, write the named tests first, run them, and confirm they
 
 - [x] 12. **Documentation.** Document the endpoint, both URL forms, parameters, responses, detection, limits, cleanup, and the removal of `media_path` in `README.md`. Update the API and CLI sections of `docs/SPEC.md` to point to the new behavior. Add the new config keys to `config.example.yaml`. Verify: AC28 checks pass.
 
-- [ ] 13. **Full verification and PR.** Run `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build`. Mark completed steps in the plan. Open exactly one PR to `main`, noting why `file-type` became a direct dependency and that `media_path` is a breaking change. CI (`.github/workflows/ci.yml`) runs lint, typecheck, and tests on pull requests; no workflow change is needed.
+- [x] 13. **Full verification and PR.** Run `npm ci`, `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build`. Mark completed steps in the plan. Open exactly one PR to `main`, noting why `file-type` became a direct dependency and that `media_path` is a breaking change. CI (`.github/workflows/ci.yml`) runs lint, typecheck, and tests on pull requests; no workflow change is needed.
 
 - [ ] 14. **Independent review and merge.** An independent reviewer in a separate session reviews the PR against the SPEC and this plan after CI runs. Address findings with new commits and rerun checks. After review and green CI, write the short summary for the owner. Only the repository owner merges this PR.
 
