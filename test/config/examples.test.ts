@@ -22,4 +22,15 @@ describe("committed examples", () => {
     expect(secrets.webhooks.assistant?.url).toBe("https://example.invalid/webhook/assistant");
     expect(secrets.api_tokens.assistant).toBe("replace-me");
   });
+
+  it("AC28 documents file sending in README and example config", () => {
+    const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+    const example = readFileSync(new URL("../../config.example.yaml", import.meta.url), "utf8");
+    expect(readme).toContain("/v1/send-file");
+    expect(readme).toContain("wab send --chat");
+    expect(readme).toContain("--file");
+    expect(readme).toContain("media_path");
+    expect(example).toContain("max_outbound_bytes");
+    expect(example).toContain("media_send_timeout_ms");
+  });
 });

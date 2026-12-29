@@ -19,6 +19,7 @@
  * {@link setLidMapping} is the stored PN-to-LID mapping returned by {@link lidForPn}.
  */
 
+import { statSync } from "node:fs";
 import {
   TransportError,
   assertDownloadMedia,
@@ -26,6 +27,7 @@ import {
   assertInboundMessage,
   assertMarkRead,
   assertOutboundMessage,
+  isPathMedia,
   assertPresenceUpdate,
   type ConnectionState,
   type ConnectionUpdate,
@@ -153,6 +155,17 @@ export class FakeWhatsAppClient implements WhatsAppClient {
   async send(message: OutboundMessage): Promise<SendResult> {
     assertOutboundMessage(message);
     this.requireConnected();
+    if (message.media && isPathMedia(message.media)) {
+      try {
+        const info = statSync(message.media.path);
+        if (!info.isFile() || info.size <= 0) {
+          throw new TransportError("media_unavailable", "Outbound media file is missing");
+        }
+      } catch (error) {
+        if (error instanceof TransportError) throw error;
+        throw new TransportError("media_unavailable", "Outbound media file is missing");
+      }
+    }
     const fault = this.sendFault?.(message);
     if (fault !== undefined) throw thrown(fault);
     this.calls.push(copy(message));

@@ -5,6 +5,7 @@ import {
   type ServerResponse,
 } from "node:http";
 import type { Bridge } from "../bridge.js";
+import { handleSendFile } from "./send-file.js";
 
 export function createApiServer(bridge: Bridge): ReturnType<typeof createHttpServer> {
   return createHttpServer((req, res) => {
@@ -62,8 +63,16 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
       });
       return;
     }
+    if (req.method === "POST" && rest[0] === "send-file") {
+      await handleSendFile(bridge, req, res, url);
+      return;
+    }
     if (req.method === "POST" && rest[0] === "send") {
       const body = await readJson(req);
+      if (Object.prototype.hasOwnProperty.call(body, "media_path")) {
+        send(res, 400, { error: "media_path not supported; use /v1/send-file" });
+        return;
+      }
       const chat = stringField(body, "chat");
       if (!chat) {
         send(res, 400, { error: "missing chat" });
@@ -79,7 +88,6 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
         text: stringField(body, "text"),
         replyTo: stringField(body, "reply_to"),
         mentions: stringList(body, "mentions"),
-        mediaPath: stringField(body, "media_path"),
         noHold: body.no_hold === true,
       });
       if ("rejected" in result) {
@@ -173,6 +181,7 @@ const ROUTE_HEADS = new Set([
   "chats",
   "messages",
   "send",
+  "send-file",
   "outbox",
   "read",
   "media",

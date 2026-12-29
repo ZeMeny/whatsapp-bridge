@@ -31,6 +31,22 @@ Statuses are `queued`, `held_shabbat`, `sending`, `retrying`, `sent`, `unconfirm
 
 `unconfirmed` means the send already resolved and a 479 (`smax-invalid`) ack arrived afterwards. The bridge does not retry that row and does not send `outbox.failed`. It sends `outbox.unconfirmed` to the default webhook, with `type`, `account`, `id`, and `chat_id`. A later delivery receipt, read receipt, participant receipt, or server echo marks the row `sent`. A clean server ack does not.
 
+## File sending
+
+`POST /v1/send-file` and the compatibility alias `POST /v1/<account>/send-file` accept one raw file body (`Content-Type: application/octet-stream`). Metadata is in the query string: required `chat`, optional `caption`, `filename`, `as` (`document`, `image`, `video`, or `audio`), `mime`, `reply_to`, repeatable `mention`, and `no_hold=true`. The same Bearer token as the other `/v1` routes is required.
+
+A successful upload returns `202` with `{id, status, media}`. The bridge stages the bytes under `<data_dir>/media/outbound/<id>` (directory mode 0700, file mode 0600), detects kind and MIME from an explicit `mime`, then magic bytes, then the filename extension, and enqueues the row. JPEG and PNG default to `image`, MP4 and 3GPP to `video`, `audio/*` to `audio`, and everything else, including WebP and GIF, to `document`. `as` overrides that mapping.
+
+`POST /v1/send` with a `media_path` field returns `400` `{error: "media_path not supported; use /v1/send-file"}`. Text sends are unchanged. The per-file limit is `media.max_outbound_bytes` (default 50 MB). There is no total disk cap for pending staged files in v1. A body over the limit returns `413`. An empty body returns `400`. A staging write failure returns `507`.
+
+The staged file stays while the row is `queued`, `held_shabbat`, `sending`, or `retrying`. It is deleted when the row reaches `sent`, `failed`, or `cancelled`. An `unconfirmed` row is never re-sent, so its staged file is already gone. Startup and the daily retention run delete orphan staging files and leftover `.part` files. Age-based retention does not delete files in `media/outbound/`. Media rows use `outbox.media_send_timeout_ms` (default 120000).
+
+```
+wab send --chat CHAT --file PATH [--text CAPTION | --caption CAPTION] [--as document|image|video|audio] [--filename NAME] [--mime TYPE] [--reply-to ID] [--mention JID] [--no-hold]
+```
+
+`wab` checks the local file before any request, streams it to `/v1/send-file`, and uses `WAB_UPLOAD_TIMEOUT_MS` (default 300000). After a timeout, check `wab outbox` before retrying.
+
 `outbox.failed` is the other outbox webhook, also on the default route, for a send that failed.
 
 ## Verify

@@ -76,6 +76,7 @@ export class BridgeDb {
     this.ensureColumn("outbox", "stanza_state", "TEXT");
     this.ensureColumn("outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("outbox", "retry_deadline", "TEXT");
+    this.ensureColumn("outbox", "media_json", "TEXT");
   }
 
   static async open(dataDir: string): Promise<BridgeDb> {
@@ -263,6 +264,22 @@ export class BridgeDb {
     return row.ts;
   }
 
+  /** Fill media metadata on a fromMe row that an earlier echo stored without it. */
+  setMessageMedia(
+    account: string,
+    chatId: string,
+    id: string,
+    media: NonNullable<StoredMessage["media"]>,
+  ): void {
+    const current = this.getMessage(account, chatId, id);
+    if (!current) return;
+    this.db
+      .prepare(
+        "UPDATE messages SET media_json = ? WHERE account = ? AND chat_id = ? AND msg_id = ?",
+      )
+      .run(JSON.stringify(media), account, chatId, id);
+  }
+
   setMediaPath(account: string, chatId: string, id: string, path: string): void {
     const current = this.getMessage(account, chatId, id);
     if (!current?.media) return;
@@ -297,8 +314,8 @@ export class BridgeDb {
     this.db
       .prepare(
         `INSERT INTO outbox (
-          id, account, chat_id, text, reply_to, mentions_json, media_path, status, created_at, not_before, sent_at, error, attempts
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, account, chat_id, text, reply_to, mentions_json, media_path, media_json, status, created_at, not_before, sent_at, error, attempts
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         row.id,
@@ -308,6 +325,7 @@ export class BridgeDb {
         row.replyTo ?? null,
         json(row.mentions),
         row.mediaPath ?? null,
+        json(row.mediaJson),
         row.status,
         row.createdAt,
         row.notBefore ?? null,
@@ -518,6 +536,13 @@ export type OutboxStatus =
 /** `clear` means no message stanza was written. `handed` means one may have been. */
 export type StanzaState = "clear" | "handed";
 
+export interface OutboxMediaMeta {
+  kind: string;
+  mimetype: string;
+  size: number;
+  filename?: string;
+}
+
 export interface OutboxRow {
   id: string;
   account: string;
@@ -526,6 +551,8 @@ export interface OutboxRow {
   replyTo?: string;
   mentions?: readonly string[];
   mediaPath?: string;
+  /** Outbound file metadata. Absent on text rows and on rows stored before this column. */
+  mediaJson?: OutboxMediaMeta;
   status: OutboxStatus;
   createdAt: string;
   notBefore?: string;
@@ -551,6 +578,7 @@ interface OutboxSql {
   reply_to: string | null;
   mentions_json: string | null;
   media_path: string | null;
+  media_json: string | null;
   status: string;
   created_at: string;
   not_before: string | null;
@@ -614,6 +642,8 @@ function mapOutbox(row: OutboxSql): OutboxRow {
   const mentions = parseJson<string[]>(row.mentions_json);
   if (mentions) item.mentions = mentions;
   if (row.media_path !== null) item.mediaPath = row.media_path;
+  const mediaJson = parseJson<OutboxMediaMeta>(row.media_json);
+  if (mediaJson) item.mediaJson = mediaJson;
   if (row.not_before !== null) item.notBefore = row.not_before;
   if (row.sent_at !== null) item.sentAt = row.sent_at;
   if (row.error !== null) item.error = row.error;

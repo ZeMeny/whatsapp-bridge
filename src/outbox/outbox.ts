@@ -1,9 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { extname } from "node:path";
 import type { Clock } from "../clock.js";
 import type { AppConfig } from "../config/load.js";
 import { ingestMessage } from "../ingest/ingest.js";
+import { inspectOutboundMedia, removeStagedFileSync } from "../media/outbound.js";
 import type {
   InboundMessage,
   MediaKind,
@@ -19,19 +18,15 @@ import {
 } from "../sessions/failure-reason.js";
 import { mintWaMessageId } from "../sessions/baileys.js";
 import type { HebcalCalendar } from "../shabbat/hebcal.js";
-import { BridgeDb, type OutboxRow, type OutboxStatus, type StoredMessage } from "../storage/db.js";
+import {
+  BridgeDb,
+  type OutboxMediaMeta,
+  type OutboxRow,
+  type OutboxStatus,
+  type StoredMessage,
+} from "../storage/db.js";
 
 export type EnqueueResult = { rejected: "shabbat" } | { id: string; status: OutboxStatus };
-
-const MIME: Record<string, { kind: MediaKind; mimetype: string }> = {
-  ".jpg": { kind: "image", mimetype: "image/jpeg" },
-  ".jpeg": { kind: "image", mimetype: "image/jpeg" },
-  ".png": { kind: "image", mimetype: "image/png" },
-  ".webp": { kind: "sticker", mimetype: "image/webp" },
-  ".ogg": { kind: "audio", mimetype: "audio/ogg" },
-  ".mp4": { kind: "video", mimetype: "video/mp4" },
-  ".pdf": { kind: "document", mimetype: "application/pdf" },
-};
 
 /** Transient failures before sendMessage. The next try waits for reconnect. */
 const MAX_TRANSIENT_ATTEMPTS = 2;
@@ -44,6 +39,8 @@ export const RECONNECT_BACKOFF_MS = 1_000;
 export const RECONNECT_DEADLINE_MS = 60_000;
 /** Used when config omits `outbox.send_timeout_ms`. Shorter than Baileys' 60s query timeout. */
 export const DEFAULT_SEND_TIMEOUT_MS = 30_000;
+/** Used when config omits `outbox.media_send_timeout_ms`. */
+export const DEFAULT_MEDIA_SEND_TIMEOUT_MS = 120_000;
 /**
  * A `retrying` row has this long, outside the quiet window, to finish one retry.
  * A send that is still in flight this long after the send timer is `retry wait expired`.
@@ -62,6 +59,14 @@ class SendAbandoned extends Error {
   constructor() {
     super("send abandoned");
     this.name = "SendAbandoned";
+  }
+}
+
+/** A staged file failed validation. The row fails immediately and is not retried. */
+class TerminalMediaError extends Error {
+  constructor(message: "media path not allowed" | "media file missing") {
+    super(message);
+    this.name = "TerminalMediaError";
   }
 }
 
@@ -123,6 +128,8 @@ export class Outbox {
   private readonly sendServer = new Map<string, string>();
   /** Clock time of `outbox_send_start`, keyed by outbox id. */
   private readonly sendStartedAt = new Map<string, number>();
+  /** Ids minted for in-flight uploads, before the outbox row exists. */
+  private readonly reservedIds = new Set<string>();
 
   constructor(
     private readonly options: {
@@ -148,6 +155,7 @@ export class Outbox {
         info?: (obj: Record<string, unknown>) => void;
         warn?: (obj: Record<string, unknown>) => void;
       };
+      dataDir?: string;
     },
   ) {
     this.options.client.on("connection", (update) => {
@@ -214,18 +222,37 @@ export class Outbox {
     }
   }
 
+  reserveId(): string {
+    const id = this.nextId();
+    this.reservedIds.add(id);
+    return id;
+  }
+
+  releaseId(id: string): void {
+    this.reservedIds.delete(id);
+  }
+
+  reserved(): ReadonlySet<string> {
+    return this.reservedIds;
+  }
+
   enqueue(input: {
     chatId: string;
     text?: string;
     replyTo?: string;
     mentions?: readonly string[];
     mediaPath?: string;
+    mediaJson?: OutboxMediaMeta;
     noHold?: boolean;
+    id?: string;
   }): EnqueueResult {
     const quiet = this.options.calendar.stateAt(this.options.clock.now());
-    if (quiet.active && input.noHold) return { rejected: "shabbat" };
+    if (quiet.active && input.noHold) {
+      if (input.id) this.reservedIds.delete(input.id);
+      return { rejected: "shabbat" };
+    }
     const account = this.options.account ?? this.options.config.account.name;
-    const id = this.nextId();
+    const id = input.id ?? this.nextId();
     const status: OutboxStatus = quiet.active ? "held_shabbat" : "queued";
     const row: OutboxRow = {
       id,
@@ -238,7 +265,12 @@ export class Outbox {
     if (input.replyTo !== undefined) row.replyTo = input.replyTo;
     if (input.mentions !== undefined) row.mentions = input.mentions;
     if (input.mediaPath !== undefined) row.mediaPath = input.mediaPath;
-    this.options.db.insertOutbox(row);
+    if (input.mediaJson !== undefined) row.mediaJson = input.mediaJson;
+    try {
+      this.options.db.insertOutbox(row);
+    } finally {
+      this.reservedIds.delete(id);
+    }
     this.arm(
       quiet.active && quiet.endsAt
         ? Math.max(0, Date.parse(quiet.endsAt) - this.options.clock.now())
@@ -253,6 +285,7 @@ export class Outbox {
     if (row.status === "sent" || row.status === "sending" || row.status === "cancelled")
       return false;
     this.options.db.updateOutbox(id, { status: "cancelled" });
+    this.cleanupStaged(id);
     return true;
   }
 
@@ -355,6 +388,11 @@ export class Outbox {
       if (error instanceof SendDeferred) {
         this.forgetSend(started.id);
         this.deferUntilReconnect(current, error.cause);
+        return;
+      }
+      if (error instanceof TerminalMediaError) {
+        this.fail(current, error);
+        this.forgetSend(started.id);
         return;
       }
       this.classifyFailure(current);
@@ -546,10 +584,14 @@ export class Outbox {
       error: reason,
     });
     this.logSend("outbox_failed", current, reason);
+    this.cleanupStaged(row.id);
     this.options.onFailed?.({ id: row.id, chatId: row.chatId });
   }
 
-  private sendTimeoutMs(): number {
+  private sendTimeoutMs(row: OutboxRow): number {
+    if (row.mediaPath !== undefined) {
+      return this.options.config.outbox?.media_send_timeout_ms ?? DEFAULT_MEDIA_SEND_TIMEOUT_MS;
+    }
     return this.options.config.outbox?.send_timeout_ms ?? DEFAULT_SEND_TIMEOUT_MS;
   }
 
@@ -567,7 +609,7 @@ export class Outbox {
       cancelTimer = this.options.clock.setTimer(() => {
         fired = true;
         this.onSendTimeout(row.id);
-      }, this.sendTimeoutMs());
+      }, this.sendTimeoutMs(row));
     });
     return () => {
       finished = true;
@@ -784,6 +826,7 @@ export class Outbox {
     this.options.db.updateOutbox(row.id, { status: "sent", attempts: 0, error: undefined });
     this.sendResolved.add(row.id);
     this.logSend("outbox_sent", current);
+    this.cleanupStaged(row.id);
     this.retryFrameAfter.delete(row.id);
   }
 
@@ -920,6 +963,7 @@ export class Outbox {
     }
     this.options.db.updateOutbox(row.id, { status: "failed", error: reason });
     this.logSend("outbox_failed", current, reason);
+    this.cleanupStaged(row.id);
     this.options.onFailed?.({ id: row.id, chatId: row.chatId });
   }
 
@@ -961,7 +1005,23 @@ export class Outbox {
     this.options.db.updateOutbox(row.id, { status: "sent", attempts: 0, error: undefined });
     this.sendResolved.add(row.id);
     this.logSend("outbox_confirmed", current);
+    this.cleanupStaged(row.id);
     this.retryFrameAfter.delete(row.id);
+  }
+
+  /** Delete the server-derived staged file after a terminal status is stored. */
+  private cleanupStaged(id: string): void {
+    const dataDir = this.options.dataDir;
+    if (!dataDir) return;
+    try {
+      removeStagedFileSync(dataDir, id);
+    } catch {
+      this.options.logger?.warn?.({
+        event: "outbox_media_cleanup_failed",
+        id,
+        reason: "cleanup failed",
+      });
+    }
   }
 
   private rowByWaId(waId: string): OutboxRow | undefined {
@@ -1006,6 +1066,25 @@ export class Outbox {
   }
 
   /** Store the live echo. `fromMe` does not wake, and a duplicate id is ignored. */
+  private async outboundMedia(row: OutboxRow): Promise<OutboundMessage["media"]> {
+    if (row.mediaPath === undefined) return undefined;
+    const inspected = await inspectOutboundMedia(this.options.dataDir, row);
+    if (!inspected.ok) throw new TerminalMediaError(inspected.reason);
+    const kind = inspected.meta.kind;
+    if (kind !== "image" && kind !== "video" && kind !== "audio" && kind !== "document") {
+      throw new TerminalMediaError("media file missing");
+    }
+    const media: NonNullable<OutboundMessage["media"]> = {
+      kind,
+      mimetype: inspected.meta.mimetype,
+      path: inspected.path,
+      size: inspected.size,
+    };
+    if (inspected.meta.filename !== undefined) media.filename = inspected.meta.filename;
+    if (kind !== "audio" && row.text !== undefined) media.caption = row.text;
+    return media;
+  }
+
   private storeOutbound(row: OutboxRow, sent: { id: string; chatId: string }): void {
     if (sent.id.trim() === "") return;
     const account = this.options.account ?? this.options.config.account.name;
@@ -1018,7 +1097,18 @@ export class Outbox {
       kind: "message",
     };
     if (row.text !== undefined) inbound.text = row.text;
-    ingestMessage(this.options.db, inbound, seenAt, account);
+    const media = historyMedia(row);
+    if (media) inbound.media = media;
+    const stored = ingestMessage(this.options.db, inbound, seenAt, account);
+    if (!stored.stored && media) {
+      const existing = this.options.db.getMessage(account, sent.chatId, sent.id);
+      if (existing && !existing.media) {
+        this.options.db.setMessageMedia(account, sent.chatId, sent.id, {
+          ...media,
+          downloaded: false,
+        });
+      }
+    }
   }
 
   private warn(event: string, row: OutboxRow, error: unknown): void {
@@ -1033,7 +1123,7 @@ export class Outbox {
   private nextId(): string {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const id = `ob-${this.options.clock.now().toString(36)}-${randomBytes(3).toString("hex")}`;
-      if (!this.options.db.getOutbox(id)) return id;
+      if (!this.options.db.getOutbox(id) && !this.reservedIds.has(id)) return id;
     }
     return `ob-${randomBytes(8).toString("hex")}`;
   }
@@ -1084,9 +1174,8 @@ export class Outbox {
       }
     }
     this.assertActive(row.id);
-    const file = row.mediaPath ? await readOutboundMedia(row.mediaPath) : undefined;
+    const media = await this.outboundMedia(row);
     this.assertActive(row.id);
-    const media = file ? { ...file, caption: row.text } : undefined;
     const account = this.options.account ?? this.options.config.account.name;
     const stored = row.replyTo
       ? this.lookupReply(account, destination, row.chatId, row.replyTo)
@@ -1209,16 +1298,18 @@ function jidServer(jid: string): string {
   return jid.slice(at + 1);
 }
 
-async function readOutboundMedia(file: string): Promise<{
-  kind: MediaKind;
-  mimetype: string;
-  data: Uint8Array;
-  filename: string;
-}> {
-  const mapped = MIME[extname(file).toLowerCase()] ?? {
-    kind: "document" as const,
-    mimetype: "application/octet-stream",
+function historyMedia(row: OutboxRow): InboundMessage["media"] | undefined {
+  if (!row.mediaJson) return undefined;
+  const kind = row.mediaJson.kind;
+  if (kind !== "image" && kind !== "video" && kind !== "audio" && kind !== "document") {
+    return undefined;
+  }
+  const media: NonNullable<InboundMessage["media"]> = {
+    kind,
+    mimetype: row.mediaJson.mimetype,
+    sizeBytes: row.mediaJson.size,
   };
-  const data = new Uint8Array(await readFile(file));
-  return { ...mapped, data, filename: file.split("/").at(-1) ?? "file" };
+  if (row.mediaJson.filename !== undefined) media.filename = row.mediaJson.filename;
+  if (row.text !== undefined) media.caption = row.text;
+  return media;
 }

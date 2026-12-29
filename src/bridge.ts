@@ -18,7 +18,13 @@ import {
 } from "./config/load.js";
 import { createBridgeLogger } from "./log.js";
 import { saveMediaFile } from "./media/files.js";
+import {
+  DEFAULT_MAX_OUTBOUND_BYTES,
+  reservedUploads,
+  sweepOutboundMedia,
+} from "./media/outbound.js";
 import { Outbox, type EnqueueResult } from "./outbox/outbox.js";
+import type { OutboxMediaMeta } from "./storage/db.js";
 import { InboundPipeline } from "./pipeline.js";
 import { deleteQrPng, QR_WINDOW_MS, QrWindow, type AccountNotice } from "./sessions/qr.js";
 import { SocketTraffic } from "./sessions/socket-traffic.js";
@@ -167,6 +173,7 @@ export class Bridge {
       client: options.client,
       logger: log,
       freshMs: FRESH_SOCKET_MS,
+      dataDir: options.dataDir,
       lastFrameAt: () => started.bridge?.frameAt(),
       ensureFresh: () => started.bridge?.ensureFresh(),
       onIqTimeout: () => {
@@ -206,6 +213,7 @@ export class Bridge {
     );
     started.bridge = bridge;
     bridge.bindClient();
+    await bridge.sweepOutboundOrphans();
     bridge.server = createApiServer(bridge);
     await new Promise<void>((resolve) => {
       bridge.server?.listen(config.api.port, config.api.host, () => resolve());
@@ -215,6 +223,7 @@ export class Bridge {
     bridge.settleNames();
     bridge.pipeline.catchUp();
     bridge.outbox.resume();
+    await bridge.sweepOutboundOrphans();
     bridge.armQuietEnd();
     bridge.armHebcal();
     log.info({ event: "listening", account: config.account.name, port: config.api.port });
@@ -484,9 +493,27 @@ export class Bridge {
     replyTo?: string;
     mentions?: string[];
     mediaPath?: string;
+    mediaJson?: OutboxMediaMeta;
     noHold?: boolean;
+    id?: string;
   }): EnqueueResult {
     return this.outbox.enqueue(input);
+  }
+
+  dataDirectory(): string {
+    return this.dataDir;
+  }
+
+  maxOutboundBytes(): number {
+    return this.config.media.max_outbound_bytes ?? DEFAULT_MAX_OUTBOUND_BYTES;
+  }
+
+  reserveOutboxId(): string {
+    return this.outbox.reserveId();
+  }
+
+  releaseOutboxId(id: string): void {
+    this.outbox.releaseId(id);
   }
 
   listOutbox(status?: string): OutboxRow[] {
@@ -543,6 +570,13 @@ export class Bridge {
   }
 
   async sweepMedia(): Promise<void> {
+    const run = this.sweepTail.then(() => this.sweepMediaOnce());
+    this.sweepTail = run.catch(() => undefined);
+    await run;
+  }
+
+  private async sweepMediaOnce(): Promise<void> {
+    await this.sweepOutboundOrphans();
     await deleteExpiredMedia(
       join(this.dataDir, "media"),
       this.clock.now(),
@@ -550,6 +584,27 @@ export class Bridge {
     );
   }
 
+  private async sweepOutboundOrphans(): Promise<void> {
+    try {
+      await sweepOutboundMedia(this.dataDir, (id) => this.keepOutboundId(id));
+    } catch {
+      this.log.warn?.({ event: "outbound_sweep_failed", reason: "sweep failed" });
+    }
+  }
+
+  /** Live reservation or a non-terminal outbox row. Rechecked immediately before each delete. */
+  private keepOutboundId(id: string): boolean {
+    if (reservedUploads().has(id) || this.outbox.reserved().has(id)) return true;
+    const row = this.db.getOutbox(id);
+    return (
+      row?.status === "queued" ||
+      row?.status === "held_shabbat" ||
+      row?.status === "sending" ||
+      row?.status === "retrying"
+    );
+  }
+
+  private sweepTail: Promise<void> = Promise.resolve();
   private qrExpiry: string | null = null;
 
   private bindClient(): void {

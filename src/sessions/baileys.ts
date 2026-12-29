@@ -54,6 +54,7 @@ import {
   type MediaKind,
   type MessageParticipant,
   type OutboundMessage,
+  isPathMedia,
   type PresenceUpdate,
   type QuotedMessage,
   type ReceiptKind,
@@ -205,13 +206,22 @@ export interface AdapterSendInput {
   replyFromMe?: boolean;
   quote?: AdapterQuote;
   self?: AdapterSelf;
-  media?: {
-    kind: MediaKind;
-    mimetype: string;
-    data: Uint8Array;
-    filename?: string;
-    caption?: string;
-  };
+  media?:
+    | {
+        kind: MediaKind;
+        mimetype: string;
+        data: Uint8Array;
+        filename?: string;
+        caption?: string;
+      }
+    | {
+        kind: MediaKind;
+        mimetype: string;
+        path: string;
+        size: number;
+        filename?: string;
+        caption?: string;
+      };
 }
 
 /**
@@ -798,30 +808,42 @@ export function createStanzaHookLogger(
   };
 }
 
-function toBaileysContent(input: AdapterSendInput): AnyMessageContent {
+export function toBaileysContent(input: AdapterSendInput): AnyMessageContent {
   const mentions = input.mentions ? [...input.mentions] : undefined;
   if (input.media) {
-    const data = Buffer.from(input.media.data);
+    const payload = mediaPayload(input.media);
     const caption = input.media.caption ?? input.text;
     switch (input.media.kind) {
       case "image":
-        return { image: data, mimetype: input.media.mimetype, caption, mentions };
+        return { image: payload, mimetype: input.media.mimetype, caption, mentions };
       case "video":
-        return { video: data, mimetype: input.media.mimetype, caption, mentions };
+        return { video: payload, mimetype: input.media.mimetype, caption, mentions };
       case "audio":
-        return { audio: data, mimetype: input.media.mimetype };
+        return { audio: payload, mimetype: input.media.mimetype };
       case "document":
         return {
-          document: data,
+          document: payload,
           mimetype: input.media.mimetype,
           fileName: input.media.filename,
           caption,
-        };
+          mentions,
+        } as AnyMessageContent;
       case "sticker":
-        return { sticker: data, mimetype: input.media.mimetype };
+        return { sticker: payload, mimetype: input.media.mimetype };
     }
   }
   return { text: input.text ?? "", mentions };
+}
+
+function mediaPayload(media: NonNullable<AdapterSendInput["media"]>): Buffer | { url: string } {
+  if (isAdapterPathMedia(media)) return { url: media.path };
+  return Buffer.from(media.data);
+}
+
+function isAdapterPathMedia(
+  media: NonNullable<AdapterSendInput["media"]>,
+): media is Extract<NonNullable<AdapterSendInput["media"]>, { path: string }> {
+  return "path" in media;
 }
 
 /**
@@ -1497,13 +1519,24 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     }
     if (message.mentions !== undefined) input.mentions = [...message.mentions];
     if (message.media) {
-      input.media = {
-        kind: message.media.kind,
-        mimetype: message.media.mimetype,
-        data: new Uint8Array(message.media.data),
-        filename: message.media.filename,
-        caption: message.media.caption,
-      };
+      if (isPathMedia(message.media)) {
+        input.media = {
+          kind: message.media.kind,
+          mimetype: message.media.mimetype,
+          path: message.media.path,
+          size: message.media.size,
+          filename: message.media.filename,
+          caption: message.media.caption,
+        };
+      } else {
+        input.media = {
+          kind: message.media.kind,
+          mimetype: message.media.mimetype,
+          data: new Uint8Array(message.media.data),
+          filename: message.media.filename,
+          caption: message.media.caption,
+        };
+      }
     }
     try {
       const result = await this.requireSocket().sendMessage(input);
