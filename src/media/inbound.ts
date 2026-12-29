@@ -1,6 +1,9 @@
 import type { FileHandle } from "node:fs/promises";
+import type { Readable } from "node:stream";
+import { join } from "node:path";
 import type { Clock } from "../clock.js";
 import type { InboundMedia, MediaKind, WhatsAppClient } from "../sessions/client.js";
+import { UnsafeMediaPathError } from "../sessions/inbound-media-store.js";
 import { upstreamStatus, type InboundMediaMetadata } from "../sessions/inbound-media-transport.js";
 import type { BridgeDb, StoredMessage } from "../storage/db.js";
 import {
@@ -14,10 +17,10 @@ import {
   removeQuiet,
   stageDownload,
 } from "./inbound-files.js";
-import { join } from "node:path";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const DOWNLOAD_SLOTS = 2;
+const REUPLOAD_MS = 30_000;
 
 export class InboundMediaError extends Error {
   readonly status: number;
@@ -41,20 +44,32 @@ export interface RetrievedMedia {
   filename?: string;
   path?: string;
   restricted: boolean;
+  releaseHold: () => void;
 }
 
 interface InFlight {
-  promise: Promise<RetrievedMedia>;
+  promise: Promise<Omit<RetrievedMedia, "releaseHold">>;
   waiters: number;
+}
+
+interface Operation {
+  aborted: boolean;
+  generation: number;
+  stream?: Readable;
+  partPath?: string;
+  slotHeld: boolean;
+  cancelTimer?: () => void;
 }
 
 export class InboundRetrieval {
   private readonly inflight = new Map<string, InFlight>();
   private readonly reservations = new Map<string, number>();
+  private readonly operations = new Set<Operation>();
   private active = 0;
   private readonly queue: (() => void)[] = [];
   private availableBytes: (() => Promise<number>) | undefined;
   private closed = false;
+  private generation = 0;
 
   constructor(
     private readonly options: {
@@ -77,22 +92,55 @@ export class InboundRetrieval {
     return (this.reservations.get(keyOf(this.options.account, chatId, id)) ?? 0) > 0;
   }
 
+  activeSlots(): number {
+    return this.active;
+  }
+
+  releaseHold(chatId: string, id: string): void {
+    this.release(keyOf(this.options.account, chatId, id));
+  }
+
   async retrieve(input: {
     chatId: string;
     id: string;
     allowViewOnce: boolean;
     inbound?: StoredMessage;
+    signal?: AbortSignal;
   }): Promise<RetrievedMedia> {
     if (this.closed) throw new InboundMediaError(503, "unavailable");
-    return this.withTimeout(this.retrieveInner(input));
+    const op: Operation = { aborted: false, generation: this.generation, slotHeld: false };
+    this.operations.add(op);
+    const flightKey = keyOf(this.options.account, input.chatId, input.id);
+    this.reserve(flightKey);
+    try {
+      const result = await this.withTimeout(op, this.retrieveInner(input, op));
+      if (op.aborted || op.generation !== this.generation) {
+        await result.handle.close();
+        throw new InboundMediaError(504, "timeout");
+      }
+      return {
+        ...result,
+        releaseHold: () => this.release(flightKey),
+      };
+    } catch (error) {
+      this.release(flightKey);
+      throw error;
+    } finally {
+      this.operations.delete(op);
+      op.cancelTimer?.();
+    }
   }
 
-  private async retrieveInner(input: {
-    chatId: string;
-    id: string;
-    allowViewOnce: boolean;
-    inbound?: StoredMessage;
-  }): Promise<RetrievedMedia> {
+  private async retrieveInner(
+    input: {
+      chatId: string;
+      id: string;
+      allowViewOnce: boolean;
+      inbound?: StoredMessage;
+      signal?: AbortSignal;
+    },
+    op: Operation,
+  ): Promise<Omit<RetrievedMedia, "releaseHold">> {
     const stored = this.options.db.getMessage(this.options.account, input.chatId, input.id);
     const row = stored ?? input.inbound;
     if (!row || !row.media) throw new InboundMediaError(404, "not found");
@@ -110,7 +158,7 @@ export class InboundRetrieval {
       );
     }
     if (restriction !== "open") {
-      return this.retrieveRestricted(row, media);
+      return this.retrieveRestricted(row, media, op, input.signal);
     }
 
     try {
@@ -128,64 +176,94 @@ export class InboundRetrieval {
     const existing = this.inflight.get(flightKey);
     if (existing) {
       existing.waiters += 1;
-      this.reserve(flightKey);
       try {
         return await existing.promise;
       } finally {
         existing.waiters -= 1;
-        this.release(flightKey);
       }
     }
 
-    this.reserve(flightKey);
-    const promise = this.retrieveOrdinary(row, media).finally(() => {
+    const promise = this.retrieveOrdinary(row, media, op, input.allowViewOnce).finally(() => {
       this.inflight.delete(flightKey);
     });
     this.inflight.set(flightKey, { promise, waiters: 1 });
-    try {
-      return await promise;
-    } finally {
-      this.release(flightKey);
-    }
+    return promise;
   }
 
   close(): void {
+    this.abortAll();
     this.closed = true;
   }
 
   abortAll(): void {
+    this.generation += 1;
+    for (const op of this.operations) this.abortOperation(op);
     this.closed = true;
   }
 
-  private withTimeout<T>(work: Promise<T>): Promise<T> {
+  resume(): void {
+    this.closed = false;
+  }
+
+  abortDownloads(): void {
+    for (const op of this.operations) this.abortOperation(op);
+  }
+
+  private abortOperation(op: Operation): void {
+    op.aborted = true;
+    op.stream?.destroy();
+    if (op.partPath) void removeQuiet(op.partPath);
+    if (op.slotHeld) {
+      this.releaseSlot();
+      op.slotHeld = false;
+    }
+  }
+
+  private withTimeout<T>(op: Operation, work: Promise<T>): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      op.cancelTimer = this.options.clock.setTimer(() => {
+        this.abortOperation(op);
         reject(new InboundMediaError(504, "timeout"));
       }, this.options.timeoutMs);
       work.then(
         (value) => {
-          clearTimeout(timer);
+          op.cancelTimer?.();
+          if (op.aborted) {
+            reject(new InboundMediaError(op.generation !== this.generation ? 503 : 504, "timeout"));
+            return;
+          }
           resolve(value);
         },
         (error: unknown) => {
-          clearTimeout(timer);
+          op.cancelTimer?.();
           reject(error);
         },
       );
     });
   }
 
+  private guard(op: Operation): void {
+    if (this.closed || op.aborted || op.generation !== this.generation) {
+      throw new InboundMediaError(
+        op.generation !== this.generation || this.closed ? 503 : 504,
+        "timeout",
+      );
+    }
+  }
+
   private async retrieveRestricted(
     row: StoredMessage,
     media: NonNullable<StoredMessage["media"]>,
-  ): Promise<RetrievedMedia> {
+    op: Operation,
+    signal?: AbortSignal,
+  ): Promise<Omit<RetrievedMedia, "releaseHold">> {
     if (media.withheld) throw new InboundMediaError(404, "media unavailable", "media_unavailable");
-    const metadata = await this.options.client.inboundMedia?.readMetadata({
-      chatId: row.chatId,
-      messageId: row.id,
-    });
+    const metadata = await this.readMeta(row);
     if (metadata?.withheld) {
       throw new InboundMediaError(404, "media unavailable", "media_unavailable");
+    }
+    if (metadata?.sha256 && metadata.sha256.byteLength === 0) {
+      throw new InboundMediaError(502, "integrity failure");
     }
     if (this.expired(row.timestamp)) throw new InboundMediaError(410, "expired");
     if (media.sizeBytes !== undefined && media.sizeBytes > this.options.maxBytes) {
@@ -193,7 +271,7 @@ export class InboundRetrieval {
     }
 
     const mediaDir = join(this.options.dataDir, "media");
-    const cached = await this.openRestrictedCache(row, media, mediaDir);
+    const cached = await this.openRestrictedCache(row, media, mediaDir, metadata);
     if (cached) return cached;
 
     if (this.options.client.getState() !== "connected") {
@@ -201,28 +279,29 @@ export class InboundRetrieval {
     }
     const transport = this.options.client.inboundMedia;
     if (!transport) throw new InboundMediaError(404, "media unavailable", "media_unavailable");
-    await this.acquire();
+    await this.acquire(op);
     try {
+      this.guard(op);
+      if (signal?.aborted) throw new InboundMediaError(503, "disconnected");
       const stream = await transport.downloadStream({ chatId: row.chatId, messageId: row.id });
+      op.stream = stream;
+      this.guard(op);
       const partName = `.wab-inbound-${Date.now().toString(16)}${Math.random().toString(16).slice(2)}.part`;
       const staged = await stageDownload({
         mediaDir,
         chatId: row.chatId,
         maxBytes: this.options.maxBytes,
-        source: stream,
+        source: abortable(stream, op, signal),
         declaredSize: media.sizeBytes ?? metadata?.sizeBytes,
-        expectedSha256: metadata?.sha256,
+        expectedSha256:
+          metadata?.sha256 && metadata.sha256.byteLength === 32 ? metadata.sha256 : undefined,
         availableBytes: this.availableBytes,
         partName,
       });
+      op.partPath = staged.partPath;
+      this.guard(op);
       const opened = await openCachedFile(mediaDir, row.chatId, partName);
-      try {
-        await removeQuiet(staged.partPath);
-      } catch {
-        await opened.handle.close();
-        await removeQuiet(staged.partPath);
-        throw new InboundMediaError(507, "storage failure");
-      }
+      await removeQuiet(staged.partPath);
       try {
         const { lstat } = await import("node:fs/promises");
         await lstat(staged.partPath);
@@ -240,9 +319,13 @@ export class InboundRetrieval {
         restricted: true,
       };
     } catch (error) {
+      if (op.partPath) await removeQuiet(op.partPath);
       throw error instanceof InboundMediaError ? error : fromFile(error);
     } finally {
-      this.releaseSlot();
+      if (op.slotHeld) {
+        this.releaseSlot();
+        op.slotHeld = false;
+      }
     }
   }
 
@@ -250,7 +333,8 @@ export class InboundRetrieval {
     row: StoredMessage,
     media: NonNullable<StoredMessage["media"]>,
     mediaDir: string,
-  ): Promise<RetrievedMedia | undefined> {
+    metadata: InboundMediaMetadata | undefined,
+  ): Promise<Omit<RetrievedMedia, "releaseHold"> | undefined> {
     const names = [deriveV2Name(this.options.account, row.chatId, row.id)];
     try {
       names.push(deriveLegacyName(row.id, media.filename));
@@ -260,11 +344,28 @@ export class InboundRetrieval {
     for (const name of names) {
       try {
         const opened = await openCachedFile(mediaDir, row.chatId, name);
-        await removeQuiet(opened.path);
+        if (opened.size <= 0) {
+          await opened.handle.close();
+          await removeQuiet(opened.path);
+          continue;
+        }
+        if (media.sizeBytes !== undefined && opened.size !== media.sizeBytes) {
+          await opened.handle.close();
+          continue;
+        }
+        if (metadata?.sha256 && metadata.sha256.byteLength === 32) {
+          const hashed = await hashHandle(opened.handle, this.options.maxBytes);
+          await opened.handle.close();
+          if (!hashed.sha256.equals(metadata.sha256)) continue;
+        } else {
+          await opened.handle.close();
+        }
+        const again = await openCachedFile(mediaDir, row.chatId, name);
+        await removeQuiet(again.path);
         this.options.db.clearMediaDownload(this.options.account, row.chatId, row.id);
         return {
-          handle: opened.handle,
-          size: opened.size,
+          handle: again.handle,
+          size: again.size,
           kind: media.kind,
           mimetype: media.mimetype,
           filename: media.filename,
@@ -281,7 +382,9 @@ export class InboundRetrieval {
   private async retrieveOrdinary(
     row: StoredMessage,
     media: NonNullable<StoredMessage["media"]>,
-  ): Promise<RetrievedMedia> {
+    op: Operation,
+    allowViewOnce: boolean,
+  ): Promise<Omit<RetrievedMedia, "releaseHold">> {
     const cached = await this.tryCache(row, media);
     if (cached) return cached;
     if (this.options.client.getState() !== "connected") {
@@ -290,46 +393,27 @@ export class InboundRetrieval {
     const transport = this.options.client.inboundMedia;
     if (!transport) throw new InboundMediaError(404, "media unavailable", "media_unavailable");
 
-    await this.acquire();
+    await this.acquire(op);
     try {
-      const metadata = await transport.readMetadata({ chatId: row.chatId, messageId: row.id });
+      this.guard(op);
+      const metadata = await this.readMeta(row);
       if (!metadata || metadata.withheld || metadata.uninspectable || !metadata.mediaKeyPresent) {
         throw new InboundMediaError(404, "media unavailable", "media_unavailable");
+      }
+      if (metadata.sha256 && metadata.sha256.byteLength === 0) {
+        throw new InboundMediaError(502, "integrity failure");
       }
       if (metadata.sizeBytes !== undefined && metadata.sizeBytes > this.options.maxBytes) {
         throw new InboundMediaError(413, "file too large", undefined, this.options.maxBytes);
       }
-      let stream;
+      let stream: Readable;
       try {
         stream = await transport.downloadStream({ chatId: row.chatId, messageId: row.id });
       } catch (error) {
-        const status = upstreamStatus(error);
-        if (
-          (status === 403 || status === 404 || status === 410) &&
-          typeof transport.reupload === "function"
-        ) {
-          try {
-            await transport.reupload({ chatId: row.chatId, messageId: row.id });
-          } catch (reuploadError) {
-            const reuploadStatus = upstreamStatus(reuploadError);
-            if (reuploadStatus === 403 || reuploadStatus === 404 || reuploadStatus === 410) {
-              throw new InboundMediaError(410, "expired");
-            }
-            throw mapTransport(reuploadError, this.options.client.getState() !== "connected");
-          }
-          try {
-            stream = await transport.downloadStream({ chatId: row.chatId, messageId: row.id });
-          } catch (retryError) {
-            const retryStatus = upstreamStatus(retryError);
-            if (retryStatus === 403 || retryStatus === 404 || retryStatus === 410) {
-              throw new InboundMediaError(410, "expired");
-            }
-            throw mapTransport(retryError, this.options.client.getState() !== "connected");
-          }
-        } else {
-          throw mapTransport(error, this.options.client.getState() !== "connected");
-        }
+        stream = await this.reuploadAndRetry(row, op, allowViewOnce, error);
       }
+      op.stream = stream;
+      this.guard(op);
       const mediaDir = join(this.options.dataDir, "media");
       let staged;
       try {
@@ -337,14 +421,22 @@ export class InboundRetrieval {
           mediaDir,
           chatId: row.chatId,
           maxBytes: this.options.maxBytes,
-          source: stream,
+          source: abortable(stream, op),
           declaredSize: media.sizeBytes ?? metadata.sizeBytes,
-          expectedSha256: metadata.sha256,
+          expectedSha256:
+            metadata.sha256 && metadata.sha256.byteLength === 32 ? metadata.sha256 : undefined,
           availableBytes: this.availableBytes,
         });
       } catch (error) {
         stream.destroy();
         throw fromFile(error);
+      }
+      op.partPath = staged.partPath;
+      this.guard(op);
+      const current = await this.restriction(row, media);
+      if (current !== "open") {
+        await removeQuiet(staged.partPath);
+        throw new InboundMediaError(403, "view once", "view_once");
       }
       const name = deriveV2Name(this.options.account, row.chatId, row.id);
       let published;
@@ -353,6 +445,7 @@ export class InboundRetrieval {
       } catch (error) {
         throw fromFile(error);
       }
+      this.guard(op);
       try {
         if (this.options.db.getMessage(this.options.account, row.chatId, row.id)) {
           this.options.db.mergeMedia(this.options.account, row.chatId, row.id, {
@@ -375,14 +468,66 @@ export class InboundRetrieval {
         restricted: false,
       };
     } finally {
-      this.releaseSlot();
+      if (op.slotHeld) {
+        this.releaseSlot();
+        op.slotHeld = false;
+      }
+    }
+  }
+
+  private async reuploadAndRetry(
+    row: StoredMessage,
+    op: Operation,
+    allowViewOnce: boolean,
+    error: unknown,
+  ): Promise<Readable> {
+    const transport = this.options.client.inboundMedia;
+    const status = upstreamStatus(error);
+    if (
+      !(status === 403 || status === 404 || status === 410) ||
+      typeof transport?.reupload !== "function"
+    ) {
+      throw mapTransport(error, this.options.client.getState() !== "connected");
+    }
+    const remaining = Math.min(REUPLOAD_MS, this.options.timeoutMs);
+    try {
+      const refreshed = await Promise.race([
+        transport.reupload({ chatId: row.chatId, messageId: row.id }),
+        new Promise<never>((_, reject) => {
+          this.options.clock.setTimer(
+            () => reject(new InboundMediaError(504, "timeout")),
+            remaining,
+          );
+        }),
+      ]);
+      this.guard(op);
+      if (refreshed.viewOnce === true) {
+        this.options.db.mergeMedia(this.options.account, row.chatId, row.id, { viewOnce: true });
+        if (!allowViewOnce) throw new InboundMediaError(403, "view once", "view_once");
+      }
+    } catch (reuploadError) {
+      if (reuploadError instanceof InboundMediaError) throw reuploadError;
+      const reuploadStatus = upstreamStatus(reuploadError);
+      if (reuploadStatus === 403 || reuploadStatus === 404 || reuploadStatus === 410) {
+        throw new InboundMediaError(410, "expired");
+      }
+      throw mapTransport(reuploadError, this.options.client.getState() !== "connected");
+    }
+    try {
+      return await transport.downloadStream({ chatId: row.chatId, messageId: row.id });
+    } catch (retryError) {
+      const retryStatus = upstreamStatus(retryError);
+      if (retryStatus === 403 || retryStatus === 404 || retryStatus === 410) {
+        throw new InboundMediaError(410, "expired");
+      }
+      throw mapTransport(retryError, this.options.client.getState() !== "connected");
     }
   }
 
   private async tryCache(
     row: StoredMessage,
     media: NonNullable<StoredMessage["media"]>,
-  ): Promise<RetrievedMedia | undefined> {
+  ): Promise<Omit<RetrievedMedia, "releaseHold"> | undefined> {
     const mediaDir = join(this.options.dataDir, "media");
     const names = [deriveV2Name(this.options.account, row.chatId, row.id)];
     try {
@@ -413,11 +558,12 @@ export class InboundRetrieval {
           await removeQuiet(opened.path);
           continue;
         }
-        const metadata = await this.options.client.inboundMedia?.readMetadata({
-          chatId: row.chatId,
-          messageId: row.id,
-        });
-        if (metadata?.sha256) {
+        const metadata = await this.readMeta(row);
+        if (metadata?.sha256 && metadata.sha256.byteLength === 0) {
+          await opened.handle.close();
+          throw new InboundMediaError(502, "integrity failure");
+        }
+        if (metadata?.sha256 && metadata.sha256.byteLength === 32) {
           const hashed = await hashHandle(opened.handle, this.options.maxBytes);
           await opened.handle.close();
           if (!hashed.sha256.equals(metadata.sha256)) {
@@ -447,21 +593,30 @@ export class InboundRetrieval {
     return undefined;
   }
 
+  private async readMeta(row: StoredMessage): Promise<InboundMediaMetadata | undefined> {
+    try {
+      return await this.options.client.inboundMedia?.readMetadata({
+        chatId: row.chatId,
+        messageId: row.id,
+      });
+    } catch (error) {
+      if (
+        error instanceof UnsafeMediaPathError ||
+        (error instanceof Error && "code" in error && error.code === "unsafe_path")
+      ) {
+        throw new InboundMediaError(403, "unsafe path", "unsafe_path");
+      }
+      if (error instanceof InboundFileError) throw fromFile(error);
+      throw error;
+    }
+  }
+
   private async restriction(
     row: StoredMessage,
     media: InboundMedia,
   ): Promise<"open" | "view_once" | "unknown" | "uninspectable"> {
     if (media.uninspectable) return "uninspectable";
-    let protoMeta: InboundMediaMetadata | undefined;
-    try {
-      protoMeta = await this.options.client.inboundMedia?.readMetadata({
-        chatId: row.chatId,
-        messageId: row.id,
-      });
-    } catch (error) {
-      if (error instanceof InboundMediaError) throw error;
-      return "unknown";
-    }
+    const protoMeta = await this.readMeta(row);
     if (protoMeta?.uninspectable) return "uninspectable";
     if (media.viewOnce === true || protoMeta?.viewOnce === true) return "view_once";
     if (media.viewOnce === false || protoMeta?.viewOnce === false) return "open";
@@ -484,14 +639,16 @@ export class InboundRetrieval {
     else this.reservations.set(key, next);
   }
 
-  private acquire(): Promise<void> {
+  private acquire(op: Operation): Promise<void> {
     if (this.active < DOWNLOAD_SLOTS) {
       this.active += 1;
+      op.slotHeld = true;
       return Promise.resolve();
     }
     return new Promise((resolve) => {
       this.queue.push(() => {
         this.active += 1;
+        op.slotHeld = true;
         resolve();
       });
     });
@@ -522,4 +679,18 @@ function mapTransport(error: unknown, disconnected: boolean): InboundMediaError 
     return new InboundMediaError(503, "disconnected");
   }
   return new InboundMediaError(502, "download failed");
+}
+
+async function* abortable(
+  source: Readable,
+  op: Operation,
+  extra?: AbortSignal,
+): AsyncGenerator<Buffer> {
+  for await (const chunk of source) {
+    if (op.aborted || extra?.aborted) {
+      source.destroy();
+      throw new InboundMediaError(op.aborted ? 504 : 503, op.aborted ? "timeout" : "disconnected");
+    }
+    yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  }
 }

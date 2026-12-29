@@ -5,12 +5,12 @@ import { join } from "node:path";
 import { ensurePrivateDir } from "../permissions.js";
 
 export class InboundFileError extends Error {
-  readonly status: 400 | 403 | 404 | 413 | 502 | 507;
+  readonly status: 400 | 403 | 404 | 413 | 502 | 504 | 507;
   readonly code?: string;
   readonly maxBytes?: number;
 
   constructor(
-    status: 400 | 403 | 404 | 413 | 502 | 507,
+    status: 400 | 403 | 404 | 413 | 502 | 504 | 507,
     message: string,
     code?: string,
     maxBytes?: number,
@@ -168,6 +168,7 @@ export async function stageDownload(options: {
   expectedSha256?: Buffer;
   availableBytes?: () => Promise<number>;
   partName?: string;
+  signal?: AbortSignal;
 }): Promise<StagedDownload> {
   if (options.declaredSize !== undefined && options.declaredSize > options.maxBytes) {
     throw new InboundFileError(413, "file too large", undefined, options.maxBytes);
@@ -192,6 +193,7 @@ export async function stageDownload(options: {
     );
     await handle.chmod(0o600);
     for await (const chunk of options.source) {
+      if (options.signal?.aborted) throw new InboundFileError(504, "timeout");
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += buffer.length;
       if (size > options.maxBytes) {

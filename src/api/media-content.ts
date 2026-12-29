@@ -3,7 +3,7 @@ import { pipeline } from "node:stream/promises";
 import type { Bridge } from "../bridge.js";
 import { isValidMime } from "../media/outbound.js";
 import { InboundMediaError } from "../media/inbound.js";
-import { contentDisposition, responseFilename } from "../media/inbound-names.js";
+import { contentDisposition, responseFilenameAsync } from "../media/inbound-names.js";
 
 const ALLOWED = new Set(["chat", "id", "allow_view_once"]);
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
@@ -24,16 +24,24 @@ export async function handleMediaContent(
     return;
   }
   try {
+    const abort = new AbortController();
+    const onReqClose = (): void => abort.abort();
+    req.on("close", onReqClose);
     const retrieved = await bridge.retrieveMedia({
       chatId: resolved.chatId,
       id: parsed.id,
       allowViewOnce: parsed.allowViewOnce,
+      signal: abort.signal,
     });
-    const filename = responseFilename({
+    req.off("close", onReqClose);
+    const prefix = Buffer.alloc(16);
+    await retrieved.handle.read(prefix, 0, 16, 0);
+    const filename = await responseFilenameAsync({
       filename: retrieved.filename,
       kind: retrieved.kind,
       messageId: parsed.id,
       mimetype: retrieved.mimetype,
+      prefix,
     });
     const mime =
       retrieved.mimetype && isValidMime(retrieved.mimetype)
@@ -47,21 +55,28 @@ export async function handleMediaContent(
       "x-content-type-options": "nosniff",
       "cache-control": "no-store",
     });
-    const stream = retrieved.handle.createReadStream({ autoClose: false });
+    const stream = retrieved.handle.createReadStream({ autoClose: false, start: 0 });
     const onClose = (): void => {
       if (!res.writableFinished) stream.destroy();
     };
     res.on("close", onClose);
+    const cap = retrieved.restricted
+      ? setTimeout(() => {
+          stream.destroy();
+          res.destroy();
+        }, 300_000)
+      : undefined;
     try {
       await pipeline(stream, res);
     } catch {
       if (!res.headersSent) sendJson(res, 500, { error: "request failed" });
       else res.destroy();
     } finally {
+      if (cap) clearTimeout(cap);
       res.off("close", onClose);
       stream.destroy();
       await retrieved.handle.close();
-      bridge.releaseMedia(resolved.chatId, parsed.id);
+      retrieved.releaseHold();
     }
   } catch (error) {
     sendMediaError(res, error);
@@ -104,7 +119,7 @@ export async function handleLegacyDownload(
       allowViewOnce: false,
     });
     await retrieved.handle.close();
-    bridge.releaseMedia(resolved.chatId, id);
+    retrieved.releaseHold();
     sendJson(res, 200, { path: retrieved.path });
   } catch (error) {
     sendMediaError(res, error);
