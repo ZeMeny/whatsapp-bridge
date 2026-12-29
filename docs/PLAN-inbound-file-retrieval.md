@@ -1,6 +1,6 @@
 # PLAN: Inbound file retrieval
 
-Spec: [SPEC-inbound-file-retrieval.md](SPEC-inbound-file-retrieval.md) | Branches: `cursor/saved-contact-sync-4ad8` (PR 1), `feat/inbound-file-retrieval` (PR 2) | Status: PR 1 implemented, awaiting review
+Spec: [SPEC-inbound-file-retrieval.md](SPEC-inbound-file-retrieval.md) | Branches: `cursor/saved-contact-sync-4ad8` (PR 1), `cursor/inbound-file-retrieval-2cd3` (PR 2) | Status: PR 1 merged; PR 2 in progress
 
 Gate A approved by the repository owner on 2026-12-29. Gate B go-ahead recorded on 2026-12-29. Baseline: `8d11b23` (Baileys 7.0.0-rc14). The implementation branch uses the cloud-agent naming required for this session; the plan originally named `feat/saved-contact-sync` for PR 1.
 
@@ -68,7 +68,7 @@ All tests use offline vitest, fake clients, `ManualClock` or deferred promises, 
 
 ### PR 2: retrieval
 
-- [ ] 7. **Second baseline and configuration (AC38).** Branch `feat/inbound-file-retrieval` from `main` after PR 1. Write AC38 tests. Add optional positive safe integers `media.max_inbound_bytes` and `media.inbound_download_timeout_ms` to `src/config/load.ts`, following the existing outbound keys, with defaults 52428800 and 120000 applied where read. Reject timeout values above Node's maximum timer delay (2147483647). Add synthetic streaming fixtures and an extended fake transport in `test/media/inbound-fixtures.ts`. Verify: `npx vitest run test/config/inbound-media.test.ts` passes.
+- [x] 7. **Second baseline and configuration (AC38).** Branch `feat/inbound-file-retrieval` from `main` after PR 1. Write AC38 tests. Add optional positive safe integers `media.max_inbound_bytes` and `media.inbound_download_timeout_ms` to `src/config/load.ts`, following the existing outbound keys, with defaults 52428800 and 120000 applied where read. Reject timeout values above Node's maximum timer delay (2147483647). Add synthetic streaming fixtures and an extended fake transport in `test/media/inbound-fixtures.ts`. Verify: `npx vitest run test/config/inbound-media.test.ts` passes. The implementation branch uses the cloud-agent name `cursor/inbound-file-retrieval-2cd3`.
 
 - [ ] 8. **Ingest detection and proto persistence (AC10, AC11, AC12, AC24, AC45).** Write mapping, persistence, and backfill tests. Create `src/sessions/inbound-media-store.ts` to hold saved protos behind a transport-neutral interface.
   - Detect view-once from `key.isViewOnce`, the message's own wrapper chain, and its own media fields, never from quoted content. Allow media mapping through 16 wrappers; leave text unwrapping otherwise unchanged. Store `viewOnce` and `voice` in `media_json`. For a received withheld view-once message or an over-depth wrapper chain that has no mappable content, store a minimal media marker so the API can return the specified response; mark over-depth content as uninspectable and do not save it as downloadable. Preserve the existing behavior for other messages that cannot be mapped.
