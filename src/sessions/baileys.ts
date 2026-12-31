@@ -35,6 +35,7 @@ import makeWASocket, {
 } from "baileys";
 import { readContactSnapshot } from "./baileys-contacts.js";
 import { inspectInboundMedia, unwrapText } from "./inbound-media-inspect.js";
+import { isPollTraffic } from "../polls/polls.js";
 import { InboundMediaStore } from "./inbound-media-store.js";
 import {
   cloneMappedMediaMessage,
@@ -1397,6 +1398,7 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
   private hookActive = false;
   private readonly accountListeners = new Set<(notice: AccountNotice) => void>();
   private readonly contactUpsertListeners = new Set<(contacts: readonly ContactUpsert[]) => void>();
+  private readonly pollListeners = new Set<(raw: AdapterMessage) => void>();
   private mediaUpdateTail: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: BaileysClientOptions) {
@@ -2352,11 +2354,20 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     this.traffic.upsert(upsert.type);
     this.emit("upsert", { type: upsert.type ?? "" });
     if (upsert.type === "notify") {
+      this.emitPolls(upsert.messages);
       this.emitMessages(upsert.messages);
       return;
     }
     if (upsert.type !== "append") return;
     const now = Date.now();
+    // Poll creations and votes sent by this account from the phone are kept when
+    // they arrive offline. Other own offline messages stay dropped.
+    this.emitPolls(
+      (upsert.messages ?? []).filter((raw) => {
+        if (!this.inOfflineWindow(raw, now)) return false;
+        return raw.key?.fromMe !== true || isPollTraffic(raw);
+      }),
+    );
     const offline = (upsert.messages ?? []).filter(
       (raw) => raw.key?.fromMe !== true && this.isOfflineUserMessage(raw, now),
     );
@@ -2373,6 +2384,23 @@ export class BaileysWhatsAppClient implements WhatsAppClient {
     const ms = messageMillis(raw.messageTimestamp);
     if (ms === undefined) return false;
     return ms >= now - OFFLINE_MAX_AGE_MS && ms <= now + OFFLINE_FUTURE_MS;
+  }
+
+  /** Hand poll creations and poll votes to poll listeners. Other messages are ignored here. */
+  private emitPolls(messages: readonly AdapterMessage[] | undefined): void {
+    if (this.pollListeners.size === 0) return;
+    for (const raw of messages ?? []) {
+      if (!isPollTraffic(raw)) continue;
+      for (const listener of [...this.pollListeners]) listener(raw);
+    }
+  }
+
+  /** Raw poll creations and votes, live or delivered offline. */
+  onPollMessage(listener: (raw: AdapterMessage) => void): () => void {
+    this.pollListeners.add(listener);
+    return () => {
+      this.pollListeners.delete(listener);
+    };
   }
 
   private emitMessages(messages: readonly AdapterMessage[] | undefined): void {

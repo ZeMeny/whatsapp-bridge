@@ -43,7 +43,9 @@ import type {
   WhatsAppClient,
 } from "./sessions/client.js";
 import { HebcalCalendar } from "./shabbat/hebcal.js";
-import { BridgeDb, type OutboxRow, type StoredMessage } from "./storage/db.js";
+import { BridgeDb, type OutboxRow, type PollRow, type StoredMessage } from "./storage/db.js";
+import { PollStore } from "./polls/store.js";
+import type { AdapterMessage } from "./sessions/baileys.js";
 import { deleteExpiredMedia } from "./storage/retention.js";
 import { WebhookDispatcher, type WebhookPost } from "./webhook/dispatcher.js";
 
@@ -519,6 +521,57 @@ export class Bridge {
     return this.db.listChats(this.config.account.name, query);
   }
 
+  /** Stored polls with their votes. The poll secret is never included. */
+  listPolls(chatId?: string, since?: string): PollView[] {
+    const account = this.config.account.name;
+    return this.db.listPolls(account, chatId, since).map((poll) => this.pollView(poll));
+  }
+
+  /** One stored poll by id, optionally limited to one chat. */
+  getPoll(pollId: string, chatId?: string): PollView | undefined {
+    const account = this.config.account.name;
+    const poll = chatId
+      ? this.db.getPoll(account, chatId, pollId)
+      : this.db.listPolls(account).find((item) => item.pollId === pollId);
+    return poll ? this.pollView(poll) : undefined;
+  }
+
+  private pollView(poll: PollRow): PollView {
+    const votes = this.db.listPollVotes(poll.account, poll.chatId, poll.pollId);
+    const tally: Record<string, number> = {};
+    for (const option of poll.options) tally[option] = 0;
+    const view: PollVoteView[] = votes.map((vote) => {
+      const item: PollVoteView = {
+        voter: vote.voterJid,
+        voted_at: vote.votedAt,
+        decrypted: vote.decrypted,
+      };
+      if (vote.voterAlt) item.voter_alt = vote.voterAlt;
+      if (vote.voterPhone) item.phone = vote.voterPhone;
+      if (vote.voterName) item.name = vote.voterName;
+      if (vote.decrypted) {
+        item.choices = vote.selectedOptions ?? [];
+        for (const choice of item.choices) tally[choice] = (tally[choice] ?? 0) + 1;
+      }
+      return item;
+    });
+    const result: PollView = {
+      chat_id: poll.chatId,
+      poll_id: poll.pollId,
+      created_at: poll.createdAt,
+      from_me: poll.fromMe,
+      options: poll.options,
+      votes: view,
+      tally,
+    };
+    const chatName = this.directory.nameOf(poll.chatId);
+    if (chatName) result.chat_name = chatName;
+    if (poll.name !== undefined) result.question = poll.name;
+    if (poll.selectableCount !== undefined) result.selectable_count = poll.selectableCount;
+    if (poll.creatorJid) result.creator = poll.creatorJid;
+    return result;
+  }
+
   resolve(input: string): ChatResolution {
     return resolveChat(input, this.config, this.directory);
   }
@@ -731,6 +784,36 @@ export class Bridge {
   private qrExpiry: string | null = null;
 
   private bindClient(): void {
+    const pollSource = this.client as WhatsAppClient & {
+      onPollMessage?: (listener: (raw: AdapterMessage) => void) => () => void;
+    };
+    if (typeof pollSource.onPollMessage === "function") {
+      const polls = new PollStore({
+        db: this.db,
+        account: this.config.account.name,
+        selfIds: () => this.client.accountJids(),
+        pnForLid: (lid) => {
+          const read = this.client.readLidMapping;
+          if (!read) return undefined;
+          const user = lid.split("@")[0]?.split(":")[0] ?? "";
+          if (!/^\d+$/.test(user)) return undefined;
+          const mapped = read.call(this.client, user + "_reverse");
+          return mapped.status === "ok" ? mapped.value + "@s.whatsapp.net" : undefined;
+        },
+      });
+      const subscribe = pollSource.onPollMessage.bind(pollSource);
+      this.unsubscribers.push(
+        subscribe((raw) => {
+          try {
+            const recorded = polls.handle(raw);
+            if (recorded)
+              this.log.info({ event: "poll", kind: recorded, messageId: raw.key?.id ?? "" });
+          } catch {
+            this.log.info({ event: "poll_failed", messageId: raw.key?.id ?? "" });
+          }
+        }),
+      );
+    }
     this.unsubscribers.push(
       this.client.on("message", (message) => {
         void this.onMessage(message);
@@ -1100,3 +1183,28 @@ const defaultPost: WebhookPost = async (url, headers, body) => {
   });
   return { status: response.status };
 };
+
+export interface PollVoteView {
+  voter: string;
+  voter_alt?: string;
+  phone?: string;
+  name?: string;
+  voted_at: string;
+  decrypted: boolean;
+  /** Option names. An empty list means the voter removed the vote. */
+  choices?: string[];
+}
+
+export interface PollView {
+  chat_id: string;
+  chat_name?: string;
+  poll_id: string;
+  question?: string;
+  options: string[];
+  selectable_count?: number;
+  created_at: string;
+  from_me: boolean;
+  creator?: string;
+  votes: PollVoteView[];
+  tally: Record<string, number>;
+}
