@@ -120,6 +120,17 @@ async function dispatch(
     print(io, response);
     return response.status === 202 ? 0 : 1;
   }
+  if (command === "polls") {
+    const chat = flags.get("chat")?.[0];
+    const id = flags.get("id")?.[0];
+    const since = flags.get("since")?.[0];
+    const query = new URLSearchParams();
+    if (chat) query.set("chat", chat);
+    if (since && !id) query.set("since", since);
+    const suffix = query.size > 0 ? "?" + query.toString() : "";
+    const path = id ? "/v1/polls/" + encodeURIComponent(id) + suffix : "/v1/polls" + suffix;
+    return print(io, await api(base, token, "GET", path));
+  }
   if (command === "outbox") {
     const cancel = flags.get("cancel")?.[0];
     if (cancel)
@@ -351,6 +362,7 @@ function usage(): string {
     "wab send --chat CHAT --text TEXT [--reply-to ID] [--mention JID] [--no-hold]",
     "wab send --chat CHAT --file PATH [--text CAPTION | --caption CAPTION] [--as document|image|video|audio] [--filename NAME] [--mime TYPE] [--reply-to ID] [--mention JID] [--no-hold]",
     "wab outbox [--status STATUS] [--cancel ID]",
+    "wab polls [--chat CHAT] [--id POLL_ID] [--since ISO]",
     "wab media download --chat CHAT --id ID [--out PATH|DIR] [--remote] [--allow-view-once]",
     "wab qr",
     "wab pair",

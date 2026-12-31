@@ -97,6 +97,125 @@ export class BridgeDb {
     return db;
   }
 
+  /** Store or refresh a poll creation. A missing secret does not erase a stored one. */
+  upsertPoll(poll: PollRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO polls (
+            account, chat_id, poll_id, creator_jid, creator_alt, from_me, created_at,
+            name, options_json, selectable_count, message_secret
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (account, chat_id, poll_id) DO UPDATE SET
+            creator_jid = COALESCE(excluded.creator_jid, polls.creator_jid),
+            creator_alt = COALESCE(excluded.creator_alt, polls.creator_alt),
+            name = COALESCE(excluded.name, polls.name),
+            options_json = excluded.options_json,
+            selectable_count = COALESCE(excluded.selectable_count, polls.selectable_count),
+            message_secret = COALESCE(excluded.message_secret, polls.message_secret)`,
+      )
+      .run(
+        poll.account,
+        poll.chatId,
+        poll.pollId,
+        poll.creatorJid ?? null,
+        poll.creatorAlt ?? null,
+        poll.fromMe ? 1 : 0,
+        poll.createdAt,
+        poll.name ?? null,
+        JSON.stringify(poll.options),
+        poll.selectableCount ?? null,
+        poll.secret ?? null,
+      );
+  }
+
+  getPoll(account: string, chatId: string, pollId: string): PollRow | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM polls WHERE account = ? AND chat_id = ? AND poll_id = ?")
+      .get(account, chatId, pollId) as PollDbRow | undefined;
+    return row ? pollFromRow(row) : undefined;
+  }
+
+  /** Polls newest first. `chatId` limits the list to one chat. */
+  listPolls(account: string, chatId?: string, since?: string): PollRow[] {
+    const clauses = ["account = ?"];
+    const args: string[] = [account];
+    if (chatId) {
+      clauses.push("chat_id = ?");
+      args.push(chatId);
+    }
+    if (since) {
+      clauses.push("created_at >= ?");
+      args.push(since);
+    }
+    const rows = this.db
+      .prepare(`SELECT * FROM polls WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC`)
+      .all(...args) as unknown as PollDbRow[];
+    return rows.map(pollFromRow);
+  }
+
+  /**
+   * Store the latest vote of one voter on one poll.
+   * A vote older than the stored one is ignored. Returns true when the row changed.
+   */
+  upsertPollVote(vote: PollVoteRow): boolean {
+    const existing = this.db
+      .prepare(
+        "SELECT voted_at FROM poll_votes WHERE account = ? AND chat_id = ? AND poll_id = ? AND voter_jid = ?",
+      )
+      .get(vote.account, vote.chatId, vote.pollId, vote.voterJid) as
+      { voted_at: string } | undefined;
+    if (existing && existing.voted_at > vote.votedAt) return false;
+    this.db
+      .prepare(
+        `INSERT INTO poll_votes (
+            account, chat_id, poll_id, voter_jid, voter_alt, voter_phone, voter_name,
+            vote_msg_id, voted_at, selected_options_json, decrypted, enc_payload, enc_iv, key_participants_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (account, chat_id, poll_id, voter_jid) DO UPDATE SET
+            voter_alt = COALESCE(excluded.voter_alt, poll_votes.voter_alt),
+            voter_phone = COALESCE(excluded.voter_phone, poll_votes.voter_phone),
+            voter_name = COALESCE(excluded.voter_name, poll_votes.voter_name),
+            vote_msg_id = excluded.vote_msg_id,
+            voted_at = excluded.voted_at,
+            selected_options_json = excluded.selected_options_json,
+            decrypted = excluded.decrypted,
+            enc_payload = excluded.enc_payload,
+            enc_iv = excluded.enc_iv,
+            key_participants_json = excluded.key_participants_json`,
+      )
+      .run(
+        vote.account,
+        vote.chatId,
+        vote.pollId,
+        vote.voterJid,
+        vote.voterAlt ?? null,
+        vote.voterPhone ?? null,
+        vote.voterName ?? null,
+        vote.voteMsgId,
+        vote.votedAt,
+        vote.selectedOptions ? JSON.stringify(vote.selectedOptions) : null,
+        vote.decrypted ? 1 : 0,
+        vote.encPayload ?? null,
+        vote.encIv ?? null,
+        JSON.stringify(vote.keyParticipants ?? []),
+      );
+    return true;
+  }
+
+  listPollVotes(account: string, chatId: string, pollId: string): PollVoteRow[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM poll_votes WHERE account = ? AND chat_id = ? AND poll_id = ? ORDER BY voted_at, voter_jid",
+      )
+      .all(account, chatId, pollId) as unknown as PollVoteDbRow[];
+    return rows.map(voteFromRow);
+  }
+
+  /** Votes that could not be decrypted yet, for example because the poll arrived later. */
+  pendingPollVotes(account: string, chatId: string, pollId: string): PollVoteRow[] {
+    return this.listPollVotes(account, chatId, pollId).filter((vote) => !vote.decrypted);
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -628,6 +747,37 @@ export class BridgeDb {
         retry_count INTEGER NOT NULL DEFAULT 0,
         retry_deadline TEXT
       );
+      CREATE TABLE IF NOT EXISTS polls (
+        account TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        poll_id TEXT NOT NULL,
+        creator_jid TEXT,
+        creator_alt TEXT,
+        from_me INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        name TEXT,
+        options_json TEXT NOT NULL,
+        selectable_count INTEGER,
+        message_secret TEXT,
+        PRIMARY KEY (account, chat_id, poll_id)
+      );
+      CREATE TABLE IF NOT EXISTS poll_votes (
+        account TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        poll_id TEXT NOT NULL,
+        voter_jid TEXT NOT NULL,
+        voter_alt TEXT,
+        voter_phone TEXT,
+        voter_name TEXT,
+        vote_msg_id TEXT NOT NULL,
+        voted_at TEXT NOT NULL,
+        selected_options_json TEXT,
+        decrypted INTEGER NOT NULL DEFAULT 0,
+        enc_payload BLOB,
+        enc_iv BLOB,
+        key_participants_json TEXT,
+        PRIMARY KEY (account, chat_id, poll_id, voter_jid)
+      );
       CREATE TABLE IF NOT EXISTS saved_contacts (
         account TEXT NOT NULL,
         record_type TEXT NOT NULL,
@@ -780,4 +930,107 @@ function mapOutbox(row: OutboxSql): OutboxRow {
   if (typeof row.retry_count === "number") item.retryCount = row.retry_count;
   if (row.retry_deadline) item.retryDeadline = row.retry_deadline;
   return item;
+}
+
+export interface PollRow {
+  account: string;
+  chatId: string;
+  pollId: string;
+  creatorJid?: string;
+  creatorAlt?: string;
+  fromMe: boolean;
+  createdAt: string;
+  name?: string;
+  options: string[];
+  selectableCount?: number;
+  /** Base64 message secret. Internal: used to decrypt votes, never sent by the API. */
+  secret?: string;
+}
+
+export interface PollVoteRow {
+  account: string;
+  chatId: string;
+  pollId: string;
+  voterJid: string;
+  voterAlt?: string;
+  voterPhone?: string;
+  voterName?: string;
+  voteMsgId: string;
+  votedAt: string;
+  /** Option names. An empty list means the voter removed the vote. Absent until decrypted. */
+  selectedOptions?: string[];
+  decrypted: boolean;
+  encPayload?: Uint8Array;
+  encIv?: Uint8Array;
+  keyParticipants?: string[];
+}
+
+interface PollDbRow {
+  account: string;
+  chat_id: string;
+  poll_id: string;
+  creator_jid: string | null;
+  creator_alt: string | null;
+  from_me: number;
+  created_at: string;
+  name: string | null;
+  options_json: string;
+  selectable_count: number | null;
+  message_secret: string | null;
+}
+
+interface PollVoteDbRow {
+  account: string;
+  chat_id: string;
+  poll_id: string;
+  voter_jid: string;
+  voter_alt: string | null;
+  voter_phone: string | null;
+  voter_name: string | null;
+  vote_msg_id: string;
+  voted_at: string;
+  selected_options_json: string | null;
+  decrypted: number;
+  enc_payload: Uint8Array | null;
+  enc_iv: Uint8Array | null;
+  key_participants_json: string | null;
+}
+
+function pollFromRow(row: PollDbRow): PollRow {
+  const poll: PollRow = {
+    account: row.account,
+    chatId: row.chat_id,
+    pollId: row.poll_id,
+    fromMe: row.from_me === 1,
+    createdAt: row.created_at,
+    options: JSON.parse(row.options_json) as string[],
+  };
+  if (row.creator_jid) poll.creatorJid = row.creator_jid;
+  if (row.creator_alt) poll.creatorAlt = row.creator_alt;
+  if (row.name !== null) poll.name = row.name;
+  if (row.selectable_count !== null) poll.selectableCount = row.selectable_count;
+  if (row.message_secret) poll.secret = row.message_secret;
+  return poll;
+}
+
+function voteFromRow(row: PollVoteDbRow): PollVoteRow {
+  const vote: PollVoteRow = {
+    account: row.account,
+    chatId: row.chat_id,
+    pollId: row.poll_id,
+    voterJid: row.voter_jid,
+    voteMsgId: row.vote_msg_id,
+    votedAt: row.voted_at,
+    decrypted: row.decrypted === 1,
+  };
+  if (row.voter_alt) vote.voterAlt = row.voter_alt;
+  if (row.voter_phone) vote.voterPhone = row.voter_phone;
+  if (row.voter_name) vote.voterName = row.voter_name;
+  if (row.selected_options_json !== null)
+    vote.selectedOptions = JSON.parse(row.selected_options_json) as string[];
+  if (row.enc_payload) vote.encPayload = row.enc_payload;
+  if (row.enc_iv) vote.encIv = row.enc_iv;
+  if (row.key_participants_json)
+    vote.keyParticipants = JSON.parse(row.key_participants_json) as string[];
+  return vote;
 }

@@ -71,6 +71,10 @@ wab send --chat CHAT --file PATH [--text CAPTION | --caption CAPTION] [--as docu
 
 `outbox.failed` is the other outbox webhook, also on the default route, for a send that failed.
 
+## Polls
+
+Poll creations and poll votes are stored in the `polls` and `poll_votes` tables. Votes are decrypted and mapped to option names. Read them with `wab polls [--chat CHAT] [--id POLL_ID] [--since ISO]` or `GET /v1/polls`. The poll secret is never returned. See [docs/SPEC-polls.md](docs/SPEC-polls.md).
+
 ## Verify
 
 Node 24 is required.

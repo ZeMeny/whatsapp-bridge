@@ -43,6 +43,30 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
       send(res, 200, { chats: bridge.listChats(url.searchParams.get("q") ?? "") });
       return;
     }
+    if (req.method === "GET" && rest[0] === "polls" && rest.length <= 2) {
+      const chat = url.searchParams.get("chat") ?? undefined;
+      let chatId: string | undefined;
+      if (chat) {
+        const resolved = bridge.resolve(chat);
+        if (!resolved.ok) {
+          send(res, 400, resolved);
+          return;
+        }
+        chatId = resolved.chatId;
+      }
+      if (rest.length === 2) {
+        const poll = bridge.getPoll(decodeURIComponent(rest[1] ?? ""), chatId);
+        if (!poll) {
+          send(res, 404, { error: "poll not found" });
+          return;
+        }
+        send(res, 200, { poll });
+        return;
+      }
+      const since = url.searchParams.get("since") ?? undefined;
+      send(res, 200, { polls: bridge.listPolls(chatId, since) });
+      return;
+    }
     if (req.method === "GET" && rest[0] === "messages") {
       const chat = url.searchParams.get("chat");
       if (!chat) {
@@ -169,6 +193,7 @@ async function handle(bridge: Bridge, req: IncomingMessage, res: ServerResponse)
 const ROUTE_HEADS = new Set([
   "chats",
   "messages",
+  "polls",
   "send",
   "send-file",
   "outbox",
